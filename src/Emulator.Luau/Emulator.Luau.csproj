@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Emulator.Luau</RootNamespace>
+    <Description>Managed bindings for the Luau VM via LuauHost.dll</Description>
+  </PropertyGroup>
+
+  <!-- Ship the native library next to the managed output. Built by native/build-native.ps1. -->
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\..\native\build\bin\LuauHost.dll"
+          Condition="Exists('$(MSBuildThisFileDirectory)..\..\native\build\bin\LuauHost.dll')">
+      <Link>LuauHost.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+</Project>

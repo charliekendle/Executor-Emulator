@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Emulator.App</RootNamespace>
+    <AssemblyName>ExecutorEmulator</AssemblyName>
+    <ApplicationIcon />
+    <!-- Single-file publish would have to extract LuauHost.dll to a temp directory on
+         every launch; a plain framework-dependent layout keeps the native library beside
+         the executable where the resolver expects it. -->
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Emulator.Core\Emulator.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AvalonEdit" Version="6.3.1.120" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="LuauSyntax.xshd" LogicalName="Emulator.App.LuauSyntax.xshd" />
+  </ItemGroup>
+
+</Project>

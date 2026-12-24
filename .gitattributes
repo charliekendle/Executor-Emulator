@@ -1,0 +1,20 @@
+* text=auto
+
+*.cs       text diff=csharp
+*.csproj   text
+*.sln      text eol=crlf
+*.xaml     text
+*.xshd     text
+*.luau     text
+*.lua      text
+*.md       text
+*.ps1      text eol=crlf
+*.cpp      text
+*.h        text
+*.txt      text
+
+*.gz       binary
+*.dll      binary
+*.exe      binary
+*.pdb      binary
+*.db       binary

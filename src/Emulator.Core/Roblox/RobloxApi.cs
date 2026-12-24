@@ -1,0 +1,1965 @@
+﻿using System.Reflection;
+using Emulator.Core.Api;
+using Emulator.Luau;
+
+namespace Emulator.Core.Roblox;
+
+/// <summary>
+/// Installs the Roblox object model: the prelude value types, the <c>Instance</c>
+/// metatable, <c>game</c> and its services, and <c>Enum</c>.
+/// </summary>
+/// <remarks>
+/// Member lookup on an instance follows Roblox's own order, because scripts depend on
+/// it: a class method wins over a property, which wins over a signal, which wins over a
+/// child of that name. A name that matches nothing raises
+/// "X is not a valid member of Y", exactly as Roblox does, rather than returning nil -
+/// returning nil would turn a typo into a confusing error much later.
+/// </remarks>
+public sealed partial class RobloxApi : IApiModule
+{
+    private readonly GameIdentity _identity;
+    private RobloxBridge _bridge = null!;
+    private ExecutorContext _context = null!;
+
+    /// <summary>Per-instance methods that only exist on certain classes, keyed by reference.</summary>
+    private readonly Dictionary<RobloxInstance, Dictionary<string, HostFunction>> _customMethods =
+        new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Per-instance computed properties, keyed by reference.</summary>
+    private readonly Dictionary<RobloxInstance, Dictionary<string, Func<Lua, int>>> _dynamicProperties =
+        new(ReferenceEqualityComparer.Instance);
+
+    public RobloxApi(GameIdentity identity)
+    {
+        _identity = identity;
+    }
+
+    public string Name => "roblox";
+
+    /// <summary>
+    /// False: the DataModel, the instance and signal methods, <c>typeof</c> and the Enum
+    /// tables are all things a plain Roblox client has.
+    /// </summary>
+    /// <remarks>
+    /// The executor-only globals installed by this module - cloneref, firesignal,
+    /// getconnections and the rest - say so where they are installed.
+    /// </remarks>
+    public bool IsExecutorApi => false;
+
+    public RobloxBridge Bridge => _bridge;
+
+    public RobloxInstance DataModel { get; private set; } = null!;
+
+    /// <summary>Signals that fire on the emulated RunService heartbeat.</summary>
+    public RobloxSignal Heartbeat { get; private set; } = null!;
+
+    public RobloxSignal RenderStepped { get; private set; } = null!;
+
+    public RobloxSignal Stepped { get; private set; } = null!;
+
+    public void Install(Lua L, ExecutorContext context)
+    {
+        _context = context;
+        _bridge = new RobloxBridge(context);
+
+        InstallPrelude(L, context);
+        BuildDataModel();
+
+        // Let modules outside this one resolve Instances (saveinstance needs it).
+        context.ResolveInstance = (lua, idx) => _bridge.ToInstance(lua, idx);
+        context.DataModel = DataModel;
+        InstallInstanceMetatable(L);
+        InstallSignalMetatable(L);
+        InstallEnums(L);
+        InstallGlobals(L);
+    }
+
+    // ------------------------------------------------------------- prelude
+
+    /// <summary>
+    /// Compiles and runs Prelude.luau, which defines the value types, then copies its
+    /// exports into the executor environment.
+    /// </summary>
+    private static void InstallPrelude(Lua L, ExecutorContext context)
+    {
+        string source = ReadEmbeddedPrelude();
+
+        int baseTop = L.Top;
+
+        if (!context.Vm.TryLoad(L, source, "RobloxPrelude", out string error))
+            throw new InvalidOperationException($"the Roblox prelude failed to compile: {error}");
+
+        LuaStatus status = L.PCall(0, 1);
+        if (status != LuaStatus.Ok)
+        {
+            string message = L.ToStringValue(-1) ?? "unknown error";
+            L.Top = baseTop;
+            throw new InvalidOperationException($"the Roblox prelude failed to run: {message}");
+        }
+
+        // The module returns a table with install(env); call it against the globals so
+        // the value types are visible to every script and to the rest of this installer.
+        L.GetField(-1, "install");
+        L.PushValue(Lua.GlobalsIndex);
+
+        status = L.PCall(1, 0);
+        if (status != LuaStatus.Ok)
+        {
+            string message = L.ToStringValue(-1) ?? "unknown error";
+            L.Top = baseTop;
+            throw new InvalidOperationException($"the Roblox prelude failed to install: {message}");
+        }
+
+        L.Top = baseTop;
+    }
+
+    private static string ReadEmbeddedPrelude()
+    {
+        Assembly assembly = typeof(RobloxApi).Assembly;
+        const string resourceName = "Emulator.Core.Roblox.Prelude.luau";
+
+        using Stream? stream = assembly.GetManifestResourceStream(resourceName);
+        if (stream is null)
+        {
+            throw new InvalidOperationException(
+                $"the embedded resource '{resourceName}' is missing; check the EmbeddedResource item in Emulator.Core.csproj");
+        }
+
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    // ----------------------------------------------------------- DataModel
+
+    private void BuildDataModel()
+    {
+        DataModel = new RobloxInstance("DataModel", _identity.PlaceName) { IsService = true };
+        _bridge.DataModel = DataModel;
+
+        RobloxInstance workspace = AddService("Workspace");
+        AddService("Players");
+        AddService("ReplicatedStorage");
+        AddService("ReplicatedFirst");
+        AddService("Lighting");
+        AddService("StarterGui");
+        AddService("StarterPack");
+        AddService("StarterPlayer");
+        AddService("SoundService");
+        AddService("Teams");
+        AddService("Chat");
+        AddService("TextChatService");
+        AddService("CollectionService");
+        AddService("ContextActionService");
+        AddService("UserInputService");
+        AddService("TweenService");
+        AddService("Debris");
+        AddService("MarketplaceService");
+        AddService("TeleportService");
+        AddService("CoreGui");
+
+        RobloxInstance runService = AddService("RunService");
+        RobloxInstance httpService = AddService("HttpService");
+
+        // Server-side services exist in the tree but are empty, matching what a client
+        // sees: the names resolve, the contents do not replicate.
+        AddService("ServerStorage");
+        AddService("ServerScriptService");
+
+        RobloxInstance testService = AddService("TestService");
+
+        BuildWorkspace(workspace);
+        BuildPlayers();
+        ConfigureRunService(runService);
+        ConfigureTestService(testService);
+        ConfigureHttpService(httpService);
+        ConfigureDataModelMembers();
+    }
+
+    private RobloxInstance AddService(string className)
+    {
+        var service = new RobloxInstance(className) { IsService = true };
+
+        // Bypass the Parent setter, which refuses to reparent a service.
+        typeof(RobloxInstance)
+            .GetField("_parent", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, DataModel);
+
+        ((List<RobloxInstance>)typeof(RobloxInstance)
+            .GetField("_children", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(DataModel)!).Add(service);
+
+        return service;
+    }
+
+    private void BuildWorkspace(RobloxInstance workspace)
+    {
+        workspace.Properties["Gravity"] = 196.2;
+        workspace.Properties["FallenPartsDestroyHeight"] = -500.0;
+        workspace.Properties["StreamingEnabled"] = false;
+
+        var camera = new RobloxInstance("Camera", "Camera");
+        camera.Properties["FieldOfView"] = 70.0;
+        camera.Parent = workspace;
+
+        DynamicProperty(workspace, "CurrentCamera", lua =>
+        {
+            _bridge.PushInstance(lua, camera);
+            return 1;
+        });
+
+        // A minimal character rig, because a large share of scripts reach straight for
+        // LocalPlayer.Character and its Humanoid/HumanoidRootPart.
+        var character = new RobloxInstance("Model", _identity.LocalUserName);
+
+        var humanoid = new RobloxInstance("Humanoid", "Humanoid");
+        humanoid.Properties["Health"] = 100.0;
+        humanoid.Properties["MaxHealth"] = 100.0;
+        humanoid.Properties["WalkSpeed"] = 16.0;
+        humanoid.Properties["JumpPower"] = 50.0;
+        humanoid.Properties["HipHeight"] = 0.0;
+        humanoid.Parent = character;
+
+        var rootPart = new RobloxInstance("Part", "HumanoidRootPart");
+        rootPart.Properties["Anchored"] = false;
+        rootPart.Properties["CanCollide"] = false;
+        rootPart.Parent = character;
+
+        var head = new RobloxInstance("Part", "Head");
+        head.Parent = character;
+
+        var animator = new RobloxInstance("Animator", "Animator");
+        animator.Parent = humanoid;
+
+        character.Parent = workspace;
+        _character = character;
+    }
+
+    private RobloxInstance _character = null!;
+    private RobloxInstance _localPlayer = null!;
+
+    private void BuildPlayers()
+    {
+        RobloxInstance players = DataModel.FindFirstChild("Players")!;
+
+        var player = new RobloxInstance("Player", _identity.LocalUserName);
+        player.Properties["UserId"] = _identity.LocalUserId;
+        player.Properties["DisplayName"] = _identity.LocalDisplayName;
+        player.Properties["AccountAge"] = 365;
+        player.Properties["MembershipType"] = "None";
+        player.Properties["Team"] = null;
+        player.Properties["CharacterAppearanceId"] = _identity.LocalUserId;
+
+        var backpack = new RobloxInstance("Backpack", "Backpack");
+        backpack.Parent = player;
+
+        var playerGui = new RobloxInstance("PlayerGui", "PlayerGui");
+        playerGui.Parent = player;
+
+        var playerScripts = new RobloxInstance("Instance", "PlayerScripts");
+        playerScripts.Parent = player;
+
+        player.Parent = players;
+        _localPlayer = player;
+
+        DynamicProperty(player, "Character", lua =>
+        {
+            _bridge.PushInstance(lua, _character);
+            return 1;
+        });
+
+        DynamicProperty(players, "LocalPlayer", lua =>
+        {
+            _bridge.PushInstance(lua, _localPlayer);
+            return 1;
+        });
+
+        CustomMethod(players, "GetPlayers", lua =>
+        {
+            lua.CreateTable(1, 0);
+            _bridge.PushInstance(lua, _localPlayer);
+            lua.RawSetI(-2, 1);
+            return 1;
+        });
+
+        CustomMethod(players, "GetPlayerFromCharacter", lua =>
+        {
+            RobloxInstance? character = _bridge.ToInstance(lua, 2);
+            _bridge.PushInstance(lua, ReferenceEquals(character, _character) ? _localPlayer : null);
+            return 1;
+        });
+
+        CustomMethod(player, "GetMouse", lua =>
+        {
+            _context.NoteApproximated(
+                "Player:GetMouse",
+                "returns an inert Mouse object; there is no render surface or input device behind it");
+
+            var mouse = new RobloxInstance("Mouse", "Mouse");
+            mouse.Properties["X"] = 0;
+            mouse.Properties["Y"] = 0;
+            mouse.Properties["Hit"] = null;
+            mouse.Properties["Target"] = null;
+            _bridge.PushInstance(lua, mouse);
+            return 1;
+        });
+
+        // Group membership comes from Roblox's public groups endpoint, which needs no
+        // authentication. It goes through the interceptor like any other request, so the
+        // lookup is visible in the HTTP Inspector and obeys the permission settings.
+        CustomMethod(player, "IsInGroup", lua => QueryGroup(lua, membership => membership is not null));
+        CustomMethod(player, "GetRankInGroup", lua => QueryGroup(lua, membership => membership?.Rank ?? 0));
+        CustomMethod(player, "GetRoleInGroup", lua => QueryGroup(lua, membership => membership?.Role ?? "Guest"));
+    }
+
+    /// <summary>
+    /// <c>TestService</c>: Roblox's own test-reporting service.
+    /// </summary>
+    /// <remarks>
+    /// Present because executor test suites use it to report their results — sUNC asks
+    /// for it before it runs anything, and a missing service stops the suite at the
+    /// first line.
+    ///
+    /// The reporting methods are real rather than no-ops: in Roblox they write to the
+    /// output window and keep the counts the test harness reads back, so here they write
+    /// to the emulator console at the matching severity and keep the same counts. The
+    /// signatures are Roblox's, including the awkward part — <c>Check</c>,
+    /// <c>Require</c> and <c>Warn</c> take a condition first and report when it is
+    /// false, while <c>Message</c>, <c>Checkpoint</c>, <c>Error</c> and <c>Fail</c> take
+    /// the text directly.
+    /// </remarks>
+    private void ConfigureTestService(RobloxInstance testService)
+    {
+        testService.Properties["AutoRuns"] = true;
+        testService.Properties["Description"] = "";
+        testService.Properties["ExecuteWithStudioRun"] = false;
+        testService.Properties["Is30FpsThrottleEnabled"] = false;
+        testService.Properties["IsPhysicsEnvironmentalThrottled"] = false;
+        testService.Properties["IsSleepAllowed"] = true;
+        testService.Properties["NumberOfPlayers"] = 0.0;
+        testService.Properties["SimulateSecondsLag"] = 0.0;
+        testService.Properties["Timeout"] = 10.0;
+        testService.Properties["ErrorCount"] = 0.0;
+        testService.Properties["TestCount"] = 0.0;
+        testService.Properties["WarnCount"] = 0.0;
+
+        // ScopeTime is time within the running test. The emulator has no test scope, so
+        // the run is the scope and the clock starts when the service is built.
+        var scopeStart = System.Diagnostics.Stopwatch.StartNew();
+
+        void Bump(string counter)
+        {
+            double current = testService.Properties[counter] is double d ? d : 0;
+            testService.Properties[counter] = current + 1;
+        }
+
+        CustomMethod(testService, "Message", lua =>
+        {
+            _context.Console.Output(lua.CheckString(2));
+            return 0;
+        });
+
+        CustomMethod(testService, "Checkpoint", lua =>
+        {
+            _context.Console.Info($"Checkpoint: {lua.CheckString(2)}");
+            return 0;
+        });
+
+        CustomMethod(testService, "Error", lua =>
+        {
+            Bump("ErrorCount");
+            _context.Console.Error($"TestService: {lua.CheckString(2)}");
+            return 0;
+        });
+
+        CustomMethod(testService, "Fail", lua =>
+        {
+            Bump("ErrorCount");
+            Bump("TestCount");
+            _context.Console.Error($"Test failed: {lua.CheckString(2)}");
+            return 0;
+        });
+
+        CustomMethod(testService, "Check", lua =>
+        {
+            bool condition = lua.ToBoolean(2);
+            string description = lua.OptString(3, "");
+
+            Bump("TestCount");
+
+            if (condition)
+            {
+                _context.Console.Output($"Check passed: {description}");
+            }
+            else
+            {
+                Bump("ErrorCount");
+                _context.Console.Error($"Check failed: {description}");
+            }
+
+            return 0;
+        });
+
+        CustomMethod(testService, "Require", lua =>
+        {
+            bool condition = lua.ToBoolean(2);
+            string description = lua.OptString(3, "");
+
+            Bump("TestCount");
+
+            if (condition)
+            {
+                _context.Console.Output($"Require passed: {description}");
+                return 0;
+            }
+
+            Bump("ErrorCount");
+
+            // Require is the one that stops the test rather than recording and carrying
+            // on, so a failed requirement raises instead of printing.
+            return lua.RaiseError($"TestService:Require failed: {description}");
+        });
+
+        CustomMethod(testService, "Warn", lua =>
+        {
+            bool condition = lua.ToBoolean(2);
+            string description = lua.OptString(3, "");
+
+            if (!condition)
+            {
+                Bump("WarnCount");
+                _context.Console.Warning($"TestService: {description}");
+            }
+
+            return 0;
+        });
+
+        CustomMethod(testService, "Done", lua =>
+        {
+            _context.Console.Info(
+                $"TestService:Done - {testService.Properties["TestCount"]} test(s), " +
+                $"{testService.Properties["ErrorCount"]} error(s), " +
+                $"{testService.Properties["WarnCount"]} warning(s)");
+            return 0;
+        });
+
+        CustomMethod(testService, "ScopeTime", lua =>
+        {
+            lua.PushNumber(scopeStart.Elapsed.TotalSeconds);
+            return 1;
+        });
+    }
+
+    private void ConfigureRunService(RobloxInstance runService)
+    {
+        Heartbeat = runService.GetOrCreateSignal("Heartbeat");
+        RenderStepped = runService.GetOrCreateSignal("RenderStepped");
+        Stepped = runService.GetOrCreateSignal("Stepped");
+
+        CustomMethod(runService, "IsClient", lua =>
+        {
+            lua.PushBoolean(true);
+            return 1;
+        });
+
+        CustomMethod(runService, "IsServer", lua =>
+        {
+            lua.PushBoolean(false);
+            return 1;
+        });
+
+        CustomMethod(runService, "IsStudio", lua =>
+        {
+            lua.PushBoolean(false);
+            return 1;
+        });
+
+        CustomMethod(runService, "IsRunning", lua =>
+        {
+            lua.PushBoolean(true);
+            return 1;
+        });
+
+        CustomMethod(runService, "IsEdit", lua =>
+        {
+            lua.PushBoolean(false);
+            return 1;
+        });
+    }
+
+    private void ConfigureHttpService(RobloxInstance httpService)
+    {
+        CustomMethod(httpService, "GenerateGUID", lua =>
+        {
+            bool wrapInBraces = lua.OptBoolean(2, true);
+            string guid = Guid.NewGuid().ToString().ToUpperInvariant();
+            lua.PushString(wrapInBraces ? "{" + guid + "}" : guid);
+            return 1;
+        });
+
+        CustomMethod(httpService, "JSONEncode", lua => JsonBridge.Encode(lua, 2, _bridge));
+        CustomMethod(httpService, "JSONDecode", lua => JsonBridge.Decode(lua, 2));
+
+        CustomMethod(httpService, "UrlEncode", lua =>
+        {
+            lua.PushString(Uri.EscapeDataString(lua.CheckString(2)));
+            return 1;
+        });
+
+        // HttpService:GetAsync and PostAsync are server-only in Roblox and are disabled
+        // for client scripts; the emulator provides them anyway because they are useful
+        // here, and routes them through the same interceptor as everything else.
+        CustomMethod(httpService, "GetAsync", lua =>
+        {
+            _context.NoteApproximated(
+                "HttpService:GetAsync",
+                "is server-only in Roblox and unavailable to client scripts; the emulator allows it");
+
+            return HttpApi.HttpGet(lua, _context, 2);
+        });
+
+        CustomMethod(httpService, "PostAsync", lua =>
+        {
+            _context.NoteApproximated(
+                "HttpService:PostAsync",
+                "is server-only in Roblox and unavailable to client scripts; the emulator allows it");
+
+            return HttpApi.HttpPost(lua, _context, 2);
+        });
+    }
+
+    /// <summary>Wires the members that make <c>game</c> behave like the DataModel.</summary>
+    private void ConfigureDataModelMembers()
+    {
+        // The identity a script reads. Resolved live rather than captured, so changing
+        // the place id between runs takes effect without rebuilding the tree.
+        DynamicProperty(DataModel, "PlaceId", lua =>
+        {
+            lua.PushNumber(_identity.PlaceId);
+            return 1;
+        });
+
+        DynamicProperty(DataModel, "GameId", lua =>
+        {
+            lua.PushNumber(_identity.GameId);
+            return 1;
+        });
+
+        DynamicProperty(DataModel, "JobId", lua =>
+        {
+            lua.PushString(_identity.JobId);
+            return 1;
+        });
+
+        DynamicProperty(DataModel, "PlaceVersion", lua =>
+        {
+            lua.PushInteger(_identity.PlaceVersion);
+            return 1;
+        });
+
+        DynamicProperty(DataModel, "CreatorId", lua =>
+        {
+            lua.PushNumber(_identity.CreatorId);
+            return 1;
+        });
+
+        DynamicProperty(DataModel, "CreatorType", lua =>
+        {
+            PushEnumItem(lua, "CreatorType", _identity.CreatorType);
+            return 1;
+        });
+
+        DynamicProperty(DataModel, "Name", lua =>
+        {
+            lua.PushString(_identity.PlaceName);
+            return 1;
+        });
+
+        CustomMethod(DataModel, "GetService", lua => GetService(lua));
+        CustomMethod(DataModel, "FindService", lua => GetService(lua, throwOnMissing: false));
+
+        CustomMethod(DataModel, "HttpGet", lua => HttpApi.HttpGet(lua, _context, 2));
+        CustomMethod(DataModel, "HttpGetAsync", lua => HttpApi.HttpGet(lua, _context, 2));
+        CustomMethod(DataModel, "HttpPost", lua => HttpApi.HttpPost(lua, _context, 2));
+        CustomMethod(DataModel, "HttpPostAsync", lua => HttpApi.HttpPost(lua, _context, 2));
+
+        CustomMethod(DataModel, "IsLoaded", lua =>
+        {
+            lua.PushBoolean(true);
+            return 1;
+        });
+
+        CustomMethod(DataModel, "SetPlaceId", lua =>
+            lua.RaiseError("game:SetPlaceId is a Studio-only API and is not available here"));
+    }
+
+    private int GetService(Lua L, bool throwOnMissing = true)
+    {
+        string serviceName = L.CheckString(2);
+
+        RobloxInstance? service = DataModel.FindFirstChild(serviceName)
+            ?? DataModel.FindFirstChildOfClass(serviceName);
+
+        // Not pre-created, but Roblox may still define it as a service. Create it on
+        // demand so the emulator cannot be missing one: it is parented to the DataModel
+        // and found by the lookup above from here on, which keeps identity stable.
+        if (service is null && RobloxReflection.Class(serviceName) is { IsService: true })
+            service = AddService(serviceName);
+
+        if (service is null)
+        {
+            if (!throwOnMissing)
+            {
+                L.PushNil();
+                return 1;
+            }
+
+            // Distinguish "no such class" from "a real class that is not a service",
+            // because they call for different fixes from whoever is reading.
+            string reason = RobloxReflection.Class(serviceName) is null
+                ? "Roblox defines no class by that name"
+                : "that class exists but is not a service";
+
+            return L.RaiseError($"'{serviceName}' is not a service: {reason}");
+        }
+
+        _bridge.PushInstance(L, service);
+        return 1;
+    }
+
+    private void CustomMethod(RobloxInstance instance, string name, HostFunction function)
+    {
+        if (!_customMethods.TryGetValue(instance, out Dictionary<string, HostFunction>? methods))
+        {
+            methods = new Dictionary<string, HostFunction>(StringComparer.Ordinal);
+            _customMethods[instance] = methods;
+        }
+
+        methods[name] = function;
+    }
+
+    private void DynamicProperty(RobloxInstance instance, string name, Func<Lua, int> getter)
+    {
+        if (!_dynamicProperties.TryGetValue(instance, out Dictionary<string, Func<Lua, int>>? properties))
+        {
+            properties = new Dictionary<string, Func<Lua, int>>(StringComparer.Ordinal);
+            _dynamicProperties[instance] = properties;
+        }
+
+        properties[name] = getter;
+    }
+
+
+    private sealed record GroupMembership(long GroupId, int Rank, string Role);
+
+    /// <summary>
+    /// Looks up the local player's membership of a group and pushes a projection of it.
+    /// </summary>
+    /// <remarks>
+    /// Uses the public groups API, so it answers truthfully for a real user id. With a
+    /// placeholder user id it simply reports no membership, which is also truthful.
+    /// </remarks>
+    private int QueryGroup(Lua L, Func<GroupMembership?, object> project)
+    {
+        long groupId = (long)L.CheckNumber(2);
+
+        if (_identity.LocalUserId <= 0)
+            return L.RaiseError("the LocalPlayer has no user id set; configure one in Settings");
+
+        GroupMembership? membership;
+        try
+        {
+            membership = FetchGroupMembership(groupId);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return L.RaiseError(ex.Message);
+        }
+
+        switch (project(membership))
+        {
+            case bool b:
+                L.PushBoolean(b);
+                break;
+            case int i:
+                L.PushInteger(i);
+                break;
+            case string s:
+                L.PushString(s);
+                break;
+            default:
+                L.PushNil();
+                break;
+        }
+
+        return 1;
+    }
+
+    private readonly Dictionary<long, GroupMembership?> _groupCache = [];
+    private bool _groupsFetched;
+
+    private GroupMembership? FetchGroupMembership(long groupId)
+    {
+        if (_groupsFetched)
+            return _groupCache.GetValueOrDefault(groupId);
+
+        Http.HttpExchange exchange = _context.Http.Send(
+            Http.HttpApiSource.HttpGet,
+            "GET",
+            $"https://groups.roblox.com/v1/users/{_identity.LocalUserId}/groups/roles",
+            null,
+            null);
+
+        if (exchange.State == Http.HttpExchangeState.Denied)
+            throw new InvalidOperationException($"the group lookup was blocked: {exchange.Error}");
+
+        if (exchange.State == Http.HttpExchangeState.Failed)
+            throw new InvalidOperationException($"the group lookup failed: {exchange.Error}");
+
+        if (!exchange.IsSuccessStatus)
+        {
+            throw new InvalidOperationException(
+                $"Roblox returned HTTP {exchange.StatusCode} for the group lookup of user {_identity.LocalUserId}");
+        }
+
+        try
+        {
+            using System.Text.Json.JsonDocument document =
+                System.Text.Json.JsonDocument.Parse(exchange.ResponseBody);
+
+            if (document.RootElement.TryGetProperty("data", out System.Text.Json.JsonElement data))
+            {
+                foreach (System.Text.Json.JsonElement entry in data.EnumerateArray())
+                {
+                    if (!entry.TryGetProperty("group", out System.Text.Json.JsonElement group) ||
+                        !group.TryGetProperty("id", out System.Text.Json.JsonElement id))
+                    {
+                        continue;
+                    }
+
+                    int rank = 0;
+                    string roleName = "Guest";
+
+                    if (entry.TryGetProperty("role", out System.Text.Json.JsonElement role))
+                    {
+                        if (role.TryGetProperty("rank", out System.Text.Json.JsonElement rankElement))
+                            rank = rankElement.GetInt32();
+
+                        if (role.TryGetProperty("name", out System.Text.Json.JsonElement nameElement))
+                            roleName = nameElement.GetString() ?? "Guest";
+                    }
+
+                    long value = id.GetInt64();
+                    _groupCache[value] = new GroupMembership(value, rank, roleName);
+                }
+            }
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            throw new InvalidOperationException($"could not parse the group response: {ex.Message}");
+        }
+
+        _groupsFetched = true;
+        return _groupCache.GetValueOrDefault(groupId);
+    }
+
+    // -------------------------------------------------- instance metatable
+
+    private int _methodsTableRef = -1;
+
+    private void InstallInstanceMetatable(Lua L)
+    {
+        BuildSharedMethodsTable(L);
+
+        L.CreateTable(0, 6);
+
+        L.SetHostFunction(-1, "__index", InstanceIndex);
+        L.SetHostFunction(-1, "__newindex", InstanceNewIndex);
+
+        // Luau dispatches obj:Method(...) through __namecall when it exists, passing the
+        // method name out of band. Defining it is what lets getnamecallmethod report a
+        // real name, and it is the faster path besides.
+        L.SetHostFunction(-1, "__namecall", InstanceNamecall);
+
+        L.SetHostFunction(-1, "__tostring", lua =>
+        {
+            RobloxInstance? instance = _bridge.ToInstance(lua, 1);
+            lua.PushString(instance?.Name ?? "Instance");
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "__eq", lua =>
+        {
+            // Object identity, not instance identity. Luau only reaches __eq when the two
+            // userdata are already different objects, and the one way that happens for
+            // the same instance is cloneref, whose whole point is to compare unequal.
+            // Ordinary references stay equal because PushInstance caches one userdata
+            // per handle, so Luau never gets here for them.
+            lua.PushBoolean(lua.ToPointer(1) == lua.ToPointer(2));
+            return 1;
+        });
+
+        // Roblox instances report "Instance" for typeof(), not "userdata".
+        L.PushString("Instance");
+        L.SetField(-2, "__type");
+
+        // Hide the metatable from scripts, as Roblox does. getrawmetatable still reaches
+        // it, which matches executor behaviour.
+        L.PushString("The metatable is locked");
+        L.SetField(-2, "__metatable");
+
+        L.SetUserdataMetatable(RobloxBridge.InstanceTag);
+    }
+
+    /// <summary>
+    /// Builds the table of methods every instance has, once.
+    /// </summary>
+    /// <remarks>
+    /// Shared rather than per-instance so that <c>part.Destroy == otherPart.Destroy</c>
+    /// and so that a tree of thousands of instances does not allocate a closure each.
+    /// </remarks>
+    private void BuildSharedMethodsTable(Lua L)
+    {
+        L.CreateTable(0, 24);
+
+        L.SetHostFunction(-1, "FindFirstChild", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            _bridge.PushInstance(lua, self.FindFirstChild(lua.CheckString(2), lua.OptBoolean(3, false)));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "FindFirstChildOfClass", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            _bridge.PushInstance(lua, self.FindFirstChildOfClass(lua.CheckString(2)));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "FindFirstChildWhichIsA", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            string className = lua.CheckString(2);
+            bool recursive = lua.OptBoolean(3, false);
+
+            RobloxInstance? match = (recursive ? self.GetDescendants() : self.Children)
+                .FirstOrDefault(c => c.IsA(className));
+
+            _bridge.PushInstance(lua, match);
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "FindFirstAncestor", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            _bridge.PushInstance(lua, self.FindFirstAncestor(lua.CheckString(2)));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "FindFirstAncestorOfClass", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            string className = lua.CheckString(2);
+
+            RobloxInstance? current = self.Parent;
+            while (current is not null && !string.Equals(current.ClassName, className, StringComparison.Ordinal))
+                current = current.Parent;
+
+            _bridge.PushInstance(lua, current);
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "WaitForChild", lua => WaitForChild(lua));
+
+        L.SetHostFunction(-1, "GetChildren", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            IReadOnlyList<RobloxInstance> children = self.Children;
+
+            lua.CreateTable(children.Count, 0);
+            for (int i = 0; i < children.Count; i++)
+            {
+                _bridge.PushInstance(lua, children[i]);
+                lua.RawSetI(-2, i + 1);
+            }
+
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "GetDescendants", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+
+            lua.CreateTable(16, 0);
+            int index = 0;
+            foreach (RobloxInstance descendant in self.GetDescendants())
+            {
+                _bridge.PushInstance(lua, descendant);
+                lua.RawSetI(-2, ++index);
+            }
+
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "IsA", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            lua.PushBoolean(self.IsA(lua.CheckString(2)));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "IsDescendantOf", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            RobloxInstance? target = _bridge.ToInstance(lua, 2);
+
+            bool found = false;
+            for (RobloxInstance? current = self.Parent; current is not null; current = current.Parent)
+            {
+                if (ReferenceEquals(current, target))
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            lua.PushBoolean(found);
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "GetFullName", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            lua.PushString(self.GetFullName());
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "Destroy", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+
+            try
+            {
+                self.Destroy();
+            }
+            catch (InvalidOperationException ex)
+            {
+                return lua.RaiseError(ex.Message);
+            }
+
+            return 0;
+        });
+
+        L.SetHostFunction(-1, "Remove", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            self.Parent = null;
+            return 0;
+        });
+
+        L.SetHostFunction(-1, "Clone", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            _bridge.PushInstance(lua, self.Clone());
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "ClearAllChildren", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+
+            foreach (RobloxInstance child in self.Children.ToArray())
+                child.Destroy();
+
+            return 0;
+        });
+
+        L.SetHostFunction(-1, "GetAttribute", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            _bridge.PushValue(lua, self.Attributes.GetValueOrDefault(lua.CheckString(2)));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "SetAttribute", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            self.Attributes[lua.CheckString(2)] = _bridge.CaptureValue(lua, 3);
+            return 0;
+        });
+
+        L.SetHostFunction(-1, "GetAttributes", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+
+            lua.CreateTable(0, self.Attributes.Count);
+            foreach (KeyValuePair<string, object?> attribute in self.Attributes)
+            {
+                _bridge.PushValue(lua, attribute.Value);
+                lua.SetField(-2, attribute.Key);
+            }
+
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "GetPropertyChangedSignal", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            string property = lua.CheckString(2);
+            _bridge.PushSignal(lua, self.GetOrCreateSignal($"Changed:{property}"));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "GetAttributeChangedSignal", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            string attribute = lua.CheckString(2);
+            _bridge.PushSignal(lua, self.GetOrCreateSignal($"AttributeChanged:{attribute}"));
+            return 1;
+        });
+
+        L.PushValue(-1);
+        _methodsTableRef = L.Ref(-1);
+        L.Pop(2);
+    }
+
+    /// <summary>
+    /// Implements <c>WaitForChild</c>.
+    /// </summary>
+    /// <remarks>
+    /// Nothing in the emulator adds children asynchronously, so a child that is not
+    /// already there will never arrive. Rather than block for the timeout and then
+    /// return nil - which looks like a hang - this returns immediately if present, and
+    /// otherwise reports clearly that waiting cannot help.
+    /// </remarks>
+    private int WaitForChild(Lua L)
+    {
+        RobloxInstance self = _bridge.CheckInstance(L, 1);
+        string name = L.CheckString(2);
+
+        RobloxInstance? child = self.FindFirstChild(name);
+        if (child is not null)
+        {
+            _bridge.PushInstance(L, child);
+            return 1;
+        }
+
+        if (!L.IsNoneOrNil(3))
+        {
+            // An explicit timeout was given: Roblox returns nil after it elapses.
+            _context.NoteApproximated(
+                "Instance:WaitForChild",
+                "returns immediately; the emulator has no replication to wait for, so a missing child never appears");
+
+            L.PushNil();
+            return 1;
+        }
+
+        return L.RaiseError(
+            $"Infinite yield possible on '{self.GetFullName()}:WaitForChild(\"{name}\")'. " +
+            "The emulator has no replication, so this child will never appear. " +
+            "Create it with Instance.new if the script needs it to exist.");
+    }
+
+    private int InstanceIndex(Lua L)
+    {
+        RobloxInstance? self = _bridge.ToInstance(L, 1);
+        if (self is null)
+            return L.RaiseError("attempt to index a destroyed or invalid Instance");
+
+        return ResolveMember(L, self, L.CheckString(2));
+    }
+
+    /// <summary>
+    /// Pushes the member <paramref name="key"/> of <paramref name="self"/>.
+    /// </summary>
+    /// <remarks>
+    /// Resolution order follows Roblox's, because scripts depend on it: intrinsic
+    /// properties, then class-specific members, then the shared instance methods, then
+    /// stored properties, then signals, then a child of that name. A name matching none
+    /// of those raises "X is not a valid member of Y" rather than returning nil, so a
+    /// typo surfaces here instead of much later.
+    /// </remarks>
+    private int ResolveMember(Lua L, RobloxInstance self, string key)
+    {
+        // Before anything else, because setscriptable can go both ways: it can expose a
+        // property that is normally unreachable, and it can hide one - including Name,
+        // which is resolved intrinsically just below.
+        if (ScriptableOverride(L, self, key) is { } overridden)
+            return overridden;
+
+        switch (key)
+        {
+            case "Name":
+                L.PushString(self.Name);
+                return 1;
+            case "ClassName":
+                L.PushString(self.ClassName);
+                return 1;
+            case "Parent":
+                _bridge.PushInstance(L, self.Parent);
+                return 1;
+            case "Archivable":
+                L.PushBoolean(true);
+                return 1;
+        }
+
+        if (_dynamicProperties.TryGetValue(self, out Dictionary<string, Func<Lua, int>>? dynamicProperties) &&
+            dynamicProperties.TryGetValue(key, out Func<Lua, int>? getter))
+        {
+            return getter(L);
+        }
+
+        if (_customMethods.TryGetValue(self, out Dictionary<string, HostFunction>? methods) &&
+            methods.TryGetValue(key, out HostFunction? method))
+        {
+            L.PushHostFunction(key, method);
+            return 1;
+        }
+
+        L.GetRef(_methodsTableRef);
+        if (L.GetField(-1, key) != LuaType.Nil)
+        {
+            L.Remove(-2); // drop the methods table, leave the function
+            return 1;
+        }
+
+        L.Pop(2);
+
+        if (self.Properties.TryGetValue(key, out object? value))
+        {
+            _bridge.PushValue(L, value);
+            return 1;
+        }
+
+        if (self.Signals.TryGetValue(key, out RobloxSignal? signal))
+        {
+            _bridge.PushSignal(L, signal);
+            return 1;
+        }
+
+        if (IsKnownSignalName(key))
+        {
+            _bridge.PushSignal(L, self.GetOrCreateSignal(key));
+            return 1;
+        }
+
+        RobloxInstance? child = self.FindFirstChild(key);
+        if (child is not null)
+        {
+            _bridge.PushInstance(L, child);
+            return 1;
+        }
+
+        if (DatabaseDefault(L, self, key) is { } fromDatabase)
+            return fromDatabase;
+
+        // A service the emulator has wired nothing onto is a container with a correct name
+        // and ancestry and no behaviour. Saying "not a valid member" of one reads as a
+        // typo, when the truth is that nothing on it is implemented - which is the kind of
+        // plausible-looking stub this emulator is supposed not to hand back silently.
+        if (self.IsService
+            && !_customMethods.ContainsKey(self)
+            && !_dynamicProperties.ContainsKey(self))
+        {
+            return L.RaiseError(
+                $"'{key}' is not implemented: {self.ClassName} is emulated as a bare " +
+                "service, so that GetService and the instance tree are faithful, but none " +
+                "of its members are emulated. Nothing on it can be read or called.");
+        }
+
+        return L.RaiseError($"{key} is not a valid member of {self.ClassName} \"{self.GetFullName()}\"");
+    }
+
+    /// <summary>
+    /// Events the emulator can create on demand.
+    /// </summary>
+    /// <remarks>
+    /// Connecting to one of these succeeds and the connection is real, but most will
+    /// never fire - there is no input, physics or replication to raise them. The
+    /// connection being accepted is what matters: scripts set these up during
+    /// initialisation and would otherwise fail before reaching the logic worth looking at.
+    /// </remarks>
+    private static bool IsKnownSignalName(string name) => name is
+        "Changed" or "ChildAdded" or "ChildRemoved" or "DescendantAdded" or "DescendantRemoving" or
+        "AncestryChanged" or "Destroying" or
+        "Touched" or "TouchEnded" or "Died" or "HealthChanged" or "StateChanged" or
+        "CharacterAdded" or "CharacterRemoving" or "PlayerAdded" or "PlayerRemoving" or
+        "MouseButton1Click" or "MouseButton1Down" or "MouseButton1Up" or "MouseButton2Click" or
+        "MouseEnter" or "MouseLeave" or "Activated" or "Deactivated" or "Equipped" or "Unequipped" or
+        "InputBegan" or "InputEnded" or "InputChanged" or
+        "OnClientEvent" or "OnServerEvent" or "Event" or
+        "ServerCollectResult" or "ServerCollectConditionalResult" or
+        "Heartbeat" or "Stepped" or "RenderStepped";
+
+    /// <summary>
+    /// Handles <c>instance:Method(...)</c>.
+    /// </summary>
+    /// <remarks>
+    /// The method name arrives out of band rather than on the stack, so the stack here is
+    /// (self, args...) with no key to read. That is why member resolution is factored
+    /// into <see cref="ResolveMember"/> instead of reusing __index directly.
+    /// </remarks>
+    private int InstanceNamecall(Lua L)
+    {
+        RobloxInstance? self = _bridge.ToInstance(L, 1);
+        if (self is null)
+            return L.RaiseError("attempt to call a method on a destroyed or invalid Instance");
+
+        string? method = L.NamecallMethod();
+        if (method is null)
+            return L.RaiseError("__namecall was invoked without a method name");
+
+        int resolved = ResolveMember(L, self, method);
+        if (resolved < 0)
+            return resolved;
+
+        if (!L.IsFunction(-1))
+        {
+            string typeName = L.TypeName(-1);
+            L.Pop();
+            return L.RaiseError($"attempt to call a {typeName} value ('{method}')");
+        }
+
+        // Stack is (self, args..., member). Move the member to the front so the call
+        // reads member(self, args...), which is what the colon syntax means.
+        L.Insert(1);
+
+        // Protected, and not optional. This runs inside a managed frame, and an
+        // unprotected call would let a Luau error unwind straight through it - the same
+        // hazard the native trampoline exists to avoid. pcall contains the unwind in
+        // native code; the error is then re-raised through the -1 protocol.
+        LuaStatus status = L.PCall(L.Top - 1, -1 /* LUA_MULTRET */);
+
+        if (status != LuaStatus.Ok)
+            return -1; // the error object is on the stack
+
+        return L.Top;
+    }
+
+    private int InstanceNewIndex(Lua L)
+    {
+        RobloxInstance? self = _bridge.ToInstance(L, 1);
+        if (self is null)
+            return L.RaiseError("attempt to assign to a destroyed or invalid Instance");
+
+        string key = L.CheckString(2);
+
+        switch (key)
+        {
+            case "Name":
+                self.Name = L.CheckString(3);
+                return 0;
+
+            case "Parent":
+            {
+                RobloxInstance? parent = L.IsNil(3) ? null : _bridge.ToInstance(L, 3);
+
+                if (!L.IsNil(3) && parent is null)
+                    return L.RaiseError("Parent must be an Instance or nil");
+
+                try
+                {
+                    self.Parent = parent;
+                }
+                catch (InvalidOperationException ex)
+                {
+                    return L.RaiseError(ex.Message);
+                }
+
+                return 0;
+            }
+
+            case "ClassName":
+                return L.RaiseError("ClassName is a read-only property");
+        }
+
+        object? previous = self.Properties.GetValueOrDefault(key);
+        self.Properties[key] = _bridge.CaptureValue(L, 3);
+
+        // Changed and GetPropertyChangedSignal only fire on an actual change, as in Roblox.
+        if (!Equals(previous, self.Properties[key]))
+        {
+            if (self.Signals.TryGetValue("Changed", out RobloxSignal? changed))
+            {
+                changed.Queue(key);
+                _bridge.MarkDirty(changed);
+            }
+
+            if (self.Signals.TryGetValue($"Changed:{key}", out RobloxSignal? propertyChanged))
+            {
+                propertyChanged.Queue();
+                _bridge.MarkDirty(propertyChanged);
+            }
+        }
+
+        return 0;
+    }
+
+    // ---------------------------------------------------- signal metatable
+
+    private void InstallSignalMetatable(Lua L)
+    {
+        L.CreateTable(0, 5);
+
+        L.CreateTable(0, 5);
+        int methodsIdx = L.AbsIndex(-1);
+
+        L.SetHostFunction(methodsIdx, "Connect", lua => Connect(lua, once: false));
+        L.SetHostFunction(methodsIdx, "connect", lua => Connect(lua, once: false));
+        L.SetHostFunction(methodsIdx, "Once", lua => Connect(lua, once: true));
+        L.SetHostFunction(methodsIdx, "ConnectParallel", lua => Connect(lua, once: false));
+
+        L.SetHostFunction(methodsIdx, "Wait", lua =>
+        {
+            RobloxSignal? signal = _bridge.ToSignal(lua, 1);
+
+            // Yielding until an event the emulator never raises would hang the run.
+            return lua.RaiseError(
+                $"{signal?.Name ?? "signal"}:Wait() would yield forever: the emulator does not raise this event. " +
+                "Use Connect if the script only needs the handler registered.");
+        });
+
+        L.SetField(-2, "__index");
+
+        L.SetHostFunction(-1, "__tostring", lua =>
+        {
+            RobloxSignal? signal = _bridge.ToSignal(lua, 1);
+            lua.PushString($"Signal {signal?.Name ?? "?"}");
+            return 1;
+        });
+
+        L.PushString("RBXScriptSignal");
+        L.SetField(-2, "__type");
+
+        L.SetUserdataMetatable(RobloxBridge.SignalTag);
+    }
+
+    private int Connect(Lua L, bool once)
+    {
+        RobloxSignal? signal = _bridge.ToSignal(L, 1);
+        if (signal is null)
+            return L.RaiseError("attempt to connect to something that is not a signal");
+
+        if (!L.IsFunction(2))
+            return L.RaiseError("Connect expects a function");
+
+        L.PushValue(2);
+        int handlerRef = L.Ref(-1);
+        L.Pop();
+
+        // getconnections reports the thread that made the connection, which is only
+        // available here.
+        L.PushThread();
+        int threadRef = L.Ref(-1);
+        L.Pop();
+
+        RobloxSignal.Connection connection = signal.Connect(handlerRef, once, threadRef);
+        int handle = _bridge.RegisterConnection(connection);
+
+        PushConnection(L, signal, connection, handle);
+        return 1;
+    }
+
+    private unsafe void PushConnection(Lua L, RobloxSignal signal, RobloxSignal.Connection connection, int handle)
+    {
+        IntPtr block = L.NewUserdata(sizeof(int), RobloxBridge.ConnectionTag);
+        *(int*)block = handle;
+
+        // Built per connection rather than shared, because a connection's metatable
+        // closes over the signal it belongs to.
+        L.CreateTable(0, 3);
+
+        L.CreateTable(0, 3);
+
+        L.SetHostFunction(-1, "Disconnect", lua =>
+        {
+            signal.Disconnect(connection);
+            lua.Unref(connection.HandlerRef);
+            return 0;
+        });
+
+        L.SetHostFunction(-1, "disconnect", lua =>
+        {
+            signal.Disconnect(connection);
+            lua.Unref(connection.HandlerRef);
+            return 0;
+        });
+
+        L.PushBoolean(connection.Connected);
+        L.SetField(-2, "Connected");
+
+        L.SetField(-2, "__index");
+
+        L.PushString("RBXScriptConnection");
+        L.SetField(-2, "__type");
+
+        L.SetMetatable(-2);
+    }
+
+    // ----------------------------------------------------------- enums
+
+    private int _enumTableRef = -1;
+    private int _enumItemMetatableRef = -1;
+
+    private void InstallEnums(Lua L)
+    {
+        BuildEnumItemMetatable(L);
+
+        L.CreateTable(0, RobloxEnums.Definitions.Count);
+        int enumRootIdx = L.AbsIndex(-1);
+
+        foreach (KeyValuePair<string, RobloxEnumItem[]> definition in RobloxEnums.Definitions)
+        {
+            string enumName = definition.Key;
+            RobloxEnumItem[] items = definition.Value;
+
+            L.CreateTable(0, items.Length + 1);
+            int enumIdx = L.AbsIndex(-1);
+
+            foreach (RobloxEnumItem item in items)
+                PushNewEnumItem(L, enumIdx, enumName, item.Name, item.Value);
+
+            // GetEnumItems is stored as a raw field so the __index below, which exists
+            // only to reject unknown members, never sees it.
+            L.SetHostFunction(enumIdx, "GetEnumItems", lua =>
+            {
+                lua.CreateTable(items.Length, 0);
+
+                for (int i = 0; i < items.Length; i++)
+                {
+                    PushEnumItem(lua, enumName, items[i].Name);
+                    lua.RawSetI(-2, i + 1);
+                }
+
+                return 1;
+            });
+
+            // Reading an undefined member of a defined enum is a typo; say so at the
+            // point of use rather than yielding nil and failing later.
+            L.CreateTable(0, 1);
+            L.SetHostFunction(-1, "__index", lua =>
+            {
+                string missing = lua.CheckString(2);
+                return lua.RaiseError($"{missing} is not a valid member of Enum.{enumName}");
+            });
+
+            L.SetMetatable(enumIdx);
+
+            L.SetField(enumRootIdx, enumName);
+        }
+
+        L.PushValue(enumRootIdx);
+        _enumTableRef = L.Ref(-1);
+        L.Pop();
+
+        L.SetGlobal("Enum");
+    }
+
+    /// <summary>
+    /// Builds the metatable shared by every EnumItem.
+    /// </summary>
+    /// <remarks>
+    /// Shared rather than per-item: there are over a thousand items across the defined
+    /// enums, and <c>__tostring</c> can derive "Enum.Type.Name" from the item's own
+    /// fields, so none of them need a closure of their own.
+    /// </remarks>
+    private void BuildEnumItemMetatable(Lua L)
+    {
+        L.CreateTable(0, 2);
+
+        L.SetHostFunction(-1, "__tostring", lua =>
+        {
+            lua.GetField(1, "EnumType");
+            string enumType = lua.ToStringValue(-1) ?? "?";
+            lua.Pop();
+
+            lua.GetField(1, "Name");
+            string name = lua.ToStringValue(-1) ?? "?";
+            lua.Pop();
+
+            lua.PushString($"Enum.{enumType}.{name}");
+            return 1;
+        });
+
+        L.PushString("EnumItem");
+        L.SetField(-2, "__type");
+
+        L.PushValue(-1);
+        _enumItemMetatableRef = L.Ref(-1);
+        L.Pop(2);
+    }
+
+    private void PushNewEnumItem(Lua L, int enumIdx, string enumName, string itemName, int value)
+    {
+        L.CreateTable(0, 3);
+
+        L.PushString(itemName);
+        L.SetField(-2, "Name");
+
+        L.PushInteger(value);
+        L.SetField(-2, "Value");
+
+        L.PushString(enumName);
+        L.SetField(-2, "EnumType");
+
+        L.GetRef(_enumItemMetatableRef);
+        L.SetMetatable(-2);
+
+        L.SetField(enumIdx, itemName);
+    }
+
+    /// <summary>Pushes an existing EnumItem by name, or nil if the emulator does not define it.</summary>
+    private void PushEnumItem(Lua L, string enumName, string itemName)
+    {
+        L.GetRef(_enumTableRef);
+
+        if (L.GetField(-1, enumName) != LuaType.Table)
+        {
+            L.Pop(2);
+            L.PushNil();
+            return;
+        }
+
+        L.GetField(-1, itemName);
+        L.Remove(-2);
+        L.Remove(-2);
+    }
+
+    // --------------------------------------------------------- globals
+
+    private void InstallGlobals(Lua L)
+    {
+        _bridge.PushInstance(L, DataModel);
+        L.SetGlobal("game");
+
+        _bridge.PushInstance(L, DataModel);
+        L.SetGlobal("Game");
+
+        _bridge.PushInstance(L, DataModel.FindFirstChild("Workspace")!);
+        L.SetGlobal("workspace");
+
+        _bridge.PushInstance(L, DataModel.FindFirstChild("Workspace")!);
+        L.SetGlobal("Workspace");
+
+        // `script` is what a LocalScript sees; executors supply a detached one.
+        var script = new RobloxInstance("LocalScript", "EmulatedScript");
+        _bridge.PushInstance(L, script);
+        L.SetGlobal("script");
+
+        InstallInstanceConstructor(L);
+
+        // These are the executor's own rather than the client's, which is what
+        // isexecutorclosure has to report about them.
+        _context.Vm.HostFunctionsAreExecutorApi = true;
+        InstallExecutorInstanceGlobals(L);
+        InstallSignalGlobals(L);
+        InstallReflectionGlobals(L, _context);
+        _context.Vm.HostFunctionsAreExecutorApi = false;
+
+        L.SetGlobalHostFunction("typeof", lua => TypeOf(lua));
+        L.SetGlobalHostFunction("gcinfo", lua =>
+        {
+            lua.PushInteger((int)(_context.Vm.TotalBytes / 1024));
+            return 1;
+        });
+    }
+
+    // --------------------------------------------- executor instance globals
+
+    private RobloxInstance? _hiddenUi;
+
+    /// <summary>
+    /// <c>cloneref</c>, <c>compareinstances</c>, <c>getinstances</c>,
+    /// <c>getnilinstances</c> and <c>gethui</c>.
+    /// </summary>
+    /// <remarks>
+    /// These are cheap here only because the instance graph is managed: the bridge
+    /// already holds every instance Luau has been handed, and one userdata per instance,
+    /// so the whole group is bookkeeping rather than engine access.
+    ///
+    /// The honest limit on <c>getinstances</c> is that the emulator's registry holds the
+    /// instances Luau has seen, not every object a real client would have allocated.
+    /// There is no separate engine-side instance list for it to miss, so for this
+    /// emulator the two are the same set.
+    /// </remarks>
+    private void InstallExecutorInstanceGlobals(Lua L)
+    {
+        L.SetGlobalHostFunction("cloneref", lua =>
+        {
+            RobloxInstance instance = _bridge.CheckInstance(lua, 1);
+            _bridge.PushInstanceReference(lua, instance);
+            return 1;
+        });
+
+        L.SetGlobalHostFunction("compareinstances", lua =>
+        {
+            RobloxInstance a = _bridge.CheckInstance(lua, 1);
+            RobloxInstance b = _bridge.CheckInstance(lua, 2);
+
+            lua.PushBoolean(ReferenceEquals(a, b));
+            return 1;
+        });
+
+        L.SetGlobalHostFunction("getinstances", lua =>
+        {
+            PushInstanceList(lua, _bridge.KnownInstances);
+            return 1;
+        });
+
+        L.SetGlobalHostFunction("getnilinstances", lua =>
+        {
+            // "Currently unparented, and no longer part of the DataModel hierarchy." The
+            // DataModel itself has no parent but is the hierarchy, so it is excluded.
+            PushInstanceList(
+                lua,
+                [.. _bridge.KnownInstances.Where(i => i.Parent is null && !ReferenceEquals(i, DataModel))]);
+
+            return 1;
+        });
+
+        L.SetGlobalHostFunction("gethui", lua =>
+        {
+            _bridge.PushInstance(lua, GetHiddenUi());
+            return 1;
+        });
+    }
+
+    /// <summary>
+    /// The container <c>gethui</c> hands out, created once and parented to CoreGui.
+    /// </summary>
+    /// <remarks>
+    /// In a real executor this exists to hide UI from a game's own scans. There is
+    /// nothing scanning here, so what it actually provides is the documented contract: a
+    /// stable container that is not part of the place's own tree.
+    /// </remarks>
+    private RobloxInstance GetHiddenUi()
+    {
+        if (_hiddenUi is not null)
+            return _hiddenUi;
+
+        _hiddenUi = new RobloxInstance("Folder", "EmulatorHiddenUI")
+        {
+            Parent = DataModel.FindFirstChildOfClass("CoreGui"),
+        };
+
+        return _hiddenUi;
+    }
+
+    private void PushInstanceList(Lua L, IReadOnlyList<RobloxInstance> instances)
+    {
+        L.CreateTable(instances.Count, 0);
+
+        for (int i = 0; i < instances.Count; i++)
+        {
+            _bridge.PushInstance(L, instances[i]);
+            L.RawSetI(-2, i + 1);
+        }
+    }
+
+    // ------------------------------------------------------- signal globals
+
+    /// <summary>
+    /// <c>firesignal</c> and <c>getconnections</c>.
+    /// </summary>
+    /// <remarks>
+    /// <c>firesignal</c> runs the handlers inline, which sUNC requires ("invokes all
+    /// connections immediately"). That is safe even though the emulator otherwise queues
+    /// events, because the reason for queueing is that engine events are raised from
+    /// inside property setters while the tree is being walked. A script calling
+    /// firesignal is not inside such a walk.
+    /// </remarks>
+    private void InstallSignalGlobals(Lua L)
+    {
+        L.SetGlobalHostFunction("firesignal", lua =>
+        {
+            RobloxSignal? signal = _bridge.ToSignal(lua, 1);
+            if (signal is null)
+                return lua.RaiseError("firesignal expects an RBXScriptSignal");
+
+            int argumentCount = lua.Top - 1;
+
+            foreach (RobloxSignal.Connection connection in signal.Snapshot())
+            {
+                if (!connection.Connected || !connection.Enabled)
+                    continue;
+
+                FireHandler(lua, signal, connection.HandlerRef, 2, argumentCount);
+            }
+
+            return 0;
+        });
+
+        L.SetGlobalHostFunction("getconnections", lua =>
+        {
+            RobloxSignal? signal = _bridge.ToSignal(lua, 1);
+            if (signal is null)
+                return lua.RaiseError("getconnections expects an RBXScriptSignal");
+
+            IReadOnlyList<RobloxSignal.Connection> connections = signal.Snapshot();
+
+            lua.CreateTable(connections.Count, 0);
+
+            for (int i = 0; i < connections.Count; i++)
+            {
+                PushConnectionObject(lua, signal, connections[i]);
+                lua.RawSetI(-2, i + 1);
+            }
+
+            return 1;
+        });
+    }
+
+    /// <summary>
+    /// Calls one handler with <paramref name="count"/> arguments taken from the stack
+    /// starting at <paramref name="firstArgument"/>.
+    /// </summary>
+    /// <remarks>
+    /// Protected, and a failure is reported rather than raised: Roblox runs each
+    /// connection on a thread of its own, so one handler erroring does not stop the
+    /// others or fail the caller. <c>PCall</c> rather than <c>Call</c> for the reason
+    /// every host function here uses it - a Luau error must not unwind a managed frame.
+    /// </remarks>
+    private void FireHandler(Lua L, RobloxSignal signal, int handlerRef, int firstArgument, int count)
+    {
+        int baseTop = L.Top;
+
+        try
+        {
+            if (L.GetRef(handlerRef) != LuaType.Function)
+                return;
+
+            for (int i = 0; i < count; i++)
+                L.PushValue(firstArgument + i);
+
+            if (L.PCall(count, 0) != LuaStatus.Ok)
+            {
+                string error = L.ToStringValue(-1) ?? "unknown error";
+                _context.Console.Error($"{signal.Name} handler failed: {error}");
+            }
+        }
+        finally
+        {
+            L.Top = baseTop;
+        }
+    }
+
+    /// <summary>
+    /// Builds the connection object <c>getconnections</c> returns.
+    /// </summary>
+    /// <remarks>
+    /// sUNC specifies this as a custom object with exactly these five fields and five
+    /// methods. Every connection the emulator has is made from Luau by the running
+    /// script, so <c>LuaConnection</c> is always true and <c>ForeignState</c> always
+    /// false; there is no second Luau state here for one to come from. <c>Thread</c> is
+    /// the thread that called Connect, recorded at that point because it cannot be
+    /// recovered afterwards.
+    /// </remarks>
+    private void PushConnectionObject(Lua L, RobloxSignal signal, RobloxSignal.Connection connection)
+    {
+        L.CreateTable(0, 10);
+        int objectIdx = L.AbsIndex(-1);
+
+        L.PushBoolean(connection.Enabled && connection.Connected);
+        L.SetField(objectIdx, "Enabled");
+
+        L.PushBoolean(false);
+        L.SetField(objectIdx, "ForeignState");
+
+        L.PushBoolean(true);
+        L.SetField(objectIdx, "LuaConnection");
+
+        if (L.GetRef(connection.HandlerRef) != LuaType.Function)
+        {
+            L.Pop();
+            L.PushNil();
+        }
+
+        L.SetField(objectIdx, "Function");
+
+        if (connection.ThreadRef == Lua.NoRef || L.GetRef(connection.ThreadRef) != LuaType.Thread)
+        {
+            if (connection.ThreadRef != Lua.NoRef)
+                L.Pop();
+
+            L.PushNil();
+        }
+
+        L.SetField(objectIdx, "Thread");
+
+        L.SetHostFunction(objectIdx, "Fire", lua =>
+        {
+            if (!connection.Connected || !connection.Enabled)
+                return 0;
+
+            FireHandler(lua, signal, connection.HandlerRef, 2, lua.Top - 1);
+            return 0;
+        });
+
+        L.SetHostFunction(objectIdx, "Defer", lua =>
+        {
+            if (!connection.Connected || !connection.Enabled)
+                return 0;
+
+            Action<Lua, int, int>? defer = _context.DeferCall;
+            if (defer is null)
+                return lua.RaiseError("Defer: the task scheduler is not installed");
+
+            int argumentCount = lua.Top - 1;
+            int restoreTo = lua.Top;
+
+            if (lua.GetRef(connection.HandlerRef) != LuaType.Function)
+            {
+                lua.Top = restoreTo;
+                return 0;
+            }
+
+            // The scheduler reads its arguments off the stack, so the handler and the
+            // arguments are laid out contiguously above the call's own.
+            int handlerIdx = lua.Top;
+
+            for (int i = 0; i < argumentCount; i++)
+                lua.PushValue(2 + i);
+
+            defer(lua, handlerIdx, handlerIdx + 1);
+
+            lua.Top = restoreTo;
+            return 0;
+        });
+
+        L.SetHostFunction(objectIdx, "Disconnect", lua =>
+        {
+            signal.Disconnect(connection);
+            return 0;
+        });
+
+        L.SetHostFunction(objectIdx, "Disable", _ =>
+        {
+            connection.Enabled = false;
+            return 0;
+        });
+
+        L.SetHostFunction(objectIdx, "Enable", _ =>
+        {
+            connection.Enabled = true;
+            return 0;
+        });
+    }
+
+    private void InstallInstanceConstructor(Lua L)
+    {
+        L.CreateTable(0, 2);
+
+        L.SetHostFunction(-1, "new", lua =>
+        {
+            string className = lua.CheckString(1);
+
+            if (!RobloxClassHierarchy.IsKnownClass(className))
+            {
+                // Create it anyway - the hierarchy table is a subset of Roblox's API, and
+                // refusing an unknown class would break scripts using a class the
+                // emulator simply has not catalogued. IsA on it falls back to exact match.
+                _context.NoteApproximated(
+                    "Instance.new",
+                    $"'{className}' is not in the emulator's class table; it was created, but IsA only matches its own name");
+            }
+
+            var instance = new RobloxInstance(className);
+
+            if (!lua.IsNoneOrNil(2))
+            {
+                RobloxInstance? parent = _bridge.ToInstance(lua, 2);
+                if (parent is null)
+                    return lua.RaiseError("Instance.new: the second argument must be an Instance or nil");
+
+                instance.Parent = parent;
+            }
+
+            _bridge.PushInstance(lua, instance);
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "fromExisting", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            _bridge.PushInstance(lua, self.Clone());
+            return 1;
+        });
+
+        L.SetGlobal("Instance");
+    }
+
+    /// <summary>
+    /// Implements <c>typeof</c>, which differs from <c>type</c> on Roblox values.
+    /// </summary>
+    private int TypeOf(Lua L)
+    {
+        if (L.Top < 1)
+            return L.RaiseError("typeof expects a value");
+
+        // Userdata carries __type in its metatable; prelude value types carry it as a
+        // plain field on their metatable too.
+        if (L.GetMetatable(1))
+        {
+            if (L.GetField(-1, "__type") == LuaType.String)
+            {
+                string typeName = L.ToStringValue(-1)!;
+                L.Pop(2);
+                L.PushString(typeName);
+                return 1;
+            }
+
+            L.Pop(2);
+        }
+
+        // Prelude types are tables; identify them by the shape of their members, which is
+        // how a script would recognise them too.
+        if (L.IsTable(1))
+        {
+            string? inferred = InferPreludeType(L);
+            if (inferred is not null)
+            {
+                L.PushString(inferred);
+                return 1;
+            }
+        }
+
+        L.PushString(L.TypeName(1));
+        return 1;
+    }
+
+    private static string? InferPreludeType(Lua L)
+    {
+        if (HasFields(L, 1, "R00", "R11"))
+            return "CFrame";
+
+        if (HasFields(L, 1, "X", "Y", "Z"))
+            return "Vector3";
+
+        if (HasFields(L, 1, "R", "G", "B"))
+            return "Color3";
+
+        if (HasFields(L, 1, "Scale", "Offset"))
+            return "UDim";
+
+        if (HasFields(L, 1, "X", "Y"))
+            return "Vector2";
+
+        return null;
+    }
+
+    private static bool HasFields(Lua L, int idx, params string[] fields)
+    {
+        int absolute = L.AbsIndex(idx);
+
+        foreach (string field in fields)
+        {
+            bool present = L.GetField(absolute, field) != LuaType.Nil;
+            L.Pop();
+
+            if (!present)
+                return false;
+        }
+
+        return true;
+    }
+}

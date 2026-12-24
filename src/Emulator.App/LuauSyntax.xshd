@@ -1,0 +1,211 @@
+<?xml version="1.0"?>
+<!-- Luau highlighting for AvalonEdit.
+     Covers Luau's additions over Lua 5.1 that matter when reading executor scripts:
+     continue, string interpolation with backticks, compound assignment, and type
+     annotation syntax. Roblox and executor globals are highlighted separately from
+     Luau's own so it is obvious at a glance which are emulated. -->
+<SyntaxDefinition name="Luau" extensions=".lua;.luau" xmlns="http://icsharpcode.net/sharpdevelop/syntaxdefinition/2008">
+
+  <Color name="Comment"       foreground="#6B7280" fontStyle="italic" />
+  <Color name="String"        foreground="#C8A36A" />
+  <Color name="Interpolation" foreground="#E0A33C" />
+  <Color name="Number"        foreground="#B5CEA8" />
+  <Color name="Keyword"       foreground="#C07CD8" fontWeight="bold" />
+  <Color name="SelfNil"       foreground="#D86A6A" />
+  <Color name="StdLib"        foreground="#6FA8D4" />
+  <Color name="RobloxGlobal"  foreground="#4FB477" />
+  <Color name="ExecutorApi"   foreground="#E08A4C" fontWeight="bold" />
+  <Color name="TypeName"      foreground="#8AB4C8" />
+  <Color name="Operator"      foreground="#A9B2C0" />
+
+  <RuleSet>
+
+    <Span color="Comment" multiline="true">
+      <Begin>--\[\[</Begin>
+      <End>\]\]</End>
+    </Span>
+
+    <Span color="Comment">
+      <Begin>--</Begin>
+    </Span>
+
+    <Span color="String" multiline="true">
+      <Begin>\[\[</Begin>
+      <End>\]\]</End>
+    </Span>
+
+    <!-- Backtick interpolated strings are Luau-only. -->
+    <Span color="String">
+      <Begin>`</Begin>
+      <End>`</End>
+      <RuleSet>
+        <Span color="Interpolation">
+          <Begin>\{</Begin>
+          <End>\}</End>
+        </Span>
+        <Span begin="\\" end="." />
+      </RuleSet>
+    </Span>
+
+    <Span color="String">
+      <Begin>"</Begin>
+      <End>"</End>
+      <RuleSet>
+        <Span begin="\\" end="." />
+      </RuleSet>
+    </Span>
+
+    <Span color="String">
+      <Begin>'</Begin>
+      <End>'</End>
+      <RuleSet>
+        <Span begin="\\" end="." />
+      </RuleSet>
+    </Span>
+
+    <Keywords color="Keyword">
+      <Word>and</Word>
+      <Word>break</Word>
+      <Word>continue</Word>
+      <Word>do</Word>
+      <Word>else</Word>
+      <Word>elseif</Word>
+      <Word>end</Word>
+      <Word>for</Word>
+      <Word>function</Word>
+      <Word>if</Word>
+      <Word>in</Word>
+      <Word>local</Word>
+      <Word>not</Word>
+      <Word>or</Word>
+      <Word>repeat</Word>
+      <Word>return</Word>
+      <Word>then</Word>
+      <Word>until</Word>
+      <Word>while</Word>
+      <Word>export</Word>
+      <Word>type</Word>
+    </Keywords>
+
+    <Keywords color="SelfNil">
+      <Word>self</Word>
+      <Word>nil</Word>
+      <Word>true</Word>
+      <Word>false</Word>
+    </Keywords>
+
+    <Keywords color="StdLib">
+      <Word>print</Word>
+      <Word>warn</Word>
+      <Word>error</Word>
+      <Word>assert</Word>
+      <Word>pcall</Word>
+      <Word>xpcall</Word>
+      <Word>select</Word>
+      <Word>type</Word>
+      <Word>typeof</Word>
+      <Word>tostring</Word>
+      <Word>tonumber</Word>
+      <Word>pairs</Word>
+      <Word>ipairs</Word>
+      <Word>next</Word>
+      <Word>rawget</Word>
+      <Word>rawset</Word>
+      <Word>rawequal</Word>
+      <Word>rawlen</Word>
+      <Word>setmetatable</Word>
+      <Word>getmetatable</Word>
+      <Word>unpack</Word>
+      <Word>require</Word>
+      <Word>string</Word>
+      <Word>table</Word>
+      <Word>math</Word>
+      <Word>os</Word>
+      <Word>coroutine</Word>
+      <Word>bit32</Word>
+      <Word>utf8</Word>
+      <Word>buffer</Word>
+      <Word>task</Word>
+      <Word>_G</Word>
+    </Keywords>
+
+    <Keywords color="RobloxGlobal">
+      <Word>game</Word>
+      <Word>workspace</Word>
+      <Word>script</Word>
+      <Word>Instance</Word>
+      <Word>Enum</Word>
+      <Word>Vector3</Word>
+      <Word>Vector2</Word>
+      <Word>CFrame</Word>
+      <Word>Color3</Word>
+      <Word>UDim</Word>
+      <Word>UDim2</Word>
+      <Word>Ray</Word>
+      <Word>Region3</Word>
+      <Word>NumberRange</Word>
+      <Word>NumberSequence</Word>
+      <Word>ColorSequence</Word>
+      <Word>BrickColor</Word>
+      <Word>Random</Word>
+      <Word>wait</Word>
+      <Word>spawn</Word>
+      <Word>delay</Word>
+      <Word>tick</Word>
+      <Word>time</Word>
+    </Keywords>
+
+    <Keywords color="ExecutorApi">
+      <Word>getgenv</Word>
+      <Word>getrenv</Word>
+      <Word>getreg</Word>
+      <Word>getgc</Word>
+      <Word>getfenv</Word>
+      <Word>setfenv</Word>
+      <Word>identifyexecutor</Word>
+      <Word>getexecutorname</Word>
+      <Word>request</Word>
+      <Word>http_request</Word>
+      <Word>syn</Word>
+      <Word>HttpGet</Word>
+      <Word>HttpGetAsync</Word>
+      <Word>readfile</Word>
+      <Word>writefile</Word>
+      <Word>appendfile</Word>
+      <Word>isfile</Word>
+      <Word>isfolder</Word>
+      <Word>makefolder</Word>
+      <Word>listfiles</Word>
+      <Word>delfile</Word>
+      <Word>delfolder</Word>
+      <Word>getrawmetatable</Word>
+      <Word>setrawmetatable</Word>
+      <Word>setreadonly</Word>
+      <Word>isreadonly</Word>
+      <Word>hookfunction</Word>
+      <Word>hookmetamethod</Word>
+      <Word>checkcaller</Word>
+      <Word>getcallingscript</Word>
+      <Word>setclipboard</Word>
+      <Word>toclipboard</Word>
+      <Word>saveinstance</Word>
+      <Word>queue_on_teleport</Word>
+      <Word>rconsoleprint</Word>
+      <Word>rconsoleinfo</Word>
+      <Word>rconsolewarn</Word>
+      <Word>rconsoleerr</Word>
+    </Keywords>
+
+    <Rule color="Number">
+      \b0[xX][0-9a-fA-F_]+
+      |
+      (\b\d[\d_]*(\.[\d_]*)?|\.[\d_]+)([eE][+-]?[\d_]+)?
+    </Rule>
+
+    <Rule color="Operator">
+      \.\.|[+\-*/%^#=&lt;&gt;~]
+    </Rule>
+
+  </RuleSet>
+
+</SyntaxDefinition>

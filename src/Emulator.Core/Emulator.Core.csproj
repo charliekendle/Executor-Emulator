@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Emulator.Core</RootNamespace>
+    <Description>Executor API emulation, sandbox, HTTP interception and the Roblox object model</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Emulator.Luau\Emulator.Luau.csproj" />
+  </ItemGroup>
+
+  <!-- The Roblox value types are Luau source compiled at startup; ship it in the assembly. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Roblox\Prelude.luau" LogicalName="Emulator.Core.Roblox.Prelude.luau" />
+    <!-- Roblox's reflection database, vendored from rbx-dom. See ReflectionDatabase.md
+         for provenance, licence and how to refresh it. -->
+    <EmbeddedResource Include="Roblox\ReflectionDatabase.json.gz" LogicalName="Emulator.Core.Roblox.ReflectionDatabase.json.gz" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,590 @@
+<Window x:Class="Emulator.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:avalon="clr-namespace:ICSharpCode.AvalonEdit;assembly=ICSharpCode.AvalonEdit"
+        Title="Executor Emulator"
+        Height="880" Width="1500"
+        MinHeight="560" MinWidth="1080"
+        Background="{StaticResource Background}"
+        WindowStartupLocation="CenterScreen">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- toolbar -->
+        <Border Grid.Row="0" Background="{StaticResource Surface}" Padding="10,8"
+                BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+                <Button x:Name="ExecuteButton" Style="{StaticResource PrimaryButton}" Click="OnExecute"
+                        ToolTip="Run the current editor contents (F5)">Execute</Button>
+                <Button x:Name="StopButton" Style="{StaticResource DangerButton}" Click="OnStop"
+                        IsEnabled="False" ToolTip="Interrupt the running script (Shift+F5)">Stop</Button>
+
+                <Separator Margin="8,0" Background="{StaticResource BorderBrushColor}" />
+
+                <Button Style="{StaticResource ToolButton}" Click="OnClear"
+                        ToolTip="Clear the output console">Clear</Button>
+                <Button Style="{StaticResource ToolButton}" Click="OnOpen"
+                        ToolTip="Open a .lua or .luau file (Ctrl+O)">Open</Button>
+                <Button Style="{StaticResource ToolButton}" Click="OnSave"
+                        ToolTip="Save the editor contents (Ctrl+S)">Save</Button>
+
+                <Separator Margin="8,0" Background="{StaticResource BorderBrushColor}" />
+
+                <!-- Game identity. Set before a run so scripts that gate on PlaceId take
+                     their real branch. -->
+                <TextBlock Text="Place ID" VerticalAlignment="Center" Margin="0,0,6,0"
+                           Foreground="{StaticResource Muted}" />
+                <TextBox x:Name="PlaceIdBox" Width="130" VerticalAlignment="Center"
+                         FontFamily="{StaticResource MonoFont}"
+                         ToolTip="The value reported as game.PlaceId. Identity only: this does not connect to the place or grant any session."
+                         LostFocus="OnPlaceIdChanged" KeyDown="OnPlaceIdKeyDown" />
+                <Button x:Name="ResolveButton" Style="{StaticResource ToolButton}" Click="OnResolvePlace"
+                        MinWidth="64" Margin="6,0,6,0"
+                        ToolTip="Look the place up on Roblox's public API to fill in the universe id and name. Needs HTTP enabled.">Resolve</Button>
+                <TextBlock x:Name="PlaceSummary" VerticalAlignment="Center" MaxWidth="260"
+                           TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}" />
+
+                <Separator Margin="8,0" Background="{StaticResource BorderBrushColor}" />
+
+                <Button Style="{StaticResource ToolButton}" Click="OnOpenSettings">Settings</Button>
+            </StackPanel>
+        </Border>
+
+        <!-- http notice -->
+        <Border x:Name="HttpNotice" Grid.Row="1" Background="#FF3A2E18" Padding="10,6"
+                BorderBrush="#FF5C4620" BorderThickness="0,0,0,1">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" MinWidth="110"
+                        Click="OnEnableHttp">Enable HTTP</Button>
+                <TextBlock VerticalAlignment="Center" Foreground="{StaticResource WarningBrush}"
+                           Text="Outbound HTTP is disabled. Scripts calling HttpGet or request will fail until you enable it." />
+            </DockPanel>
+        </Border>
+
+        <!-- body -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="250" MinWidth="180" />
+                <ColumnDefinition Width="4" />
+                <ColumnDefinition Width="*" MinWidth="420" />
+                <ColumnDefinition Width="4" />
+                <ColumnDefinition Width="340" MinWidth="240" />
+            </Grid.ColumnDefinitions>
+
+            <!-- left sidebar -->
+            <Border Grid.Column="0" Background="{StaticResource Surface}"
+                    BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,1,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0">
+                        <DockPanel DockPanel.Dock="Top">
+                            <!-- The button comes first: a DockPanel gives its remaining
+                                 space to the LAST child, which would stretch the button
+                                 across the header. -->
+                            <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" MinWidth="26"
+                                    Padding="6,1" Margin="0,6,8,0" Click="OnSaveToLibrary"
+                                    ToolTip="Save the editor contents to the library">+</Button>
+                            <TextBlock Text="SCRIPT LIBRARY" Style="{StaticResource SectionHeader}" />
+                        </DockPanel>
+                        <ListBox x:Name="LibraryList" MouseDoubleClick="OnLibraryOpen"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ContextMenu>
+                                <ContextMenu>
+                                    <MenuItem Header="Open" Click="OnLibraryOpen" />
+                                    <MenuItem Header="Delete" Click="OnLibraryDelete" />
+                                </ContextMenu>
+                            </ListBox.ContextMenu>
+                        </ListBox>
+                    </DockPanel>
+
+                    <GridSplitter Grid.Row="1" Height="4" HorizontalAlignment="Stretch" />
+
+                    <DockPanel Grid.Row="2">
+                        <TextBlock DockPanel.Dock="Top" Text="RUN HISTORY" Style="{StaticResource SectionHeader}" />
+                        <ListBox x:Name="HistoryList" MouseDoubleClick="OnHistoryOpen"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
+                    </DockPanel>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" />
+
+            <!-- centre tabs -->
+            <TabControl Grid.Column="2" x:Name="MainTabs" Background="{StaticResource Background}"
+                        BorderThickness="0">
+
+                <TabItem Header="Editor">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*" MinHeight="120" />
+                            <RowDefinition Height="4" />
+                            <RowDefinition Height="240" MinHeight="80" />
+                        </Grid.RowDefinitions>
+
+                        <avalon:TextEditor x:Name="Editor" Grid.Row="0"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="{StaticResource MonoSize}"
+                                           Background="{StaticResource Background}"
+                                           Foreground="{StaticResource Foreground}"
+                                           ShowLineNumbers="True"
+                                           WordWrap="False"
+                                           HorizontalScrollBarVisibility="Auto"
+                                           VerticalScrollBarVisibility="Auto" />
+
+                        <GridSplitter Grid.Row="1" Height="4" HorizontalAlignment="Stretch" />
+
+                        <!-- Output console. A RichTextBox would re-layout per line and
+                             cannot keep up with a script printing thousands of lines, so
+                             the console is a virtualised list the UI appends to in
+                             batches. -->
+                        <DockPanel Grid.Row="2" Background="{StaticResource Surface}">
+                            <Border DockPanel.Dock="Top" Background="{StaticResource SurfaceRaised}"
+                                    Padding="8,4" BorderBrush="{StaticResource BorderBrushColor}"
+                                    BorderThickness="0,1,0,1">
+                                <DockPanel>
+                                    <TextBlock Text="OUTPUT" Foreground="{StaticResource Muted}"
+                                               FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                        <Button x:Name="CopyOutputButton" Style="{StaticResource ToolButton}"
+                                                MinWidth="48" Padding="8,1" Margin="0,0,10,0"
+                                                VerticalAlignment="Center" Click="OnCopyOutput"
+                                                ToolTip="Copy the selected lines, or the whole output when nothing is selected">Copy</Button>
+                                        <CheckBox x:Name="AutoScrollBox" Content="Auto-scroll" IsChecked="True"
+                                                  Margin="0,0,10,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="ConsoleStatus" VerticalAlignment="Center"
+                                                   Foreground="{StaticResource Muted}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <ListBox x:Name="ConsoleList"
+                                     SelectionMode="Extended"
+                                     FontFamily="{StaticResource MonoFont}"
+                                     FontSize="{StaticResource MonoSize}"
+                                     VirtualizingPanel.IsVirtualizing="True"
+                                     VirtualizingPanel.VirtualizationMode="Recycling"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding Display}" Foreground="{Binding Brush}"
+                                                   FontFamily="{StaticResource MonoFont}"
+                                                   TextWrapping="NoWrap" />
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </DockPanel>
+                    </Grid>
+                </TabItem>
+
+                <!-- HTTP inspector -->
+                <TabItem Header="HTTP Inspector">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="340" MinWidth="220" />
+                            <ColumnDefinition Width="4" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <DockPanel Grid.Column="0" Background="{StaticResource Surface}">
+                            <Border DockPanel.Dock="Top" Background="{StaticResource SurfaceRaised}" Padding="8,4"
+                                    BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
+                                <DockPanel>
+                                    <TextBlock Text="REQUESTS" Foreground="{StaticResource Muted}"
+                                               FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}"
+                                            MinWidth="54" Padding="8,2" Click="OnClearHttp">Clear</Button>
+                                </DockPanel>
+                            </Border>
+                            <ListBox x:Name="HttpList" SelectionChanged="OnHttpSelectionChanged"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Margin="0,2">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Border Background="{Binding StatusBrush}" CornerRadius="3"
+                                                        Padding="5,1" Margin="0,0,6,0">
+                                                    <TextBlock Text="{Binding StatusLabel}" FontSize="10"
+                                                               FontWeight="Bold" Foreground="#FF14161A" />
+                                                </Border>
+                                                <TextBlock Text="{Binding Method}" FontWeight="SemiBold"
+                                                           Foreground="{StaticResource Muted}" FontSize="11" />
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding Url}" TextTrimming="CharacterEllipsis"
+                                                       FontSize="11" Margin="0,2,0,0" />
+                                            <TextBlock Text="{Binding Detail}" Foreground="{StaticResource Muted}"
+                                                       FontSize="10" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </DockPanel>
+
+                        <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" />
+
+                        <Grid Grid.Column="2">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+
+                            <Border Grid.Row="0" Background="{StaticResource SurfaceRaised}" Padding="10,8"
+                                    BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
+                                <DockPanel>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                        <Button x:Name="SaveResponseButton" Style="{StaticResource ToolButton}"
+                                                Click="OnSaveResponse" IsEnabled="False" MinWidth="110"
+                                                ToolTip="Save the response body as a .lua file">Save as .lua</Button>
+                                        <Button x:Name="LoadIntoEditorButton" Style="{StaticResource ToolButton}"
+                                                Click="OnLoadResponseIntoEditor" IsEnabled="False" MinWidth="120"
+                                                ToolTip="Put the response body in the editor. It is not executed.">Load in editor</Button>
+                                    </StackPanel>
+                                    <TextBlock x:Name="HttpDetailHeader" VerticalAlignment="Center"
+                                               Text="Select a request to inspect it."
+                                               TextTrimming="CharacterEllipsis" />
+                                </DockPanel>
+                            </Border>
+
+                            <TabControl Grid.Row="1" Background="{StaticResource Background}" BorderThickness="0">
+                                <TabItem Header="Response body">
+                                    <TextBox x:Name="ResponseBodyBox" IsReadOnly="True"
+                                             FontFamily="{StaticResource MonoFont}"
+                                             FontSize="{StaticResource MonoSize}"
+                                             VerticalScrollBarVisibility="Auto"
+                                             HorizontalScrollBarVisibility="Auto"
+                                             TextWrapping="NoWrap" BorderThickness="0"
+                                             Background="{StaticResource Background}" />
+                                </TabItem>
+                                <TabItem Header="Headers">
+                                    <TextBox x:Name="HeadersBox" IsReadOnly="True"
+                                             FontFamily="{StaticResource MonoFont}"
+                                             FontSize="{StaticResource MonoSize}"
+                                             VerticalScrollBarVisibility="Auto"
+                                             TextWrapping="NoWrap" BorderThickness="0"
+                                             Background="{StaticResource Background}" />
+                                </TabItem>
+                                <TabItem Header="Request">
+                                    <TextBox x:Name="RequestBox" IsReadOnly="True"
+                                             FontFamily="{StaticResource MonoFont}"
+                                             FontSize="{StaticResource MonoSize}"
+                                             VerticalScrollBarVisibility="Auto"
+                                             TextWrapping="NoWrap" BorderThickness="0"
+                                             Background="{StaticResource Background}" />
+                                </TabItem>
+                            </TabControl>
+                        </Grid>
+                    </Grid>
+                </TabItem>
+
+                <!-- environment explorer -->
+                <TabItem Header="Environment Explorer">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Border Grid.Row="0" Background="{StaticResource SurfaceRaised}" Padding="10,8"
+                                BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}"
+                                        Click="OnRefreshExplorer" MinWidth="80">Refresh</Button>
+                                <TextBlock VerticalAlignment="Center" Foreground="{StaticResource Muted}"
+                                           Text="The emulated DataModel. Refresh after a run to see what a script created." />
+                            </DockPanel>
+                        </Border>
+
+                        <Grid Grid.Row="1">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="4" />
+                                <ColumnDefinition Width="320" />
+                            </Grid.ColumnDefinitions>
+
+                            <TreeView x:Name="ExplorerTree" Grid.Column="0" Margin="4"
+                                      SelectedItemChanged="OnExplorerSelectionChanged">
+                                <TreeView.ItemTemplate>
+                                    <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding Name}" />
+                                            <TextBlock Text="{Binding ClassSuffix}" Margin="6,0,0,0"
+                                                       Foreground="{StaticResource Muted}" FontSize="11" />
+                                        </StackPanel>
+                                    </HierarchicalDataTemplate>
+                                </TreeView.ItemTemplate>
+                            </TreeView>
+
+                            <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" />
+
+                            <TextBox x:Name="ExplorerDetail" Grid.Column="2" IsReadOnly="True"
+                                     FontFamily="{StaticResource MonoFont}" FontSize="12"
+                                     VerticalScrollBarVisibility="Auto" BorderThickness="1,0,0,0"
+                                     Background="{StaticResource Background}" TextWrapping="NoWrap" />
+                        </Grid>
+                    </Grid>
+                </TabItem>
+
+                <!-- settings -->
+                <TabItem Header="Settings" x:Name="SettingsTab">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                        <StackPanel MaxWidth="720" HorizontalAlignment="Left">
+
+                            <TextBlock Text="NETWORK" Style="{StaticResource SectionHeader}" Margin="0,0,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <CheckBox x:Name="AllowHttpBox" Content="Allow outbound HTTP requests"
+                                              Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
+                                    <CheckBox x:Name="PromptPerHostBox" Content="Ask before the first request to each host"
+                                              Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
+                                    <CheckBox x:Name="FollowRedirectsBox" Content="Follow redirects (hides 301/302 from the inspector)"
+                                              Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
+
+                                    <Grid Margin="0,10,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="200" />
+                                            <ColumnDefinition Width="120" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Request timeout (seconds)"
+                                                   VerticalAlignment="Center" Margin="0,3" />
+                                        <TextBox Grid.Row="0" Grid.Column="1" x:Name="HttpTimeoutBox"
+                                                 LostFocus="OnSettingsChanged" Margin="0,3" />
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Max response size (MB)"
+                                                   VerticalAlignment="Center" Margin="0,3" />
+                                        <TextBox Grid.Row="1" Grid.Column="1" x:Name="MaxResponseBox"
+                                                 LostFocus="OnSettingsChanged" Margin="0,3" />
+                                    </Grid>
+
+                                    <TextBlock Margin="0,10,0,0" TextWrapping="Wrap"
+                                               Foreground="{StaticResource Muted}"
+                                               Text="Approved and refused hosts last for this session only." />
+
+                                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                        <Button Style="{StaticResource ToolButton}" Click="OnResetHostDecisions"
+                                                MinWidth="160">Reset host decisions</Button>
+                                        <TextBlock x:Name="HostDecisionSummary" VerticalAlignment="Center"
+                                                   Foreground="{StaticResource Muted}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="EXECUTION" Style="{StaticResource SectionHeader}" Margin="0,8,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="200" />
+                                            <ColumnDefinition Width="120" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Script timeout (seconds)"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Column="1" x:Name="ScriptTimeoutBox" LostFocus="OnSettingsChanged" />
+                                    </Grid>
+                                    <CheckBox x:Name="WarnDangerousBox" Margin="0,10,0,0"
+                                              Content="Report filesystem writes and other sensitive calls in the console"
+                                              Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
+
+                                    <CheckBox x:Name="AllowLoadstringBox" Margin="0,10,0,0"
+                                              Content="Allow loadstring (lets a script compile and run code it fetched)"
+                                              Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
+                                    <TextBlock Margin="24,2,0,0" TextWrapping="Wrap" Opacity="0.7"
+                                               Text="Off by default. Downloaded code still appears in the HTTP Inspector either way; this decides whether a script can run it without you reading it first. Every call is logged." />
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="IDENTITY" Style="{StaticResource SectionHeader}" Margin="0,8,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="200" />
+                                            <ColumnDefinition Width="260" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="game.PlaceId" Margin="0,3"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Row="0" Grid.Column="1" x:Name="SettingsPlaceIdBox"
+                                                 Margin="0,3" LostFocus="OnIdentityChanged" />
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="game.GameId (universe)" Margin="0,3"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Row="1" Grid.Column="1" x:Name="GameIdBox"
+                                                 Margin="0,3" LostFocus="OnIdentityChanged" />
+
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="game.Name" Margin="0,3"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Row="2" Grid.Column="1" x:Name="PlaceNameBox"
+                                                 Margin="0,3" LostFocus="OnIdentityChanged" />
+
+                                        <TextBlock Grid.Row="3" Grid.Column="0" Text="LocalPlayer.Name" Margin="0,3"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Row="3" Grid.Column="1" x:Name="LocalUserNameBox"
+                                                 Margin="0,3" LostFocus="OnIdentityChanged" />
+
+                                        <TextBlock Grid.Row="4" Grid.Column="0" Text="LocalPlayer.UserId" Margin="0,3"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Row="4" Grid.Column="1" x:Name="LocalUserIdBox"
+                                                 Margin="0,3" LostFocus="OnIdentityChanged" />
+                                    </Grid>
+
+                                    <TextBlock Margin="0,10,0,0" TextWrapping="Wrap"
+                                               Foreground="{StaticResource WarningBrush}"
+                                               Text="These values are what scripts read. They are identity only: the emulator is not connected to the place and holds no Roblox session, so anything needing real authentication still fails." />
+
+                                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                        <Button Style="{StaticResource ToolButton}" Click="OnNewJobId" MinWidth="130">New JobId</Button>
+                                        <TextBlock x:Name="JobIdLabel" VerticalAlignment="Center"
+                                                   FontFamily="{StaticResource MonoFont}" FontSize="11"
+                                                   Foreground="{StaticResource Muted}" />
+                                    </StackPanel>
+
+                                    <TextBlock Margin="0,6,0,0" Foreground="{StaticResource Muted}">
+                                        LocalPlayer and the character rig are built when the environment starts, so changes to the name and user id apply after Restart environment.
+                                    </TextBlock>
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="EXECUTOR IDENTITY" Style="{StaticResource SectionHeader}" Margin="0,8,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="200" />
+                                            <ColumnDefinition Width="260" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="identifyexecutor() returns"
+                                                   VerticalAlignment="Center" />
+                                        <TextBox Grid.Column="1" x:Name="ExecutorNameBox" LostFocus="OnSettingsChanged" />
+                                    </Grid>
+                                    <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="Naming a real executor here will make scripts take code paths this emulator cannot honour, and the unsupported APIs will still fail." />
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="WORKSPACE" Style="{StaticResource SectionHeader}" Margin="0,8,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <TextBlock Text="Every emulated filesystem call is confined to this folder:"
+                                               Foreground="{StaticResource Muted}" TextWrapping="Wrap" />
+                                    <TextBox x:Name="WorkspacePathBox" IsReadOnly="True" Margin="0,6"
+                                             FontFamily="{StaticResource MonoFont}" FontSize="11" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource ToolButton}" Click="OnOpenWorkspace"
+                                                MinWidth="130">Open folder</Button>
+                                        <Button Style="{StaticResource ToolButton}" Click="OnRestartEnvironment"
+                                                MinWidth="170">Restart environment</Button>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="ABOUT" Style="{StaticResource SectionHeader}" Margin="0,8,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <TextBlock x:Name="AboutBox" TextWrapping="Wrap"
+                                               FontFamily="{StaticResource MonoFont}" FontSize="11" />
+                                    <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="This is a standalone analysis environment. It does not inject into, attach to, or communicate with the Roblox client, and it never executes a downloaded script on its own." />
+                                </StackPanel>
+                            </Border>
+
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+            </TabControl>
+
+            <GridSplitter Grid.Column="3" Width="4" HorizontalAlignment="Stretch" />
+
+            <!-- right sidebar -->
+            <Border Grid.Column="4" Background="{StaticResource Surface}"
+                    BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="1,0,0,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="4" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Background="{StaticResource SurfaceRaised}" Padding="10,8"
+                            BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
+                        <StackPanel>
+                            <TextBlock x:Name="RunStatus" Text="Ready" FontWeight="SemiBold" />
+                            <TextBlock x:Name="RunDetail" Foreground="{StaticResource Muted}" FontSize="11"
+                                       Margin="0,2,0,0" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+
+                    <DockPanel Grid.Row="1">
+                        <TextBlock DockPanel.Dock="Top" Text="EMULATION NOTES" Style="{StaticResource SectionHeader}" />
+                        <TextBlock DockPanel.Dock="Top" Margin="8,0,8,6" TextWrapping="Wrap" FontSize="11"
+                                   Foreground="{StaticResource Muted}"
+                                   Text="APIs this run used that the emulator cannot reproduce faithfully." />
+                        <ListBox x:Name="NotesList" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding}" TextWrapping="Wrap" FontSize="11"
+                                               Foreground="{StaticResource WarningBrush}" />
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+
+                    <GridSplitter Grid.Row="2" Height="4" HorizontalAlignment="Stretch" />
+
+                    <DockPanel Grid.Row="3">
+                        <TextBlock DockPanel.Dock="Top" Text="RECENT REQUESTS" Style="{StaticResource SectionHeader}" />
+                        <ListBox x:Name="HttpSummaryList" MouseDoubleClick="OnHttpSummaryOpen"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" Margin="0,1">
+                                        <Border Background="{Binding StatusBrush}" CornerRadius="3"
+                                                Padding="4,0" Margin="0,0,6,0" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding StatusLabel}" FontSize="10"
+                                                       FontWeight="Bold" Foreground="#FF14161A" />
+                                        </Border>
+                                        <TextBlock Text="{Binding ShortUrl}" FontSize="11"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- status bar -->
+        <Border Grid.Row="3" Background="{StaticResource Surface}" Padding="10,4"
+                BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,1,0,0">
+            <DockPanel>
+                <TextBlock x:Name="StatusLeft" Foreground="{StaticResource Muted}" FontSize="11" />
+                <TextBlock x:Name="StatusRight" DockPanel.Dock="Right" HorizontalAlignment="Right"
+                           Foreground="{StaticResource Muted}" FontSize="11"
+                           FontFamily="{StaticResource MonoFont}" />
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

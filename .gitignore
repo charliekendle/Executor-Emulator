@@ -1,0 +1,39 @@
+# Build output
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+artifacts/
+publish/
+
+# Native build
+native/build/
+# The Luau source is fetched by native/build-native.ps1 rather than vendored:
+# it is ~70 MB and pinned by tag, so committing it would dominate the repository.
+native/luau/
+native/_build.bat
+native/_dump.bat
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local emulator state lives in %LOCALAPPDATA%\ExecutorEmulator, not here.
+# These remain so a database copied into the tree for inspection is never committed.
+*.db
+*.db-shm
+*.db-wal
+
+# Working notes, not part of the published source: HANDOFF.md is the engineering
+# log and NEW_PROMPT.md resumes a session, both full of local paths and
+# point-in-time state. AGENTS.md is published - it is for agents working in a clone.
+HANDOFF.md
+NEW_PROMPT.md
