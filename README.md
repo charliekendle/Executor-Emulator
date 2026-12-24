@@ -56,6 +56,8 @@ are used here only to describe what this emulates.
 
 The editor with the output console below, the script library and run history on the
 left, and run status, emulation notes and recent requests on the right.
+<img width="1919" height="999" alt="image" src="https://github.com/user-attachments/assets/f6219913-17bc-4a33-a55a-7af7f9e33bf3" />
+<img width="1918" height="1009" alt="image" src="https://github.com/user-attachments/assets/3e8a7b40-e7ff-4ae0-bff0-85a905fe996c" />
 
 ---
 
