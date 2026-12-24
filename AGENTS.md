@@ -78,9 +78,9 @@ work, not that they exist. **Read the relevant page before implementing anything
 the docs have corrected wrong assumptions here more than once (`lz4decompress` takes no size
 argument; `getfunctionhash` must hash constants as well as instructions).
 
-sUNC's own runner does not run outside its place, and a deobfuscated copy circulates on
-GitHub. **Do not vendor it, run it, or port tests out of it.** Where its observable
-behaviour and the published docs disagree, prefer the docs and write down why.
+sUNC's own runner does not run outside its place, so the published documentation is what
+to measure against. **Do not bring in code from someone else's closed product.** Where
+observed behaviour and the docs disagree, prefer the docs and write down why.
 
 ## Data, not hand-written tables
 

@@ -14,9 +14,15 @@
 .PARAMETER Publish
     Produce a distributable folder in artifacts/.
 
+.PARAMETER Release
+    Produce the zips to attach to a GitHub release, with SHA-256 checksums: a
+    self-contained build that needs nothing preinstalled, and the small
+    framework-dependent one. Implies -Publish.
+
 .EXAMPLE
     .\build.ps1 -Test
     .\build.ps1 -Publish
+    .\build.ps1 -Release
 #>
 [CmdletBinding()]
 param(
@@ -25,8 +31,11 @@ param(
 
     [switch]$SkipNative,
     [switch]$Test,
-    [switch]$Publish
+    [switch]$Publish,
+    [switch]$Release
 )
+
+if ($Release) { $Publish = $true }
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -99,6 +108,58 @@ if ($Publish) {
     Write-Host ''
     Write-Host "Needs the .NET 10 Desktop Runtime (x64) on the target machine:" -ForegroundColor DarkGray
     Write-Host "  https://dotnet.microsoft.com/download/dotnet/10.0" -ForegroundColor DarkGray
+}
+
+# ---------------------------------------------------------------- release
+
+if ($Release) {
+    # The version comes from Directory.Build.props and nowhere else, so the zip name,
+    # the About box and identifyexecutor() cannot disagree with each other.
+    $props = [xml](Get-Content (Join-Path $root 'Directory.Build.props'))
+    $version = $props.Project.PropertyGroup.Version
+    if (-not $version) { throw 'Could not read <Version> from Directory.Build.props.' }
+
+    $artifacts = Join-Path $root 'artifacts'
+    $selfContained = Join-Path $artifacts 'self-contained'
+
+    Invoke-Step "Publishing self-contained ($version)" {
+        & dotnet publish (Join-Path $root 'src\Emulator.App\Emulator.App.csproj') `
+            -c $Configuration -r win-x64 --self-contained true -o $selfContained --nologo
+    }
+
+    # Same reason as the framework-dependent publish: the app cannot start without it.
+    $scDll = Join-Path $selfContained 'LuauHost.dll'
+    if (-not (Test-Path $scDll)) { Copy-Item $nativeDll $scDll }
+
+    Invoke-Step 'Packaging' {
+        $zips = @(
+            @{ From = Join-Path $artifacts 'ExecutorEmulator'; Name = "ExecutorEmulator-$version-win-x64-framework-dependent.zip" }
+            @{ From = $selfContained;                          Name = "ExecutorEmulator-$version-win-x64-self-contained.zip" }
+        )
+
+        foreach ($zip in $zips) {
+            $to = Join-Path $artifacts $zip.Name
+            if (Test-Path $to) { Remove-Item $to -Force }
+            Compress-Archive -Path (Join-Path $zip.From '*') -DestinationPath $to
+        }
+
+        $LASTEXITCODE = 0
+    }
+
+    Write-Host ''
+    Write-Host "Release artifacts for v$version" -ForegroundColor Green
+
+    Get-ChildItem (Join-Path $artifacts '*.zip') | ForEach-Object {
+        $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Host ('  {0}' -f $_.Name) -ForegroundColor Green
+        Write-Host ('    {0:N1} MB  sha256 {1}' -f ($_.Length / 1MB), $hash) -ForegroundColor DarkGray
+    }
+
+    Write-Host ''
+    Write-Host 'Next:' -ForegroundColor DarkGray
+    Write-Host "  git tag -a v$version -m 'Executor Emulator $version'" -ForegroundColor DarkGray
+    Write-Host "  git push origin v$version" -ForegroundColor DarkGray
+    Write-Host '  then attach the zips at .../releases/new' -ForegroundColor DarkGray
 }
 
 Write-Host ''

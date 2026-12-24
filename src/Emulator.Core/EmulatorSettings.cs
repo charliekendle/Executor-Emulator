@@ -47,7 +47,7 @@ public sealed class EmulatorSettings
     /// </summary>
     public string ExecutorName { get; set; } = "ExecutorEmulator";
 
-    public string ExecutorVersion { get; set; } = "1.0.0";
+    public string ExecutorVersion { get; set; } = BuildInfo.Version;
 
     /// <summary>
     /// Follow HTTP redirects. Off by default so the HTTP Inspector shows the 301/302

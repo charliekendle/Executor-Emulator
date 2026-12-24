@@ -77,7 +77,7 @@ public partial class MainWindow : Window
         StatusLeft.Text = $"Workspace: {_workspace.RootPath}";
         StatusRight.Text = LuauVm.NativeVersion;
         AboutBox.Text =
-            $"Executor Emulator 1.0.0\n{LuauVm.NativeVersion}\n.NET {Environment.Version}\nData: {_store.StorePath}";
+            $"Executor Emulator {BuildInfo.Version}\n{LuauVm.NativeVersion}\n.NET {Environment.Version}\nData: {_store.StorePath}";
 
         UpdateHttpNotice();
         UpdatePlaceSummary();

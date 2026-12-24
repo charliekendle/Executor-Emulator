@@ -32,6 +32,7 @@ are used here only to describe what this emulates.
 - [Security model](#security-model)
 - [Project structure](#project-structure)
 - [Testing](#testing)
+- [Contributing](CONTRIBUTING.md)
 - [Licence](#licence)
 
 ---
@@ -530,6 +531,14 @@ across a real `coroutine.yield` — `task.wait` sleeps the thread rather than yi
 test built on it would pass without proving anything. `lz4decompress(lz4compress(x))` must
 equal `x` at every length where the format changes shape, and the documented 43-byte
 example must compress to exactly 34 bytes. `base64` must round-trip all 256 byte values.
+
+---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). It covers the build, what the tests are expected to
+prove, the six places in the native layer that will bite you, and why you should never
+hand-write a table of Roblox classes or enums.
 
 ---
 

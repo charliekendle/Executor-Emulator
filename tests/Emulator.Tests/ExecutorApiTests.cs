@@ -1,4 +1,5 @@
 using Emulator.Luau;
+using Emulator.Core;
 using Xunit;
 
 namespace Emulator.Tests;
@@ -41,7 +42,9 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     public void IdentifyExecutorReportsTheEmulatorHonestly()
     {
         // It must not claim to be a real executor: scripts branch on this.
-        Assert.Equal("ExecutorEmulator 1.0.0", fixture.Single("print(identifyexecutor())"));
+        Assert.Equal(
+            $"ExecutorEmulator {BuildInfo.Version}",
+            fixture.Single("print(identifyexecutor())"));
     }
 
     [Fact]
