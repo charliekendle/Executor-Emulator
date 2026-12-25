@@ -33,8 +33,11 @@ $nativeRoot = $PSScriptRoot
 $luauDir    = Join-Path $nativeRoot 'luau'
 $buildDir   = Join-Path $nativeRoot 'build'
 
+# vswhere always lives beside the VS *installer*, which stays under Program Files (x86)
+# however the VS instances themselves were installed.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+
 function Find-VcVars {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) {
         throw "vswhere.exe was not found. Install Visual Studio or the Visual Studio Build Tools with the C++ workload."
     }
@@ -80,7 +83,13 @@ Write-Host "Using MSVC from: $vcvars" -ForegroundColor DarkGray
 # up. Run the whole thing inside one cmd invocation so the environment carries over.
 $sourceDir = Join-Path $nativeRoot 'LuauHost'
 
+# vcvars64.bat shells out to vswhere.exe by bare name, so it needs the installer directory
+# on PATH. It is there already when Visual Studio sits under its default root, and it is
+# not when the instance was installed somewhere else - which fails with
+# "'vswhere.exe' is not recognized" from inside vcvars, after this script has already found
+# vswhere perfectly well.
 $commands = @(
+    "set `"PATH=$(Split-Path -Parent $vswhere);%PATH%`""
     "call `"$vcvars`""
     "cmake -S `"$sourceDir`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration -DLUAUHOST_LUAU_VERSION=$LuauTag"
     "cmake --build `"$buildDir`" --config $Configuration"

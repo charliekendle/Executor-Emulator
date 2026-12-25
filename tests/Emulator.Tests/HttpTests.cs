@@ -153,6 +153,35 @@ public sealed class HttpTests : IClassFixture<EmulatorFixture>, IDisposable
         response.OutputStream.Close();
     }
 
+    /// <summary>
+    /// Fifty requests in a row are all made and all recorded.
+    /// </summary>
+    /// <remarks>
+    /// The inspector is the point of this emulator: a script that fetches in a loop must
+    /// leave fifty readable records, not a truncated or shared one. History is also read
+    /// from the UI thread while the script thread writes it, which is why it hands out a
+    /// snapshot - this is the test that there is something to snapshot.
+    /// </remarks>
+    [Fact]
+    public void FiftySequentialRequestsAreAllRecorded()
+    {
+        _fixture.Http.ClearHistory();
+
+        Assert.Equal("50 true", _fixture.Single($$"""
+            local bodies = 0
+            for _ = 1, 50 do
+                local body = game:HttpGet("{{Url("/script.lua")}}")
+                if body:find("downloaded script ran", 1, true) then bodies += 1 end
+            end
+            print(bodies, true)
+            """));
+
+        var exchanges = _fixture.Http.History;
+
+        Assert.Equal(50, exchanges.Count);
+        Assert.All(exchanges, exchange => Assert.Equal(200, exchange.StatusCode));
+    }
+
     private string Url(string path) => _prefix.TrimEnd('/') + path;
 
     // ----------------------------------------------------------- HttpGet

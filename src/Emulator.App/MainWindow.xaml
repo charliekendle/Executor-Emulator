@@ -524,6 +524,8 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                         <RowDefinition Height="4" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="4" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
@@ -553,7 +555,30 @@
 
                     <GridSplitter Grid.Row="2" Height="4" HorizontalAlignment="Stretch" />
 
+                    <!-- Emulated clipboard. setclipboard writes here rather than to the real
+                         one: a script that replaces the clipboard without being asked is
+                         exactly the behaviour worth seeing rather than suffering. Promoting
+                         it to the system clipboard is a button the user presses. -->
                     <DockPanel Grid.Row="3">
+                        <DockPanel DockPanel.Dock="Top">
+                            <Button x:Name="CopyClipboardButton" DockPanel.Dock="Right"
+                                    Style="{StaticResource ToolButton}" MinWidth="48" Padding="8,1"
+                                    Margin="0,6,8,0" IsEnabled="False" Click="OnCopyEmulatedClipboard"
+                                    ToolTip="Put this text on the real system clipboard">Copy</Button>
+                            <TextBlock Text="EMULATED CLIPBOARD" Style="{StaticResource SectionHeader}" />
+                        </DockPanel>
+                        <TextBlock x:Name="ClipboardNote" DockPanel.Dock="Top" Margin="8,0,8,6"
+                                   TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}"
+                                   Text="Nothing has called setclipboard. When something does, the text is held here rather than on your real clipboard." />
+                        <TextBox x:Name="ClipboardBox" IsReadOnly="True" Margin="8,0,8,8"
+                                 MinLines="3" MaxLines="8" TextWrapping="Wrap"
+                                 FontFamily="{StaticResource MonoFont}" FontSize="11"
+                                 VerticalScrollBarVisibility="Auto" />
+                    </DockPanel>
+
+                    <GridSplitter Grid.Row="4" Height="4" HorizontalAlignment="Stretch" />
+
+                    <DockPanel Grid.Row="5">
                         <TextBlock DockPanel.Dock="Top" Text="RECENT REQUESTS" Style="{StaticResource SectionHeader}" />
                         <ListBox x:Name="HttpSummaryList" MouseDoubleClick="OnHttpSummaryOpen"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">

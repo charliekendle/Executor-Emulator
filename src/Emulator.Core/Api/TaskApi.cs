@@ -64,7 +64,7 @@ public sealed class TaskApi : IApiModule
         L.SetGlobalHostFunction("delay", lua => Delay(lua, context));
     }
 
-    private static int Wait(Lua L, ExecutorContext context)
+    private int Wait(Lua L, ExecutorContext context)
     {
         double requested = L.OptNumber(1, 0);
         double seconds = Math.Max(requested, MinimumWait);
@@ -83,6 +83,14 @@ public sealed class TaskApi : IApiModule
 
             int sliceMs = (int)Math.Min(SliceMs, remaining * 1000);
             Thread.Sleep(Math.Max(sliceMs, 1));
+
+            // A wait is a frame boundary: in Roblox, work queued before it has run by
+            // the time it returns, and so have the handlers of anything that fired. Both
+            // are therefore advanced per slice rather than only after the chunk returns,
+            // which is also what makes Debris:AddItem and a tween's Completed observable
+            // to the script that set them up.
+            Drain(context, TimeSpan.FromSeconds(Math.Max(0, seconds - (Lua.Clock() - started))));
+            context.StepFrame?.Invoke(L);
 
             if (context.StopRequested)
                 break;
@@ -216,8 +224,34 @@ public sealed class TaskApi : IApiModule
         if (_vm is null)
             return 0;
 
+        // Re-entrant since task.wait drains too: a queued callback that waits would
+        // otherwise re-enter here and could nest without bound. The outer drain picks up
+        // whatever the inner one would have taken.
+        if (_draining)
+            return 0;
+
         Lua L = _vm.Main;
         double deadline = Lua.Clock() + budget.TotalSeconds;
+        int executed = 0;
+
+        _draining = true;
+
+        try
+        {
+            executed = DrainUntil(L, context, deadline);
+        }
+        finally
+        {
+            _draining = false;
+        }
+
+        return executed;
+    }
+
+    private bool _draining;
+
+    private int DrainUntil(Lua L, ExecutorContext context, double deadline)
+    {
         int executed = 0;
 
         while (true)

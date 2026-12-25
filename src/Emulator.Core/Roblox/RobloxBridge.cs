@@ -35,6 +35,26 @@ public sealed class RobloxBridge
 
     private readonly ExecutorContext _context;
 
+    /// <summary>
+    /// Pushes an EnumItem by type and item name. Set by the Roblox module, which owns the
+    /// enum tables, for the same reason as <see cref="ExecutorContext.ResolveInstance"/>.
+    /// </summary>
+    public Action<Lua, string, string>? EnumItemPusher { get; set; }
+
+    /// <summary>
+    /// Builds a prelude value type from components the emulator holds, rather than from a
+    /// registry reference.
+    /// </summary>
+    /// <remarks>
+    /// The <see cref="LuaValueRef"/> path exists for a value a <em>script</em> assigned,
+    /// which has no managed form and so has to be held and replayed. A value the emulator
+    /// itself produces - an InputObject's Position, say - does have one: it is three
+    /// numbers. Taking a registry reference for it would mean every emitted input event
+    /// held a reference for the life of the VM, which is the leak
+    /// <see cref="StoreValue"/> was written to stop, arriving by a different route.
+    /// </remarks>
+    public Action<Lua, RobloxConstructedValue>? ConstructedValuePusher { get; set; }
+
     /// <summary>Signals that have had something queued and need dispatching.</summary>
     private readonly HashSet<RobloxSignal> _dirtySignals = new(ReferenceEqualityComparer.Instance);
 
@@ -199,6 +219,13 @@ public sealed class RobloxBridge
     /// </remarks>
     public int DispatchPendingEvents(Lua L, int maxHandlers = 10_000)
     {
+        // Dispatch is re-entrant now that it also happens inside task.wait: a handler
+        // that waits would otherwise re-enter here and could recurse without bound,
+        // because a handler writing a property queues the Changed that brought it. The
+        // outer dispatch picks up whatever the inner one would have.
+        if (_dispatching)
+            return 0;
+
         RobloxSignal[] dirty;
 
         lock (_dirtySignals)
@@ -211,21 +238,31 @@ public sealed class RobloxBridge
         }
 
         int dispatched = 0;
+        _dispatching = true;
 
-        foreach (RobloxSignal signal in dirty)
+        try
         {
-            foreach (RobloxSignal.PendingFire fire in signal.TakePending())
+            foreach (RobloxSignal signal in dirty)
             {
-                if (dispatched >= maxHandlers || _context.StopRequested)
-                    return dispatched;
+                foreach (RobloxSignal.PendingFire fire in signal.TakePending())
+                {
+                    if (dispatched >= maxHandlers || _context.StopRequested)
+                        return dispatched;
 
-                InvokeHandler(L, signal, fire);
-                dispatched++;
+                    InvokeHandler(L, signal, fire);
+                    dispatched++;
+                }
             }
+        }
+        finally
+        {
+            _dispatching = false;
         }
 
         return dispatched;
     }
+
+    private bool _dispatching;
 
     private void InvokeHandler(Lua L, RobloxSignal signal, RobloxSignal.PendingFire fire)
     {
@@ -299,6 +336,12 @@ public sealed class RobloxBridge
                 // A value captured from Luau earlier (a property set to a Vector3, say).
                 L.GetRef(reference.Reference);
                 break;
+            case RobloxEnumValue enumValue when EnumItemPusher is not null:
+                EnumItemPusher(L, enumValue.EnumType, enumValue.ItemName);
+                break;
+            case RobloxConstructedValue constructed when ConstructedValuePusher is not null:
+                ConstructedValuePusher(L, constructed);
+                break;
             default:
                 L.PushString(value.ToString() ?? "");
                 break;
@@ -314,6 +357,54 @@ public sealed class RobloxBridge
     /// from the prelude, with no managed representation. Rather than converting it (and
     /// losing its metatable), the reference is held and replayed.
     /// </remarks>
+    /// <summary>
+    /// Captures the value at <paramref name="idx"/> into <paramref name="target"/>,
+    /// releasing the registry reference that key held before.
+    /// </summary>
+    /// <remarks>
+    /// Every write of a Roblox value type takes a registry reference, and nothing else
+    /// ever gives it back: without this, <c>part.Size = Vector3.new(i, i, i)</c> in a loop
+    /// accumulates one reference per iteration for the life of the VM. The release has to
+    /// happen here rather than in <see cref="CaptureValue"/>, which does not know where its
+    /// result is going.
+    /// <para>
+    /// A reference copied by <see cref="RobloxInstance.Clone"/> is a second reference to
+    /// the same value - see <see cref="DuplicateValue"/> - so releasing this one cannot
+    /// strand a clone.
+    /// </para>
+    /// </remarks>
+    public void StoreValue(Lua L, Dictionary<string, object?> target, string key, int idx)
+    {
+        // Released before the capture, so the freed registry slot is the one the new
+        // reference takes and a loop reassigning a property stays flat rather than
+        // peaking at two references per write. The incoming value is on the stack
+        // throughout, so it is rooted whatever the release collects.
+        if (target.TryGetValue(key, out object? previous) && previous is LuaValueRef stale)
+            L.Unref(stale.Reference);
+
+        target[key] = CaptureValue(L, idx);
+    }
+
+    /// <summary>
+    /// Copies a stored property value, taking a reference of its own where it is one.
+    /// </summary>
+    /// <remarks>
+    /// <c>Clone</c> would otherwise hand the copy the original's registry reference, and
+    /// the next write to the original would release a reference the copy still reads
+    /// through. Everything that is not a reference is a value and is copied as it stands.
+    /// </remarks>
+    public object? DuplicateValue(Lua L, object? value)
+    {
+        if (value is not LuaValueRef reference)
+            return value;
+
+        L.GetRef(reference.Reference);
+        int copy = L.Ref(-1);
+        L.Pop();
+
+        return new LuaValueRef(copy);
+    }
+
     public object? CaptureValue(Lua L, int idx)
     {
         switch (L.TypeOf(idx))
@@ -340,6 +431,214 @@ public sealed class RobloxBridge
         }
     }
 
+    /// <summary>
+    /// Reads a captured Roblox value type back out of the registry as its components.
+    /// </summary>
+    /// <remarks>
+    /// Written for <c>saveinstance</c>, which has to put a Vector3 in the file as three
+    /// numbers rather than as whatever the managed placeholder stringifies to.
+    /// <para>
+    /// The components are read <em>raw</em>. Every one of these types stores its
+    /// components as plain fields, so a raw read gets them all; going through
+    /// <c>__index</c> would instead call a Luau function from managed code for every miss,
+    /// which is the unwinding hazard the trampoline exists to avoid.
+    /// </para>
+    /// <para>
+    /// Returns null for a value type whose shape is not recognised rather than guessing.
+    /// The caller decides what to do about it; nothing here invents components.
+    /// </para>
+    /// </remarks>
+    public RobloxValue? ReadValue(Lua L, LuaValueRef reference)
+    {
+        int baseTop = L.Top;
+
+        try
+        {
+            L.GetRef(reference.Reference);
+            return ReadValueAtIndex(L, -1);
+        }
+        finally
+        {
+            L.Top = baseTop;
+        }
+    }
+
+    /// <summary>
+    /// Reads the Roblox value type at <paramref name="idx"/> as its components, or null
+    /// if the value is not one this emulator recognises.
+    /// </summary>
+    /// <remarks>
+    /// Leaves the stack as it found it. The same reader as
+    /// <see cref="ReadValue(Lua, LuaValueRef)"/>, for a value that is on the stack rather
+    /// than in the registry - a tween's goal, read out of the property table it was given.
+    /// </remarks>
+    public RobloxValue? ReadValueAt(Lua L, int idx) => ReadValueAtIndex(L, idx);
+
+    private static RobloxValue? ReadValueAtIndex(Lua L, int idx)
+    {
+        if (!L.IsTable(idx))
+            return null;
+
+        int table = L.AbsIndex(idx);
+
+        // CFrame before Vector3: a CFrame carries X, Y and Z as well.
+        if (TryComponents(L, table, out double[] components,
+                "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22"))
+            return new RobloxValue("CFrame", components);
+
+        if (TryComponents(L, table, out components, "X", "Y", "Z"))
+            return new RobloxValue("Vector3", components);
+
+        if (TryComponents(L, table, out components, "R", "G", "B"))
+            return new RobloxValue("Color3", components);
+
+        if (TryComponents(L, table, out components, "Scale", "Offset"))
+            return new RobloxValue("UDim", components);
+
+        if (TryComponents(L, table, out components, "X", "Y"))
+            return new RobloxValue("Vector2", components);
+
+        if (TryComponents(L, table, out components, "Min", "Max"))
+            return new RobloxValue("NumberRange", components);
+
+        // A UDim2 is two UDims, so it fails every scalar shape above.
+        if (TryUDim2(L, table, out components))
+            return new RobloxValue("UDim2", components);
+
+        return ReadSequence(L, table);
+    }
+
+    private static bool TryComponents(Lua L, int table, out double[] components, params string[] fields)
+    {
+        components = new double[fields.Length];
+
+        for (int i = 0; i < fields.Length; i++)
+        {
+            bool number = L.RawGetField(table, fields[i]) == LuaType.Number;
+
+            if (number)
+                components[i] = L.ToNumber(-1);
+
+            L.Pop();
+
+            if (!number)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryUDim2(Lua L, int table, out double[] components)
+    {
+        components = new double[4];
+
+        foreach ((string axis, int offset) in new[] { ("X", 0), ("Y", 2) })
+        {
+            if (L.RawGetField(table, axis) != LuaType.Table)
+            {
+                L.Pop();
+                return false;
+            }
+
+            bool read = TryComponents(L, L.AbsIndex(-1), out double[] udim, "Scale", "Offset");
+
+            if (read)
+            {
+                components[offset] = udim[0];
+                components[offset + 1] = udim[1];
+            }
+
+            L.Pop();
+
+            if (!read)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Reads a NumberSequence or a ColorSequence, which are keypoint lists rather than a
+    /// fixed set of components.
+    /// </summary>
+    /// <remarks>
+    /// The two are told apart by what a keypoint's <c>Value</c> is: a number for one, a
+    /// Color3 for the other. The envelope is flattened in alongside, since that is the
+    /// order the XML format wants; a ColorSequenceKeypoint has none, and Roblox's format
+    /// requires the slot to be present and zero.
+    /// </remarks>
+    private static RobloxValue? ReadSequence(Lua L, int table)
+    {
+        if (L.RawGetField(table, "Keypoints") != LuaType.Table)
+        {
+            L.Pop();
+            return null;
+        }
+
+        int keypoints = L.AbsIndex(-1);
+        int count = L.ObjLen(keypoints);
+        var flattened = new List<double>();
+        string? typeName = null;
+
+        for (int i = 1; i <= count; i++)
+        {
+            if (L.RawGetI(keypoints, i) != LuaType.Table)
+            {
+                L.Pop(2);
+                return null;
+            }
+
+            int keypoint = L.AbsIndex(-1);
+
+            if (!TryComponents(L, keypoint, out double[] time, "Time"))
+            {
+                L.Pop(2);
+                return null;
+            }
+
+            if (TryComponents(L, keypoint, out double[] number, "Value"))
+            {
+                if (typeName is not null and not "NumberSequence")
+                {
+                    L.Pop(2);
+                    return null;
+                }
+
+                // A keypoint written by hand may carry no envelope; Roblox's own
+                // constructor defaults it to zero, and so does TryComponents.
+                TryComponents(L, keypoint, out double[] envelope, "Envelope");
+
+                typeName = "NumberSequence";
+                flattened.AddRange([time[0], number[0], envelope[0]]);
+            }
+            else if (L.RawGetField(keypoint, "Value") == LuaType.Table &&
+                     TryComponents(L, L.AbsIndex(-1), out double[] colour, "R", "G", "B"))
+            {
+                L.Pop();
+
+                if (typeName is not null and not "ColorSequence")
+                {
+                    L.Pop(2);
+                    return null;
+                }
+
+                typeName = "ColorSequence";
+                flattened.AddRange([time[0], colour[0], colour[1], colour[2], 0]);
+            }
+            else
+            {
+                L.Pop(3);
+                return null;
+            }
+
+            L.Pop();
+        }
+
+        L.Pop();
+
+        return typeName is null ? null : new RobloxValue(typeName, [.. flattened]);
+    }
+
     public void ReleaseAllReferences(Lua L)
     {
         foreach (int reference in _instanceUserdataRefs.Values)
@@ -362,5 +661,37 @@ public sealed class RobloxBridge
         handle >= 0 && handle < _connections.Count ? _connections[handle] : null;
 }
 
+/// <summary>
+/// An EnumItem named rather than held, so managed code can hand one to a signal.
+/// </summary>
+/// <remarks>
+/// A tween's <c>Completed</c> carries an <c>Enum.PlaybackState</c>, and a queued event's
+/// arguments are managed values pushed when it is dispatched, by which time the enum
+/// tables are installed. Naming the item rather than taking a registry reference to it
+/// keeps the queue free of references that would have to be released.
+/// </remarks>
+public sealed record RobloxEnumValue(string EnumType, string ItemName);
+
+/// <summary>
+/// A prelude value type the emulator can rebuild from numbers, as the global and
+/// constructor that makes it - <c>Vector3</c>, <c>new</c>, three components.
+/// </summary>
+public sealed record RobloxConstructedValue(string Global, string Member, double[] Arguments);
+
 /// <summary>A Luau value held in the registry so managed code can store and replay it.</summary>
 public sealed record LuaValueRef(int Reference);
+
+/// <summary>
+/// A Roblox value type read out of Luau as its components, named by its Roblox type.
+/// </summary>
+/// <remarks>
+/// Deliberately not a replacement for <see cref="LuaValueRef"/>: a property still holds
+/// the live Luau value, so reading it back gives a script the same table with the same
+/// metatable and methods. This is a one-way snapshot for code that has to write the value
+/// out, which so far is only the XML serialiser.
+/// <para>
+/// The components are in the order Roblox's own XML format lists them, which for the
+/// sequence types means every keypoint's fields flattened end to end.
+/// </para>
+/// </remarks>
+public sealed record RobloxValue(string TypeName, IReadOnlyList<double> Components);

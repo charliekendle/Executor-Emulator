@@ -112,8 +112,9 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     /// </summary>
     /// <remarks>
     /// Resolving every service Roblox defines means most of them are containers with a
-    /// correct name and ancestry and no behaviour. "AddItem is not a valid member of
-    /// Debris" would read as a typo; the truth is that nothing on it is implemented, and
+    /// correct name and ancestry and no behaviour. "GetSortedMap is not a valid member of
+    /// MemoryStoreService" would read as a typo; the truth is that nothing on it is
+    /// implemented, and
     /// an error that does not say so is the plausible-looking stub this emulator is
     /// supposed not to hand back. Contrast <c>HttpService</c>, which is wired, and whose
     /// genuinely-wrong members still report as invalid.
@@ -121,7 +122,10 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     [Fact]
     public void ABareServiceSaysItsMembersAreNotImplemented()
     {
-        string bare = fixture.Error("game:GetService('Debris'):AddItem(Instance.new('Part'), 1)");
+        // A server-side service, so that implementing more of the client's surface does
+        // not keep moving this test: CollectionService, Debris and TweenService have all
+        // been wired since it was written.
+        string bare = fixture.Error("game:GetService('MemoryStoreService'):GetSortedMap('scores')");
 
         Assert.Contains("is not implemented", bare);
         Assert.Contains("emulated as a bare service", bare);
@@ -233,6 +237,97 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             local p = game:GetService("Players").LocalPlayer
             print(p.Name, p.Character ~= nil, p.Character:FindFirstChild("Humanoid") ~= nil)
             """));
+    }
+
+    [Fact]
+    public void CollectionServiceTagsRoundTrip()
+    {
+        Assert.Equal("false true Alpha, Beta true false", fixture.Single("""
+            local tags = game:GetService("CollectionService")
+            local part = Instance.new("Part")
+
+            local before = tags:HasTag(part, "Alpha")
+
+            tags:AddTag(part, "Alpha")
+            tags:AddTag(part, "Beta")
+            tags:AddTag(part, "Alpha")
+
+            local listed = table.concat(tags:GetTags(part), ", ")
+
+            tags:RemoveTag(part, "Beta")
+
+            print(before, tags:HasTag(part, "Alpha"), listed,
+                  #tags:GetTags(part) == 1, tags:HasTag(part, "Beta"))
+            """));
+    }
+
+    [Fact]
+    public void GetTaggedAnswersFromTheDataModel()
+    {
+        // Roblox answers with what is in the data model, so an unparented instance is not
+        // listed however it is tagged. GetAllTags is the same walk.
+        Assert.Equal("1 TaggedInTree true", fixture.Single("""
+            local tags = game:GetService("CollectionService")
+
+            local inTree = Instance.new("Part")
+            inTree.Name = "TaggedInTree"
+            inTree.Parent = workspace
+            tags:AddTag(inTree, "GetTaggedProbe")
+
+            local loose = Instance.new("Part")
+            loose.Name = "TaggedButLoose"
+            tags:AddTag(loose, "GetTaggedProbe")
+
+            local found = tags:GetTagged("GetTaggedProbe")
+            local allTags = table.concat(tags:GetAllTags(), ",")
+
+            inTree:Destroy()
+
+            print(#found, found[1].Name, allTags:find("GetTaggedProbe") ~= nil)
+            """));
+    }
+
+    [Fact]
+    public void TaggingFiresTheInstanceAddedSignal()
+    {
+        // The signal is obtained and connected before the tag is added, which is the only
+        // ordering that proves anything: a signal built at AddTag time would miss this.
+        Assert.Equal(["added TaggedLater", "removed TaggedLater"], fixture.Output("""
+            local tags = game:GetService("CollectionService")
+
+            tags:GetInstanceAddedSignal("SignalProbe"):Connect(function(instance)
+                print("added", instance.Name)
+            end)
+
+            tags:GetInstanceRemovedSignal("SignalProbe"):Connect(function(instance)
+                print("removed", instance.Name)
+            end)
+
+            local part = Instance.new("Part")
+            part.Name = "TaggedLater"
+
+            tags:AddTag(part, "SignalProbe")
+            tags:RemoveTag(part, "SignalProbe")
+            """));
+    }
+
+    [Fact]
+    public void DebrisDestroysAnItemAfterItsLifetime()
+    {
+        // The item is still in the tree while the body runs, because the scheduler drains
+        // after the chunk returns; the second run reads the tree afterwards.
+        Assert.Equal("true", fixture.Single("""
+            local part = Instance.new("Part")
+            part.Name = "DebrisDoomed"
+            part.Parent = workspace
+
+            game:GetService("Debris"):AddItem(part, 0.05)
+
+            print(part.Parent == workspace)
+            """));
+
+        Assert.Equal("nil", fixture.Single(
+            "print(typeof(workspace:FindFirstChild('DebrisDoomed')))"));
     }
 
     // ------------------------------------------------------------ instances
@@ -384,6 +479,64 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             p:SetAttribute("Greeting", "hello")
             p:SetAttribute("Count", 7)
             print(p:GetAttribute("Greeting"), p:GetAttribute("Count"))
+            """));
+    }
+
+    /// <summary>
+    /// Reassigning a value-type property does not accumulate registry references.
+    /// </summary>
+    /// <remarks>
+    /// A Vector3 is a Luau table from the prelude with no managed representation, so a
+    /// property holding one holds a registry reference instead. Each write takes one and
+    /// nothing else ever gave it back, so a loop reassigning a property grew the registry
+    /// for the life of the VM. The count is read through <c>getreg</c>, which is the only
+    /// script-visible view of it; a released reference leaves its slot on the free list to
+    /// be reused, so a correct implementation stays flat rather than falling.
+    /// </remarks>
+    [Fact]
+    public void ReassigningAValueTypePropertyDoesNotGrowTheRegistry()
+    {
+        Assert.Equal("0", fixture.Single("""
+            local function registrySize()
+                local count = 0
+                for _ in pairs(getreg()) do count += 1 end
+                return count
+            end
+
+            -- The first write is outside the measurement: it is the one that legitimately
+            -- adds a reference, and what is being tested is the fifty after it.
+            local part = Instance.new("Part")
+            part.Size = Vector3.new(1, 1, 1)
+
+            local before = registrySize()
+
+            for i = 1, 50 do
+                part.Size = Vector3.new(i, i, i)
+            end
+
+            print(registrySize() - before)
+            """));
+    }
+
+    /// <summary>
+    /// A clone's value-type properties survive the original being overwritten.
+    /// </summary>
+    /// <remarks>
+    /// The copy cannot share the original's registry reference: releasing it on the next
+    /// write to the original would leave the copy reading a slot that has since been
+    /// handed to something else.
+    /// </remarks>
+    [Fact]
+    public void ACloneKeepsItsOwnCopyOfAValueTypeProperty()
+    {
+        Assert.Equal("1, 2, 3 9, 9, 9", fixture.Single("""
+            local part = Instance.new("Part")
+            part.Size = Vector3.new(1, 2, 3)
+
+            local copy = part:Clone()
+            part.Size = Vector3.new(9, 9, 9)
+
+            print(tostring(copy.Size), tostring(part.Size))
             """));
     }
 
@@ -610,6 +763,48 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
+    public void AConnectionKnowsItHasBeenDisconnected()
+    {
+        // The same connection object is read both times: Connected used to be a boolean
+        // written into the metatable at Connect, so it stayed true afterwards, and
+        // polling it is how a script waits for a connection to drop.
+        Assert.Equal("true false", fixture.Single("""
+            local part = Instance.new("Part")
+            local connection = part.ChildAdded:Connect(function() end)
+
+            local before = connection.Connected
+            connection:Disconnect()
+
+            print(before, connection.Connected)
+            """));
+    }
+
+    [Fact]
+    public void AConnectionObjectsEnabledFollowsDisableAndDisconnect()
+    {
+        // sUNC documents Enabled as whether the connection is currently active, and the
+        // object's own Disable, Enable and Disconnect are what change that. The object is
+        // fetched once and read throughout, so a field baked in at creation fails here.
+        Assert.Equal("true false true false", fixture.Single("""
+            local part = Instance.new("Part")
+            part.ChildAdded:Connect(function() end)
+
+            local c = getconnections(part.ChildAdded)[1]
+            local connected = c.Enabled
+
+            c:Disable()
+            local disabled = c.Enabled
+
+            c:Enable()
+            local reenabled = c.Enabled
+
+            c:Disconnect()
+
+            print(connected, disabled, reenabled, c.Enabled)
+            """));
+    }
+
+    [Fact]
     public void GetConnectionsReportsTheDocumentedShape()
     {
         Assert.Equal("1 true false true true thread", fixture.Single("""
@@ -780,11 +975,132 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
+    public void GetScriptsFindsScriptsAndNothingElse()
+    {
+        Assert.Equal("true true false true", fixture.Single("""
+            local localScript = Instance.new("LocalScript")
+            localScript.Name = "GetScriptsLocal"
+            localScript.Parent = workspace
+
+            local moduleScript = Instance.new("ModuleScript")
+            moduleScript.Name = "GetScriptsModule"
+            moduleScript.Parent = workspace
+
+            local part = Instance.new("Part")
+            part.Name = "GetScriptsPart"
+            part.Parent = workspace
+
+            local sawLocal, sawModule, sawPart, allAreScripts = false, false, false, true
+
+            for _, found in ipairs(getscripts()) do
+                if found == localScript then sawLocal = true end
+                if found == moduleScript then sawModule = true end
+                if found == part then sawPart = true end
+                if not found:IsA("LuaSourceContainer") then allAreScripts = false end
+            end
+
+            print(sawLocal, sawModule, sawPart, allAreScripts)
+            """));
+    }
+
+    [Fact]
+    public void TheRestOfTheScriptsGroupRefusesWithAReason()
+    {
+        // Present and refusing, not absent: a script calling one of these should be told
+        // that nothing here runs Roblox scripts, not "attempt to call a nil value".
+        Assert.Equal("function function function", fixture.Single("""
+            print(type(getrunningscripts), type(getsenv), type(getscripthash))
+            """));
+
+        Assert.Contains("no Roblox script runs here", fixture.Error("getrunningscripts()"));
+        Assert.Contains("does not have", fixture.Error("getscripthash(Instance.new('LocalScript'))"));
+        Assert.Contains("not a running thread", fixture.Error("getsenv(Instance.new('ModuleScript'))"));
+    }
+
+    [Fact]
+    public void RemoteMembersAreFunctionsThatRefuseWithAReason()
+    {
+        // The member has to resolve as a function, because in Roblox it is one: erroring on
+        // the read would say the member does not exist, which is what this used to do and
+        // reads as a typo on a member that is plainly real. The call is the thing that
+        // cannot happen.
+        Assert.Equal("function function function function", fixture.Single("""
+            local event = Instance.new("RemoteEvent")
+            local unreliable = Instance.new("UnreliableRemoteEvent")
+            local fn = Instance.new("RemoteFunction")
+
+            print(type(event.FireServer), type(event.FireAllClients),
+                  type(unreliable.FireServer), type(fn.InvokeServer))
+            """));
+
+        Assert.Contains(
+            "RemoteEvent:FireServer is not supported",
+            fixture.Error("""Instance.new("RemoteEvent"):FireServer(1)"""));
+
+        Assert.Contains(
+            "no server",
+            fixture.Error("""Instance.new("RemoteFunction"):InvokeServer()"""));
+
+        // Unaffected: the signals a server would raise are still accepted, the way every
+        // other never-raised signal is, so a script's initialisation reaches the logic
+        // worth reading.
+        Assert.Equal("RBXScriptConnection", fixture.Single("""
+            print(typeof(Instance.new("RemoteEvent").OnClientEvent:Connect(function() end)))
+            """));
+    }
+
+    [Fact]
     public void TypeofDistinguishesRobloxTypes()
     {
         Assert.Equal("Vector3 CFrame Color3 Instance string", fixture.Single("""
             print(typeof(Vector3.new()), typeof(CFrame.new()), typeof(Color3.new()),
                   typeof(workspace), typeof("x"))
+            """));
+    }
+
+    [Fact]
+    public void TypeofTellsAUDim2FromAVector2()
+    {
+        // Both carry X and Y; the UDim2's are UDims. Reported "Vector2" for the UDim2
+        // before the metatables carried __type, which is a confidently wrong answer.
+        Assert.Equal("UDim2 Vector2 UDim", fixture.Single("""
+            print(typeof(UDim2.new(0.5, 10, 0.25, -5)), typeof(Vector2.new(1, 2)),
+                  typeof(UDim.new(0.5, 10)))
+            """));
+    }
+
+    [Fact]
+    public void TypeofNamesTheValueTypesThatUsedToReadAsTable()
+    {
+        Assert.Equal(
+            "NumberRange NumberSequence ColorSequence Region3 BrickColor Random Ray TweenInfo",
+            fixture.Single("""
+                print(typeof(NumberRange.new(1, 2)), typeof(NumberSequence.new(0, 1)),
+                      typeof(ColorSequence.new(Color3.new(1, 0, 0))),
+                      typeof(Region3.new(Vector3.new(), Vector3.new(1, 1, 1))),
+                      typeof(BrickColor.new("Bright red")), typeof(Random.new(1)),
+                      typeof(Ray.new(Vector3.new(), Vector3.new(0, 0, 1))),
+                      typeof(TweenInfo.new(1)))
+                """));
+    }
+
+    [Fact]
+    public void TypeofNamesASequenceKeypoint()
+    {
+        Assert.Equal("NumberSequenceKeypoint ColorSequenceKeypoint", fixture.Single("""
+            print(typeof(NumberSequenceKeypoint.new(0, 1)),
+                  typeof(ColorSequenceKeypoint.new(0, Color3.new())))
+            """));
+    }
+
+    [Fact]
+    public void TypeofDoesNotGuessAtATableThatCarriesAMetatable()
+    {
+        // The shape inference is for bare tables only. A table somebody else gave a
+        // metatable is theirs, whatever its fields are called.
+        Assert.Equal("table Vector3", fixture.Single("""
+            local pretender = setmetatable({ X = 1, Y = 2, Z = 3 }, { __index = function() end })
+            print(typeof(pretender), typeof({ X = 1, Y = 2, Z = 3 }))
             """));
     }
 

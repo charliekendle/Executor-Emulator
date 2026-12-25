@@ -62,6 +62,36 @@ public sealed class ExecutorContext(
     /// </summary>
     public Func<Lua, int, Roblox.RobloxInstance?>? ResolveInstance { get; set; }
 
+    /// <summary>
+    /// Reads a Roblox value type held in a property back out of Luau as its components.
+    /// Set by the Roblox module, for the same reason as <see cref="ResolveInstance"/>.
+    /// </summary>
+    public Func<Lua, Roblox.LuaValueRef, Roblox.RobloxValue?>? ReadRobloxValue { get; set; }
+
+    /// <summary>
+    /// The emulator's equivalent of a frame boundary: advances time-based emulation to
+    /// the current clock and delivers the events it queued. Returns true while timed work
+    /// remains. Set by the Roblox module, which owns both the tweens and the signals.
+    /// </summary>
+    /// <remarks>
+    /// There is no frame loop here. This is called from the two places the emulator lets
+    /// time pass - the pump after the main chunk, and <c>task.wait</c>'s slices - so a
+    /// tween advances, and its handlers run, for a script that waits on it. Waiting is
+    /// what a script watching a tween does, and in Roblox its handlers would have run by
+    /// the time the wait returned.
+    /// </remarks>
+    public Func<Lua, bool>? StepFrame { get; set; }
+
+    /// <summary>
+    /// Re-anchors the frame clock at the start of a run. Set by the Roblox module.
+    /// </summary>
+    /// <remarks>
+    /// Without it the first frame of a run would report the gap since the previous run as
+    /// its deltaTime - minutes, if the app has been sitting open - and hand that to a
+    /// handler as though it were a frame duration.
+    /// </remarks>
+    public Action? ResetFrameClock { get; set; }
+
     /// <summary>The emulated DataModel, once the Roblox module has built it.</summary>
     public Roblox.RobloxInstance? DataModel { get; set; }
 

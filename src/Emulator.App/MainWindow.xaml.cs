@@ -99,6 +99,11 @@ public partial class MainWindow : Window
         _host = new ScriptHost(_settings, _workspace, _console, _http, _identity);
         _host.RunStarted += () => Dispatcher.Invoke(() => SetRunning(true));
         _host.RunCompleted += OnRunCompleted;
+
+        // setclipboard goes to the pane in the sidebar, not to the real clipboard. A script
+        // that replaces what you were about to paste is behaviour worth seeing rather than
+        // suffering, and the emulator's whole purpose is reading what a script does.
+        _ = _host.InvokeAsync(env => env.Environment.ClipboardWriter = ShowEmulatedClipboard);
     }
 
     // =================================================== editor setup
@@ -346,6 +351,53 @@ public partial class MainWindow : Window
         _console.Clear();
         _consoleRows.Clear();
         ConsoleStatus.Text = "";
+    }
+
+    // ============================================= emulated clipboard
+
+    /// <summary>What the last <c>setclipboard</c> wrote, held for the Copy button.</summary>
+    /// <remarks>
+    /// Kept beside the TextBox rather than read back out of it, because a TextBox
+    /// normalises line endings and the point is to hand over exactly what the script
+    /// wrote if the user asks for it.
+    /// </remarks>
+    private string _emulatedClipboard = "";
+
+    /// <summary>
+    /// Shows what a script put on the emulated clipboard. Called on the script thread.
+    /// </summary>
+    private void ShowEmulatedClipboard(string text)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            _emulatedClipboard = text;
+            ClipboardBox.Text = text;
+            CopyClipboardButton.IsEnabled = text.Length > 0;
+            ClipboardNote.Text =
+                $"setclipboard wrote {text.Length:N0} character(s). It is held here, not on your " +
+                "real clipboard; press Copy to put it there.";
+        });
+    }
+
+    private void ClearEmulatedClipboard()
+    {
+        _emulatedClipboard = "";
+        ClipboardBox.Clear();
+        CopyClipboardButton.IsEnabled = false;
+        ClipboardNote.Text =
+            "Nothing has called setclipboard. When something does, the text is held here " +
+            "rather than on your real clipboard.";
+    }
+
+    private void OnCopyEmulatedClipboard(object sender, RoutedEventArgs e)
+    {
+        if (_emulatedClipboard.Length == 0)
+            return;
+
+        Clipboard.SetText(_emulatedClipboard);
+        _console.Security(
+            $"{_emulatedClipboard.Length:N0} character(s) were copied from the emulated clipboard " +
+            "to the real system clipboard, at your request.");
     }
 
     // ========================================================== HTTP
@@ -789,6 +841,7 @@ public partial class MainWindow : Window
 
         _notes.Clear();
         OnClearHttp(this, new RoutedEventArgs());
+        ClearEmulatedClipboard();
 
         _console.Info("environment restarted; globals and the instance tree were reset");
         ExplorerTree.ItemsSource = null;

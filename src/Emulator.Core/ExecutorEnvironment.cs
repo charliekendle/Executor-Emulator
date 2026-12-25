@@ -105,6 +105,9 @@ public sealed class ExecutorEnvironment : IDisposable
         return result;
     }
 
+    /// <summary>How long to sleep when only a running tween is left to wait for.</summary>
+    private const int SleepMs = 4;
+
     /// <summary>Dispatches queued events and scheduled callbacks until both are empty.</summary>
     public void PumpPendingWork(TimeSpan budget)
     {
@@ -119,8 +122,18 @@ public sealed class ExecutorEnvironment : IDisposable
             int events = Roblox.Bridge.DispatchPendingEvents(L);
             int scheduled = Tasks.Drain(Context, TimeSpan.FromSeconds(Math.Max(0, deadline - Lua.Clock())));
 
+            // A tween advances with the clock rather than by being queued, so the loop
+            // has to keep going while one is running even when nothing else happened -
+            // and sleep rather than spin, since real time is what it is waiting for.
+            bool tweening = Context.StepFrame?.Invoke(L) ?? false;
+
             if (events == 0 && scheduled == 0)
-                break;
+            {
+                if (!tweening)
+                    break;
+
+                Thread.Sleep(SleepMs);
+            }
         }
     }
 
@@ -136,6 +149,7 @@ public sealed class ExecutorEnvironment : IDisposable
     {
         Context.StopRequested = false;
         Tasks.Reset();
+        Context.ResetFrameClock?.Invoke();
         Vm.ResetControl();
     }
 

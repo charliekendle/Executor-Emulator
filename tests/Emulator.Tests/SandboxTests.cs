@@ -144,12 +144,12 @@ public sealed class SandboxTests(EmulatorFixture fixture) : IClassFixture<Emulat
     [Fact]
     public void NoCodeLoadingPrimitivesAreExposed()
     {
-        // loadfile and dofile reach the real filesystem by path and are not provided at
-        // all. loadstring is provided but gated - see LoadStringTests - so what is
-        // asserted here is that it refuses by default, not that it is missing: a script
-        // calling it should get a reason rather than "attempt to call a nil value".
-        Assert.Equal("nil nil", fixture.Single("""
-            print(tostring(rawget(getrenv(), "loadfile")), tostring(rawget(getrenv(), "dofile")))
+        // dofile is not provided at all. loadstring and loadfile are provided but gated -
+        // see LoadStringTests - so what is asserted for those is that they refuse by
+        // default, not that they are missing: a script calling one should get a reason
+        // rather than "attempt to call a nil value".
+        Assert.Equal("nil", fixture.Single("""
+            print(tostring(rawget(getrenv(), "dofile")))
             """));
 
         Assert.False(fixture.Settings.AllowLoadstring, "loadstring must be off by default");
@@ -157,6 +157,25 @@ public sealed class SandboxTests(EmulatorFixture fixture) : IClassFixture<Emulat
         string error = fixture.Error("""loadstring("return 1")""");
 
         Assert.Contains("loadstring is disabled", error);
+
+        // The same gate, because writefile plus loadfile is the same step in two calls.
+        string fileError = fixture.Error("""
+            writefile("gated.luau", "return 1")
+            loadfile("gated.luau")
+            """);
+
+        Assert.Contains("loadfile is disabled", fileError);
+
+        // And the same gate again, because assigning a downloaded string to a module's
+        // Source and requiring it is loadstring in two calls. See RequireTests for the
+        // behaviour with the gate open.
+        string moduleError = fixture.Error("""
+            local module = Instance.new("ModuleScript")
+            module.Source = "return 1"
+            require(module)
+            """);
+
+        Assert.Contains("require is disabled", moduleError);
     }
 
     [Fact]

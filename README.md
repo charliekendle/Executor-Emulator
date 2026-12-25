@@ -56,7 +56,8 @@ are used here only to describe what this emulates.
 ## Screenshot
 
 The editor with the output console below, the script library and run history on the
-left, and run status, emulation notes and recent requests on the right.
+left, and run status, emulation notes, the emulated clipboard and recent requests on the
+right.
 <img width="1919" height="999" alt="image" src="https://github.com/user-attachments/assets/f6219913-17bc-4a33-a55a-7af7f9e33bf3" />
 <img width="1918" height="1009" alt="image" src="https://github.com/user-attachments/assets/3e8a7b40-e7ff-4ae0-bff0-85a905fe996c" />
 
@@ -200,10 +201,15 @@ Option tables accept both `Url` and `url` spellings, as published scripts use bo
 ### Filesystem
 
 `readfile` `writefile` `appendfile` `isfile` `isfolder` `makefolder` `listfiles`
-`delfile` `delfolder`
+`delfile` `delfolder` `loadfile`
 
 All confined to the workspace folder. `listfiles` returns workspace-relative paths that
 feed straight back into `readfile`. Binary content round-trips unchanged.
+
+`loadfile` is behind the same switch as `loadstring`, and for the same reason: a script
+can write what it just downloaded and load the file instead of the string, so gating one
+and not the other gates nothing. A missing file or a syntax error comes back as
+`nil, message`; only the refusal raises.
 
 ### Environment
 
@@ -216,8 +222,15 @@ feed straight back into `readfile`. Binary content round-trips unchanged.
 | `setreadonly`, `isreadonly`, `make_writeable`, `make_readonly` | Full |
 | `identifyexecutor`, `getexecutorname` | Full |
 | `getgc` | Approximate — see below |
-| `setclipboard`, `toclipboard` | Full |
+| `filtergc` | Full over the same candidates `getgc` reaches — every documented filter, both overloads |
+| `setclipboard`, `toclipboard` | Full, but deliberately **not** the system clipboard — see below |
 | `queue_on_teleport`, `getqueuedscripts` | Full |
+
+`setclipboard` succeeds, but the text goes to the **Emulated clipboard** pane in the sidebar
+rather than to the system clipboard, and a button there puts it on the real one if you want
+it. Replacing what someone was about to paste is one of the few things a script can do here
+that reaches outside the emulator, and it is worth seeing rather than suffering. The call is
+reported in the console with its length either way.
 
 ### Closures
 
@@ -234,6 +247,36 @@ feed straight back into `readfile`. Binary content round-trips unchanged.
 | `checkcaller` | Full — from a real thread tag |
 | `getnamecallmethod` | Full — the instance metatable implements `__namecall` |
 | `loadstring` | Full, but **off by default** — see [Security model](#security-model) |
+
+### `require`
+
+`require(moduleScript)` compiles the module's `Source`, runs it once, and caches the value
+it returned, so a second require hands back the same value rather than an equal one. The
+chunk is named after the module, so an error inside it reads `Workspace.Thing.Module:3:`
+the way Roblox's does.
+
+What it gets right beyond returning a value:
+
+| | |
+|---|---|
+| `script` inside the module | Is the module, not the editor's own `script`, so `script.Parent` finds its siblings |
+| Everything else | Falls through to the shared executor environment, writes included, exactly as `loadstring`'s chunk does |
+| A module that returns zero or several values | Raises "Module code did not return exactly one value", saying how many it returned |
+| A cyclic require | Raises "Requested module was required recursively" rather than recursing until the C stack runs out |
+| A module that errored | Raises "Requested module experienced an error while loading" on every later require, rather than re-running a module that may already have changed the tree |
+| `isexecutorclosure` on a function a module returned | `false`. A module is the emulated client's code; a real executor hands that compilation to Roblox's own loader |
+
+`require` is **behind the `loadstring` gate**, for the reason `loadfile` is: a script can
+assign what it downloaded to a module's `Source` and require that instead, so gating one
+and not the other gates nothing. The asset-id and path-string forms refuse — see
+[Not implemented](#not-implemented).
+
+`getloadedmodules` answers from this: the modules that have finished loading, in the order
+they were required, excluding any that errored or were never required.
+
+Roblox's own documentation gives `require`'s signature and nothing else — no error text,
+nothing about caching, cycles, or a module that failed. The behaviour above is therefore
+decided rather than quoted, and the reasoning sits on the code that makes each decision.
 
 ### The `debug` library
 
@@ -292,9 +335,23 @@ identity". Enforcing would need Roblox's own API dump as well.
 | `compareinstances` | Full |
 | `getinstances`, `getnilinstances` | Full |
 | `gethui` | Full — a stable container outside the place's own tree |
+| `getscripts` | Full — every `LuaSourceContainer` the emulator holds |
+| `getloadedmodules` | Full — the modules `require` finished loading, in order; see [`require`](#require) |
+| `getrunningscripts`, `getsenv`, `getscripthash`, `getscriptbytecode`, `getscriptclosure`, `getscriptfromthread` | Refuse, naming the reason: nothing here runs a Roblox script or holds its bytecode |
 | `firesignal` | Full — invokes the handlers immediately |
 | `getconnections` | Full — with `Enabled`, `ForeignState`, `LuaConnection`, `Function`, `Thread` and `Fire`, `Defer`, `Disconnect`, `Disable`, `Enable` |
+| `fireclickdetector` | Full — `MouseClick`, `RightMouseClick`, `MouseHoverEnter`, `MouseHoverLeave`, each passing the player |
+| `fireproximityprompt` | Full — fires `Triggered`; the hold events are not raised, because the call is specified to skip the hold |
+| `firetouchinterest` | Full — `Touched` / `TouchEnded` on part2 with part1 as the argument, by boolean or by `0`/`1` |
+| `getcallbackvalue` | Refuses, naming the reason: an emulated instance has no write-only property to bypass, and the reflection database records no callbacks |
+| `replicatesignal` | Refuses, naming the reason: there is no server for a replicated signal to reach |
 | `saveinstance` | Full — Roblox XML that opens in Studio |
+
+The three `fire*` functions run their handlers immediately, as `firesignal` does. What they
+do not reproduce is the gate each one bypasses in Roblox: there is no character position
+for `MaxActivationDistance` to measure against, no `HoldDuration` to wait out and no
+physics to decide whether two parts could touch. The emulator is already in the state those
+functions exist to produce, and each says so once rather than implying the bypass happened.
 
 ### Encoding
 
@@ -322,24 +379,32 @@ reflection database described under [Reflection](#reflection), not from hand-wri
 tables. `IsA` walks all 983 classes; `Enum` carries all 682 enums with Roblox's own item
 values — `Enum.KeyCode.Space.Value` is 32, as it is in Roblox; and reading a property you
 have not assigned gives Roblox's recorded default, so `Instance.new("Part").Transparency`
-is 0 and its `Size` is `4, 1.2, 2`. A property whose default this emulator cannot yet
-convert to a Luau value raises an error naming it rather than reporting the property as
-absent.
+is 0 and its `Size` is `4, 1.2, 2`. Every value encoding a script can reach by indexing is
+converted — including `Rect`, `Font`, `Axes`, `Faces`, `Ray`, `ContentId` and the
+sequences. What is left are the four the engine reaches by its own methods rather than as
+a value (`Attributes`, `Tags`, `SecurityCapabilities`, `SharedString`), none of which is
+scriptable, and reading one through `gethiddenproperty` raises an error naming it rather
+than reporting the property as absent.
+
+Two encodings read as `nil` and mean it: an `OptionalCFrame` holding nothing, and
+`CustomPhysicalProperties` on a part that has none. In both the property really is unset,
+which is a different thing from a default that could not be converted.
 
 **Services exist as objects; most do not have working members.** `GetService` resolves
 against the database's 363 `Service`-tagged classes — 25 are built at startup and the rest
 are created on demand — so the emulator cannot be missing a service Roblox has, and
 `game:GetService("MemoryStoreService")` returns an instance with the right `ClassName`,
 ancestry and parent. That is where it stops for most of them. Only **`HttpService`,
-`RunService`, `Players`, `TestService` and `Workspace`** have methods and properties wired
-up; the rest are containers. For several that is faithful — `ReplicatedStorage`,
-`StarterGui`, `CoreGui` and `Teams` are containers in Roblox too — but
-`TweenService:Create`, `Debris:AddItem`, `CollectionService:AddTag` and the like are **not
-implemented**, and say so when called:
+`RunService`, `Players`, `TestService`, `Workspace`, `CollectionService`, `Debris` and
+`TweenService`, `UserInputService`, `ContextActionService` and `VirtualInputManager`**
+have methods and properties wired up; the rest are containers. For
+several that is faithful — `ReplicatedStorage`, `StarterGui`, `CoreGui` and `Teams` are
+containers in Roblox too — but `MarketplaceService`, `TeleportService` and the like are
+**not implemented**, and say so when called:
 
 ```
-'AddItem' is not implemented: Debris is emulated as a bare service, so that GetService
-and the instance tree are faithful, but none of its members are emulated.
+'PromptPurchase' is not implemented: MarketplaceService is emulated as a bare service, so
+that GetService and the instance tree are faithful, but none of its members are emulated.
 ```
 
 So a script that *fetches* a service and inspects the tree behaves correctly; one that
@@ -347,8 +412,14 @@ drives a service's API will stop at the first call, with an error naming the rea
 than a nil that fails somewhere else later.
 
 Value types: `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Ray`, `Region3`,
-`NumberRange`, `NumberSequence`, `ColorSequence`, `BrickColor`, `Random`, `Enum`,
-plus `typeof`.
+`NumberRange`, `NumberSequence`, `ColorSequence`, `BrickColor`, `Random`, `TweenInfo`,
+`Rect`, `Vector3int16`, `Axes`, `Faces`, `Font`, `PhysicalProperties`, `Enum`, plus
+`typeof`.
+
+Every one of those carries `__type` on its metatable, which is what `typeof` reports, so
+it names the type rather than inferring one from the fields. Inference is left for a bare
+table only — and that is the difference between `typeof(UDim2.new(...))` answering
+`UDim2` and answering `Vector2`, which it used to, both types having an `X` and a `Y`.
 
 `CFrame` implements real 3×4 matrix maths: composition, inversion, `lookAt`, `Angles`,
 `fromAxisAngle`, `fromMatrix`, point and vector space transforms, and Euler extraction.
@@ -359,7 +430,129 @@ plus `typeof`.
 `wait` / `spawn` / `delay`.
 
 `task.wait` really sleeps and returns elapsed time; `task.spawn` runs immediately on a new
-Luau thread; `defer` and `delay` are drained after the main chunk returns.
+Luau thread. `defer` and `delay` are drained after the main chunk returns **and inside each
+slice of a `task.wait`**, along with queued events, the tween stepper and RunService's
+frame signals: a wait is this emulator's frame boundary, so work queued before one has run
+by the time it returns, as it would in Roblox. See [Frames](#frames).
+
+### Tweens
+
+`TweenService:Create` and `GetValue`, `TweenInfo`, and Tween objects with `Play`, `Pause`,
+`Cancel`, `PlaybackState` and `Completed`.
+
+The curves are the real ones — Linear, Sine, Back, Quad, Quart, Quint, Bounce, Elastic,
+Exponential, Circular and Cubic, in all three directions. `Bezier` and `Spring` raise, as
+they do in Roblox, because neither is defined by alpha alone.
+
+Numbers, `Vector2`, `Vector3`, `Color3`, `UDim`, `UDim2` and `CFrame` interpolate; a
+`CFrame` goes through the prelude's own `Lerp` so a tweened one and a hand-written
+`a:Lerp(b, t)` cannot disagree. A property type that cannot be interpolated raises at
+`Create` rather than handing back a tween that drives nothing. Delay, reversing and repeats
+(including `-1` for forever) all work, a second tween on the same property cancels the
+first as Roblox documents, and a tween fires the instance's `Changed` signals just as a
+script's own write does.
+
+A tween advances wherever the emulator lets time pass: inside `task.wait` and in the pump
+after the chunk. A script that plays one and then busy-loops without waiting will not see
+it move, because nothing hands control back.
+
+### Frames
+
+`RunService.RenderStepped`, `Stepped` and `Heartbeat` fire, along with
+`BindToRenderStep` / `UnbindFromRenderStep`.
+
+```lua
+local run = game:GetService("RunService")
+
+local elapsed = 0
+run.Heartbeat:Connect(function(deltaTime)
+    elapsed = elapsed + deltaTime
+end)
+
+task.wait(0.5)
+print(elapsed)  --> about 0.5
+```
+
+They fire in Roblox's order within a frame — `RenderStepped` and the render-step bindings
+before the frame would be drawn, `Stepped` as the physics step begins, `Heartbeat` after
+it. `Stepped` is the one that passes **two** arguments, the running time and the step;
+the other two pass only the step. Render-step bindings run in ascending priority order,
+which is the direction `Enum.RenderPriority` is numbered for — `First` is 0, `Last` is 2000.
+
+**A frame happens where the emulator lets time pass**, which is the same place a tween
+advances: inside `task.wait`, and in the pump after the chunk while there is still work. A
+script that connects `Heartbeat` and then busy-loops without waiting sees no frames,
+because nothing hands control back. A script that waits sees a frame per wait slice, so
+about 40 a second; the 60 Hz gate in the stepper is a **ceiling**, not a target, and exists
+to stop the pump's loop firing a frame per iteration. `deltaTime` is the real elapsed time
+either way, so a handler that integrates with it is correct at either rate.
+
+What this deliberately does not do is keep the emulator running because a frame signal has
+a listener. Roblox runs until the player leaves; this runs a script to completion, and a
+connected `Heartbeat` that kept every such script pumping until its budget expired would be
+a timeout dressed up as fidelity.
+
+### Input
+
+`UserInputService` answers and raises, `ContextActionService` binds, and
+**`VirtualInputManager` is what drives both** — `SendKeyEvent`, `SendMouseButtonEvent`,
+`SendMouseMoveEvent` and `SendMouseWheelEvent`, with Roblox's own signatures.
+
+A script sends input and then observes it:
+
+```lua
+local vim = game:GetService("VirtualInputManager")
+local uis = game:GetService("UserInputService")
+
+uis.InputBegan:Connect(function(input, gameProcessed)
+    print(input.UserInputType.Name, input.KeyCode.Name, gameProcessed)
+end)
+
+vim:SendKeyEvent(true, Enum.KeyCode.E, false, nil)  --> Keyboard E false
+print(uis:IsKeyDown(Enum.KeyCode.E))                --> true
+```
+
+**The input does not come from this app's own window, deliberately.** The person typing
+into the editor is operating a tool for reading untrusted scripts; the player whose input a
+script wants is a fiction inside the emulated client. Wiring the first to the second would
+mean a script that connects `InputBegan` starts receiving the keystrokes of whoever is
+reading it, which is not emulation. `VirtualInputManager` is the door instead because
+Roblox already defines it for exactly this purpose, so a script or a test drives input with
+the same calls it would use in Studio and the emulator invents no API of its own.
+
+`UserInputService` has `IsKeyDown`, `IsMouseButtonPressed`, `GetKeysPressed`,
+`GetMouseButtonsPressed`, `GetMouseLocation`, `GetMouseDelta`, `GetLastInputType`,
+`GetFocusedTextBox`, the gamepad queries, the device properties and `InputBegan` /
+`InputChanged` / `InputEnded`. A key sent down is down until it is sent up; a repeated key
+raises `InputBegan` once, as Roblox does; mouse movement reaches `InputChanged` rather than
+`InputBegan`; and the wheel reports its direction in `Position.Z`.
+
+`ContextActionService` has `BindAction`, `BindActionAtPriority`, `UnbindAction`,
+`UnbindAllActions`, `GetBoundActionInfo`, `GetAllBoundActionInfo` and `CallFunction`.
+Handlers receive `(actionName, inputState, inputObject)` and run highest priority first.
+**Anything a handler returns other than `Enum.ContextActionResult.Pass` sinks the input**,
+`nil` included — that is Roblox's rule and it is the opposite of what the name suggests.
+Sinking hides the input from lower-priority *actions* only, never from the
+`UserInputService` signals, which have already run.
+
+An `InputObject` is a real instance, and one is **pooled per distinct input** rather than
+built per event. That is what Roblox does — one object carries a single input from `Begin`
+through to `End` — and it is also the only version that does not leak: the bridge
+registers every instance Luau is handed and never forgets one, so a fresh InputObject per
+keystroke would fill `getinstances()` with spent ones.
+
+What is not emulated, and says so once when reached: `MouseBehavior` is recorded rather
+than enforced, because there is no pointer to lock; `GetMouseDelta` reports the last
+movement rather than zero, for the same reason; `gameProcessedEvent` is always false,
+because no emulated UI consumes input ahead of a script; `TouchEnabled`, `GamepadEnabled`
+and `VREnabled` are false because nothing drives them, and `GetSupportedGamepadKeyCodes` is
+empty to match; and `createTouchButton` is accepted and ignored, because there is nothing
+to draw one on.
+
+One difference worth knowing about: Roblox calls item 0 of `Enum.KeyCode` `Unknown`, and
+the reflection database calls it `None`. A mouse event's `KeyCode` is therefore
+`Enum.KeyCode.None` here, and `Enum.KeyCode.Unknown` raises "not a valid member" because
+the item genuinely is absent. The fix belongs in the database rather than in the emulator.
 
 ---
 
@@ -428,33 +621,57 @@ These are properties of Luau or of the emulator's scope, not shortcuts:
 | `getgc` is reachability-based | Luau exposes no API to walk the collector. It finds objects reachable from the registry, globals and executor environment, not unreferenced ones. |
 | `Instance:WaitForChild` returns immediately | Nothing adds children asynchronously, so waiting cannot help. Without a timeout argument it raises "Infinite yield possible" rather than appearing to hang. |
 | `RBXScriptSignal:Wait()` errors | It would yield forever. `Connect` works normally. |
-| Input, physics and rendering events never fire | There is no renderer or physics step. Connections are accepted so initialisation code reaches the logic worth inspecting. |
-| `Enum` item `.Value` ordinals are positional | They do not match Roblox's numbers. Identity and `.Name` comparison are faithful. |
+| Physics events never fire | There is no physics step. Connections are accepted so initialisation code reaches the logic worth inspecting. Input events *do* fire — see [Input](#input) — and so do RunService's frame signals, but only where the emulator lets time pass; see [Frames](#frames). |
 | `CFrame:Lerp` blends linearly, not by slerp | Position interpolation is exact; large angular differences differ. |
 | `Random` uses Luau's generator | A given seed yields a different sequence than in Roblox. |
 
 ### Not implemented
 
 Measured against [sUNC](https://docs.sunc.io/), which is the closest thing to a standard
-for these APIs. Most of these are tractable in this architecture — the object graph and
-signals are owned by the emulator — they simply are not built yet.
+for these APIs. After the current round, **the only entry in its index that this emulator
+does not answer is the Drawing group**, which needs a renderer. Everything else below is a
+*deliberate refusal* rather than something unbuilt — each raises an error naming its reason,
+because for each of them there is no answer a script could have been handed.
 
-- **`loadfile` and `dofile` are absent** by deliberate choice: they load code by path from
-  the real filesystem. `loadstring` is present but gated, see below.
-- **Missing instance APIs:** `fireclickdetector`, `fireproximityprompt`,
-  `firetouchinterest`, `getcallbackvalue`.
-- **Missing signal APIs:** `replicatesignal`.
-- **Missing script APIs:** `getsenv`, `getscripts`, `getrunningscripts`,
-  `getloadedmodules`, `getscriptbytecode`, `getscriptclosure`, `getscripthash`.
+- **`dofile` is absent** by deliberate choice: loading and calling in one step is the thing
+  the `loadstring` gate exists to make deliberate, and sUNC does not document it.
+  `loadfile` is present behind that same gate.
+- **`getcallbackvalue` refuses.** An emulated instance has no write-only property for it
+  to bypass — assigning `OnInvoke` stores it where indexing reads it from — and the
+  reflection database cannot tell a callback from any other property, because it catalogues
+  properties that serialise and callbacks do not. Implementing it would be a function that
+  does nothing indexing does not, answering for every property rather than only callbacks.
+- **`replicatesignal` refuses**, because there is no server for a replicated signal to
+  reach and nothing to answer it. Firing the connections locally is `firesignal`.
+- **`getcustomasset` refuses**, because it needs a Roblox content directory to copy the
+  file into and a renderer to consume the id. A well-formed content id would be the worst
+  answer available: assigning it to `SoundId` would succeed and `Play()` would silently do
+  nothing.
+- **The script APIs other than `getscripts` and `getloadedmodules` refuse rather than
+  answer**, because nothing here runs a Roblox script or holds its bytecode. Each names
+  that reason at the call.
+- **`require` with an asset id or a path string refuses.** An asset id asks Roblox to
+  download and insert a model, and nothing here delivers assets; the path string form
+  resolves through Luau's require-by-string rules, and this emulator has neither a script
+  hierarchy on disk nor an alias map to resolve one against. Requiring the ModuleScript
+  itself is [fully supported](#require).
 - **Thread identity is recorded, not enforced** — see [Reflection](#reflection). The rest
   of the reflection group is implemented against Roblox's real database.
 - **Most services are objects without members.** Every service Roblox defines resolves,
   with the right class, ancestry and parent, but only `HttpService`, `RunService`,
-  `Players`, `TestService` and `Workspace` have members wired on. `TweenService:Create`,
-  `Debris:AddItem` and the like raise an error saying they are not implemented. See
+  `Players`, `TestService`, `Workspace`, `CollectionService`, `Debris`, `TweenService`,
+  `UserInputService`, `ContextActionService` and `VirtualInputManager` have members wired
+  on. `MarketplaceService` and the like raise an error saying they are not implemented. See
   [Roblox object model](#roblox-object-model).
-- **Drawing library** is absent and would need a renderer.
-- **`filtergc`**, `getcustomasset`.
+- **`FireServer`, `FireClient`, `FireAllClients`, `InvokeServer` and `InvokeClient`
+  refuse**, for the same reason `replicatesignal` does — there is no server, no other
+  clients and no replication, so nothing would answer and nothing would receive it. Each
+  resolves as a function, because in Roblox it is one; the call is what cannot happen.
+  `OnServerEvent` and `OnClientEvent` are still accepted connections, like every other
+  signal nothing raises.
+- **Drawing library** is absent and would need a renderer. WPF is one, so it is buildable;
+  the argument against is that there is nothing to draw over, because this never attaches
+  to Roblox.
 
 Each of these raises an error naming the reason rather than returning a stub, so a
 script that reaches for one fails at that line instead of somewhere later.
@@ -472,10 +689,12 @@ script that reaches for one fails at that line instead of somewhere later.
   it pulled down. Requiring you to turn it on keeps that a deliberate act. With it off the
   function still exists and raises an error explaining itself, rather than being absent
   and producing "attempt to call a nil value".
-- `loadfile` and `dofile` are not exposed at all — they read code by path from the real
-  filesystem, which the workspace confinement exists to prevent.
+- `loadfile` reads only from the workspace and is behind the `loadstring` gate; `dofile`
+  is not exposed at all.
 - Outbound HTTP is **off by default**, and when on, each host is approved once per
   session. Approvals are never persisted.
+- **`setclipboard` does not touch the system clipboard.** The text is shown in the sidebar
+  and stays there until you press Copy.
 - Filesystem access is confined to the workspace folder. Paths are checked after full
   resolution, so `..`, absolute paths, UNC paths and reserved device names are all
   rejected; directory links are not followed.
@@ -502,7 +721,7 @@ ExecutorEmulator/
 │  │  ├─ Roblox/          object model, bridge, enums, Prelude.luau
 │  │  └─ Data/            settings, run history and script library on disk
 │  └─ Emulator.App/       WPF front end
-├─ tests/Emulator.Tests/  276 tests
+├─ tests/Emulator.Tests/  468 tests
 └─ build.ps1
 ```
 
@@ -520,10 +739,11 @@ Environment Explorer can render the tree without executing any Luau.
 dotnet test .\tests\Emulator.Tests\Emulator.Tests.csproj
 ```
 
-236 tests covering the VM (compilation, Luau-specific syntax, error line numbers, timeout
+468 tests covering the VM (compilation, Luau-specific syntax, error line numbers, timeout
 and stop), the Roblox object model, value-type maths, the sandbox (including escape
-attempts), the executor APIs, the `debug` library, reflection, and HTTP interception against a real loopback
-`HttpListener` — real sockets, real status lines, real headers.
+attempts), the executor APIs, the `debug` library, reflection, the file-backed store, and
+HTTP interception against a real loopback `HttpListener` — real sockets, real status lines,
+real headers.
 
 They assert behaviour rather than existence, which is the only kind of test worth having
 here. A hook must change a reference captured *before* the hook. `newcclosure` must yield
@@ -531,6 +751,9 @@ across a real `coroutine.yield` — `task.wait` sleeps the thread rather than yi
 test built on it would pass without proving anything. `lz4decompress(lz4compress(x))` must
 equal `x` at every length where the format changes shape, and the documented 43-byte
 example must compress to exactly 34 bytes. `base64` must round-trip all 256 byte values.
+Reassigning a property fifty times must leave the Luau registry the size it was, counted
+through `getreg` — that one reads 50 rather than 0 the moment the reference release is
+removed, which is what makes it worth having.
 
 ---
 

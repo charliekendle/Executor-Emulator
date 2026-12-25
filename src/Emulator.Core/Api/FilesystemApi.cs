@@ -12,8 +12,12 @@ namespace Emulator.Core.Api;
 /// Luau error naming the offending path rather than returning nil, so the attempt is
 /// visible in the console instead of looking like a missing file.
 ///
-/// <c>loadfile</c> and <c>dofile</c> are intentionally absent: this emulator does not
-/// execute downloaded code on a script's say-so.
+/// <c>loadfile</c> is here and is gated on <see cref="EmulatorSettings.AllowLoadstring"/>,
+/// the same switch as <c>loadstring</c> and for the same reason: a script can write what
+/// it just downloaded to the workspace and load the file instead of the string, so a gate
+/// on one and not the other is no gate at all. <c>dofile</c> stays absent - sUNC does not
+/// document it, and loading and calling in one step is the thing the gate exists to make
+/// deliberate.
 /// </remarks>
 public sealed class FilesystemApi : IApiModule
 {
@@ -30,6 +34,72 @@ public sealed class FilesystemApi : IApiModule
         L.SetGlobalHostFunction("delfile", lua => DeleteFile(lua, context));
         L.SetGlobalHostFunction("delfolder", lua => DeleteFolder(lua, context));
         L.SetGlobalHostFunction("listfiles", lua => ListFiles(lua, context));
+        L.SetGlobalHostFunction("loadfile", lua => LoadFile(lua, context));
+
+        // getcustomasset copies a workspace file into Roblox's content directory and hands
+        // back the rbxasset:// URL that names it. Both halves are missing here: there is no
+        // Roblox client with a content directory to copy into, and nothing in this emulator
+        // renders or plays an asset - a Sound, a Decal and a MeshPart are all inert
+        // instances. Returning a well-formed content id would be the worst answer available:
+        // the string would look right, assigning it to SoundId would succeed, and the script
+        // would carry on to Play() and silently do nothing.
+        UnsupportedApi.Install(
+            L, context, "getcustomasset",
+            "it returns a content id for a file, which needs a Roblox client content " +
+            "directory to copy the file into and a renderer to consume the id. This " +
+            "emulator has neither: an asset here would be a string nothing can play or draw");
+    }
+
+    /// <summary>
+    /// <c>loadfile(path)</c>: compiles a file in the workspace into a function, or returns
+    /// <c>nil, message</c>.
+    /// </summary>
+    /// <remarks>
+    /// Returning the error rather than raising it is Lua's own contract for this function
+    /// and sUNC's, and it applies to a missing file as well as to a syntax error - both
+    /// are results valid code can get. The refusal when loadstring is off <em>is</em>
+    /// raised, because no amount of valid code could have produced it.
+    /// </remarks>
+    private static int LoadFile(Lua L, ExecutorContext context)
+    {
+        string scriptPath = L.CheckString(1);
+        string path = Resolve(L, context, scriptPath, out int error);
+        if (error != 0)
+            return error;
+
+        if (!context.Settings.AllowLoadstring)
+        {
+            context.Console.Security($"loadfile was refused for '{scriptPath}'");
+
+            return L.RaiseError(
+                $"loadfile is disabled. It compiles a file in the workspace into a function, which is " +
+                $"the same step loadstring takes from a string - a script can write what it downloaded " +
+                $"and load that - so it is behind the same switch in Settings.");
+        }
+
+        if (!File.Exists(path))
+        {
+            L.PushNil();
+            L.PushString($"cannot open {scriptPath}");
+            return 2;
+        }
+
+        string source = File.ReadAllText(path);
+        context.Console.Security($"loadfile: {scriptPath}, {source.Length:N0} characters");
+
+        // Named after the file, as Lua names it, so a runtime error inside the chunk says
+        // which file it came from.
+        if (!context.Vm.TryLoad(L, source, scriptPath, out string message, quoteChunkName: true))
+        {
+            L.PushNil();
+            L.PushString(message);
+            return 2;
+        }
+
+        context.Vm.PushGlobalEnv(L);
+        L.SetFEnv(-2);
+
+        return 1;
     }
 
     private static int ReadFile(Lua L, ExecutorContext context)

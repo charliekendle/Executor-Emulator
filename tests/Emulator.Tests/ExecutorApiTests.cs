@@ -83,6 +83,162 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.Contains(fixture.Diagnostics, e => e.Text.Contains("reachable"));
     }
 
+    // ------------------------------------------------------------ filtergc
+
+    [Fact]
+    public void FilterGcFindsAFunctionByName()
+    {
+        // IgnoreExecutor has to be false: a function a script defines here is compiled by
+        // this VM, which is exactly what isexecutorclosure reports true for.
+        Assert.Equal("true function", fixture.Single("""
+            function filter_by_name() return "marker" end
+            local one = filtergc("function", { Name = "filter_by_name", IgnoreExecutor = false }, true)
+            print(one == getgenv().filter_by_name, type(one))
+            """));
+    }
+
+    [Fact]
+    public void FilterGcSkipsExecutorFunctionsByDefault()
+    {
+        // The default is the point: without IgnoreExecutor = false the same search finds
+        // nothing, because everything a script defines is an executor closure.
+        Assert.Equal("nil 0", fixture.Single("""
+            function filter_default_ignores() return 1 end
+            local one = filtergc("function", { Name = "filter_default_ignores" }, true)
+            local all = filtergc("function", { Name = "filter_default_ignores" })
+            print(typeof(one), #all)
+            """));
+    }
+
+    [Fact]
+    public void FilterGcWithoutReturnOneGivesEveryMatch()
+    {
+        Assert.Equal("table 2 true", fixture.Single("""
+            local function make(name)
+                local f = function() return name end
+                return f
+            end
+            getgenv().filter_many_a = make("a")
+            getgenv().filter_many_b = make("b")
+            local all = filtergc("function", { Hash = getfunctionhash(getgenv().filter_many_a), IgnoreExecutor = false })
+            print(type(all), #all, all[1] ~= nil and all[2] ~= nil)
+            """));
+    }
+
+    [Fact]
+    public void FilterGcMatchesAFunctionByHash()
+    {
+        Assert.Equal("true", fixture.Single("""
+            getgenv().filter_by_hash = function() return "hashed" end
+            local one = filtergc("function", {
+                Hash = getfunctionhash(getgenv().filter_by_hash),
+                IgnoreExecutor = false,
+            }, true)
+            print(one() == "hashed")
+            """));
+    }
+
+    [Fact]
+    public void FilterGcMatchesConstantsAndUpvalues()
+    {
+        // The upvalue has to be a parameter: Luau constant-folds a captured literal, so a
+        // closure over `local n = 5` has no upvalues at all.
+        Assert.Equal("true", fixture.Single("""
+            local function build(n)
+                return function() return n, string.rep("filter_constant", 1) end
+            end
+            getgenv().filter_constants = build(5)
+            local one = filtergc("function", {
+                Constants = { "filter_constant", "rep" },
+                Upvalues = { 5 },
+                IgnoreExecutor = false,
+            }, true)
+            print(one == getgenv().filter_constants)
+            """));
+    }
+
+    [Fact]
+    public void FilterGcDoesNotMatchAConstantTheFunctionDoesNotHold()
+    {
+        Assert.Equal("nil", fixture.Single("""
+            getgenv().filter_wrong_constant = function() return "held" end
+            local one = filtergc("function", {
+                Constants = { "held", "not held by anything" },
+                IgnoreExecutor = false,
+            }, true)
+            print(typeof(one))
+            """));
+    }
+
+    [Fact]
+    public void FilterGcFindsATableByItsKeysAndPairs()
+    {
+        Assert.Equal("true true true", fixture.Single("""
+            getgenv().filter_table = { filter_key = "filter_value", other = 2 }
+            local byKey = filtergc("table", { Keys = { "filter_key" } }, true)
+            local byPair = filtergc("table", { KeyValuePairs = { filter_key = "filter_value" } }, true)
+            local byValue = filtergc("table", { Values = { "filter_value" } }, true)
+            print(byKey == getgenv().filter_table, byPair == getgenv().filter_table,
+                  byValue == getgenv().filter_table)
+            """));
+    }
+
+    [Fact]
+    public void FilterGcFindsATableByItsMetatable()
+    {
+        Assert.Equal("true", fixture.Single("""
+            getgenv().filter_meta_holder = setmetatable({}, { filter_meta_marker = true })
+            local one = filtergc("table", { Metatable = getrawmetatable(getgenv().filter_meta_holder) }, true)
+            print(one == getgenv().filter_meta_holder)
+            """));
+    }
+
+    [Fact]
+    public void FilterGcDoesNotMatchATableMissingOnePair()
+    {
+        Assert.Equal("nil", fixture.Single("""
+            getgenv().filter_partial = { present = 1 }
+            local one = filtergc("table", { KeyValuePairs = { present = 1, absent = 2 } }, true)
+            print(typeof(one))
+            """));
+    }
+
+    [Fact]
+    public void FilterGcRefusesAnOptionItDoesNotDefine()
+    {
+        // Silently ignoring it would leave nothing narrowing the search, so the call would
+        // answer with whatever the walk reached first.
+        string output = fixture.Single("""
+            local ok, err = pcall(filtergc, "function", { Constant = { "x" } }, true)
+            print(ok, err)
+            """);
+
+        Assert.Contains("false", output);
+        Assert.Contains("'Constant' is not a function filter option", output);
+    }
+
+    [Fact]
+    public void FilterGcRefusesAnOptionOfTheWrongType()
+    {
+        string output = fixture.Single("""
+            local ok, err = pcall(filtergc, "table", { Keys = "filter_key" })
+            print(ok, err)
+            """);
+
+        Assert.Contains("filter option 'Keys' must be a table, got string", output);
+    }
+
+    [Fact]
+    public void FilterGcRefusesAFilterTypeItDoesNotDefine()
+    {
+        string output = fixture.Single("""
+            local ok, err = pcall(filtergc, "userdata", {})
+            print(ok, err)
+            """);
+
+        Assert.Contains("filter type must be", output);
+    }
+
     [Fact]
     public void RawMetatableAccessIsExact()
     {
@@ -121,6 +277,42 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.Equal("The metatable is locked true", fixture.Single("""
             print(tostring(getmetatable(workspace)), getrawmetatable(workspace) ~= nil)
             """));
+    }
+
+    // --------------------------------------------------------- clipboard
+
+    /// <summary>
+    /// <c>setclipboard</c> hands the text to the host rather than to the system clipboard.
+    /// </summary>
+    /// <remarks>
+    /// Its own emulator, because the writer is per environment and the shared fixture has
+    /// none - which is the other half of the behaviour, below. The desktop app's writer
+    /// puts the text in a pane and leaves the real clipboard to a button the user presses,
+    /// so a script cannot replace what someone was about to paste.
+    /// </remarks>
+    [Fact]
+    public async Task SetClipboardDeliversToTheHostRatherThanTheSystemClipboard()
+    {
+        using var isolated = new EmulatorFixture();
+
+        var delivered = new List<string>();
+
+        await isolated.Host.InvokeAsync(env => env.Environment.ClipboardWriter = delivered.Add);
+
+        isolated.Run("setclipboard('copied by a script')");
+
+        Assert.Equal(["copied by a script"], delivered);
+    }
+
+    /// <summary>
+    /// With nowhere to put it, the call fails rather than appearing to succeed.
+    /// </summary>
+    [Fact]
+    public void SetClipboardRefusesWhenTheHostHasNowhereToPutIt()
+    {
+        using var isolated = new EmulatorFixture();
+
+        Assert.Contains("nowhere to put", isolated.Error("setclipboard('x')"));
     }
 
     // -------------------------------------------------------------- task
@@ -616,6 +808,62 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
                   and xml:find("SavedPart") ~= nil
                   and xml:find("Transparency") ~= nil)
             """));
+    }
+
+    [Fact]
+    public void SaveInstanceWritesValueTypesRatherThanTheirPlaceholder()
+    {
+        // A property holding a Roblox value type holds a registry reference, and the
+        // writer used to serialise that reference's ToString(), putting
+        // <string name="Size">LuaValueRef { Reference = 42 }</string> in the file. The
+        // whitespace is collapsed so the assertions can be read.
+        string xml = fixture.Single("""
+            local part = Instance.new("Part")
+            part.Name = "EncodedPart"
+            part.Size = Vector3.new(1, 2.5, 3)
+            part.Color = Color3.new(0, 0.5, 1)
+            part.CFrame = CFrame.new(4, 5, 6)
+            part.Parent = workspace
+
+            local path = saveinstance({ Object = part, FileName = "values.rbxmx" })
+            print((readfile(path):gsub("%s+", " ")))
+            """);
+
+        Assert.DoesNotContain("LuaValueRef", xml);
+        Assert.Contains("<Vector3 name=\"Size\"> <X>1</X> <Y>2.5</Y> <Z>3</Z> </Vector3>", xml);
+        Assert.Contains("<Color3 name=\"Color\"> <R>0</R> <G>0.5</G> <B>1</B> </Color3>", xml);
+        Assert.Contains(
+            "<CoordinateFrame name=\"CFrame\"> <X>4</X> <Y>5</Y> <Z>6</Z> " +
+            "<R00>1</R00> <R01>0</R01> <R02>0</R02> <R10>0</R10> <R11>1</R11> <R12>0</R12> " +
+            "<R20>0</R20> <R21>0</R21> <R22>1</R22> </CoordinateFrame>",
+            xml);
+    }
+
+    [Fact]
+    public void SaveInstanceWritesTheCompositeValueTypes()
+    {
+        // UDim2 is two UDims rather than scalar components, and the sequences are flat
+        // text whose keypoints the writer has to lay out itself, so neither is covered by
+        // the Vector3 path.
+        string xml = fixture.Single("""
+            local frame = Instance.new("Frame")
+            frame.Size = UDim2.new(0.5, 10, 0.25, 20)
+            frame.Parent = workspace
+
+            local emitter = Instance.new("ParticleEmitter")
+            emitter.Transparency = NumberSequence.new(0, 1)
+            emitter.Color = ColorSequence.new(Color3.new(1, 0, 0))
+            emitter.Parent = frame
+
+            local path = saveinstance({ Object = frame, FileName = "composite.rbxmx" })
+            print((readfile(path):gsub("%s+", " ")))
+            """);
+
+        Assert.Contains(
+            "<UDim2 name=\"Size\"> <XS>0.5</XS> <XO>10</XO> <YS>0.25</YS> <YO>20</YO> </UDim2>",
+            xml);
+        Assert.Contains("<NumberSequence name=\"Transparency\">0 0 0 1 1 0 </NumberSequence>", xml);
+        Assert.Contains("<ColorSequence name=\"Color\">0 1 0 0 0 1 1 0 0 0 </ColorSequence>", xml);
     }
 
     [Fact]

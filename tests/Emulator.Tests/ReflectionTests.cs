@@ -306,11 +306,213 @@ public sealed class ReflectionTests(EmulatorFixture fixture) : IClassFixture<Emu
     [Fact]
     public void AnUnconvertibleDefaultRaisesNamingTheProperty()
     {
-        string error = fixture.Error("print(Instance.new('Beam').Transparency)");
+        // Attributes is one of the encodings with no conversion, and is reached through
+        // reflection because nothing indexes it. This was Beam.Transparency until
+        // NumberSequence gained one, and ImageLabel.SliceCenter until Rect did.
+        string error = fixture.Error("print(gethiddenproperty(Instance.new('Part'), 'Attributes'))");
 
-        Assert.Contains("Transparency", error);
-        Assert.Contains("NumberSequence", error);
+        Assert.Contains("Attributes", error);
         Assert.Contains("cannot yet turn into a Luau value", error);
+    }
+
+    // ------------------------------------------------- the value-type defaults
+
+    /// <summary>
+    /// The encodings that used to raise now build the value type they name. Every one of
+    /// these properties raised "cannot yet turn into a Luau value" before.
+    /// </summary>
+    [Fact]
+    public void ARectDefaultReadsBackAsARect()
+    {
+        Assert.Equal("Rect 0 0 0 0 0 0", fixture.Single("""
+            local rect = Instance.new("ImageLabel").SliceCenter
+            print(typeof(rect), rect.Min.X, rect.Min.Y, rect.Max.X, rect.Max.Y,
+                  rect.Width, rect.Height)
+            """));
+    }
+
+    [Fact]
+    public void AFontDefaultReadsBackAsAFont()
+    {
+        // TextLabel's own default: the legacy Arial family, Regular, Normal. The weight
+        // and style arrive as names and have to come back as the real enum items.
+        Assert.Equal("Font rbxasset://fonts/families/LegacyArial.json Regular Normal false", fixture.Single("""
+            local font = Instance.new("TextLabel").FontFace
+            print(typeof(font), font.Family, font.Weight.Name, font.Style.Name, font.Bold)
+            """));
+    }
+
+    [Fact]
+    public void AFontsBoldFlagFollowsItsWeight()
+    {
+        // Roblox pairs Bold with Enum.FontWeight.Bold, which is 700, and documents no
+        // threshold; everything from Bold upwards reads as bold.
+        Assert.Equal("false false true true", fixture.Single("""
+            local function bold(weight) return Font.new("rbxasset://x.json", weight).Bold end
+            print(bold(Enum.FontWeight.Regular), bold(Enum.FontWeight.SemiBold),
+                  bold(Enum.FontWeight.Bold), bold(Enum.FontWeight.Heavy))
+            """));
+    }
+
+    [Fact]
+    public void AnAxesDefaultReadsBackAsAxesWithItsFaces()
+    {
+        // ArcHandles defaults to all three axes, and an axis carries both of its faces.
+        Assert.Equal("Axes true true true true true true", fixture.Single("""
+            local axes = Instance.new("ArcHandles").Axes
+            print(typeof(axes), axes.X, axes.Y, axes.Z, axes.Top, axes.Left, axes.Back)
+            """));
+    }
+
+    [Fact]
+    public void AFacesDefaultReadsBackAsFaces()
+    {
+        Assert.Equal("Faces true true true true true true", fixture.Single("""
+            local faces = Instance.new("Handles").Faces
+            print(typeof(faces), faces.Top, faces.Bottom, faces.Left, faces.Right,
+                  faces.Front, faces.Back)
+            """));
+    }
+
+    [Fact]
+    public void AnAxesBuiltFromFacesAgreesWithOneBuiltFromAxes()
+    {
+        Assert.Equal("true true false", fixture.Single("""
+            local fromFaces = Axes.new(Enum.NormalId.Top)
+            print(fromFaces == Axes.new(Enum.Axis.Y), fromFaces.Bottom, fromFaces.X)
+            """));
+    }
+
+    [Fact]
+    public void ARayDefaultReadsBackAsARay()
+    {
+        Assert.Equal("Ray 0, 0, 0 0, 0, 0", fixture.Single("""
+            local ray = Instance.new("RayValue").Value
+            print(typeof(ray), tostring(ray.Origin), tostring(ray.Direction))
+            """));
+    }
+
+    [Fact]
+    public void AContentIdDefaultReadsBackAsAString()
+    {
+        Assert.Equal("string  0", fixture.Single("""
+            local texture = Instance.new("FloorWire").Texture
+            print(typeof(texture), texture, #texture)
+            """));
+    }
+
+    [Fact]
+    public void AVector3int16DefaultReadsBackThroughReflection()
+    {
+        // Not scriptable by indexing, so reflection is the only way to it.
+        Assert.Equal("Vector3int16 0 0 0 true", fixture.Single("""
+            local extents, hidden = gethiddenproperty(Instance.new("TerrainRegion"), "ExtentsMax")
+            print(typeof(extents), extents.X, extents.Y, extents.Z, hidden)
+            """));
+    }
+
+    [Fact]
+    public void AnEmptyOptionalCFrameReadsAsNil()
+    {
+        // The one encoding where nil is the value rather than a failure to produce one: a
+        // Model with no pivot set holds no CFrame.
+        Assert.Equal("nil", fixture.Single("""
+            print(typeof((gethiddenproperty(Instance.new("Model"), "WorldPivotData"))))
+            """));
+    }
+
+    [Fact]
+    public void AnUnsetPhysicalPropertiesReadsAsNil()
+    {
+        Assert.Equal("nil", fixture.Single("""
+            print(typeof((gethiddenproperty(Instance.new("Part"), "CustomPhysicalProperties"))))
+            """));
+    }
+
+    [Fact]
+    public void ANetAssetRefDefaultReadsBackAsAString()
+    {
+        Assert.Equal("string 0", fixture.Single("""
+            local holder = gethiddenproperty(Instance.new("UnionOperation"), "SolidMeshHolder")
+            print(typeof(holder), #holder)
+            """));
+    }
+
+    [Fact]
+    public void MaterialColorsSaysItHasNoValueTypeRatherThanNotBeingConverted()
+    {
+        // Roblox reaches this one through Terrain:GetMaterialColor; there is no value a
+        // script could have been handed, which is a different thing from an encoding
+        // this emulator has not got round to.
+        string error = fixture.Error("print(gethiddenproperty(Instance.new('Terrain'), 'MaterialColors'))");
+
+        Assert.Contains("MaterialColors", error);
+        Assert.Contains("through its own methods rather than as a value type", error);
+    }
+
+    [Fact]
+    public void PhysicalPropertiesAndFontRefuseTheConstructorsTheyCannotAnswer()
+    {
+        // Both need a Roblox table the reflection database does not carry: the material
+        // physics figures, and the Enum.Font to family map. Neither invents one.
+        Assert.Equal("false true false true", fixture.Single("""
+            local okMaterial, materialErr = pcall(PhysicalProperties.new, Enum.Material.Plastic)
+            local okFont, fontErr = pcall(Font.fromEnum, Enum.Font.Arial)
+            print(okMaterial, materialErr:find("not implemented") ~= nil,
+                  okFont, fontErr:find("not implemented") ~= nil)
+            """));
+    }
+
+    [Fact]
+    public void PhysicalPropertiesCarriesTheWeightsRobloxDefaults()
+    {
+        Assert.Equal("PhysicalProperties 0.7 0.3 0.5 1 1 1", fixture.Single("""
+            local props = PhysicalProperties.new(0.7, 0.3, 0.5)
+            print(typeof(props), props.Density, props.Friction, props.Elasticity,
+                  props.FrictionWeight, props.ElasticityWeight, props.AcousticAbsorption)
+            """));
+    }
+
+    /// <summary>
+    /// The sequence defaults build real sequences, keypoints and all, rather than
+    /// raising. Beam carries both: Transparency is 0.5 flat and Color is white.
+    /// </summary>
+    [Fact]
+    public void TheSequenceDefaultsReadBackAsSequences()
+    {
+        Assert.Equal("2 0 0.5 0 1 0.5 2 0 1, 1, 1 1 1, 1, 1", fixture.Single("""
+            local beam = Instance.new("Beam")
+
+            local transparency = beam.Transparency.Keypoints
+            local colour = beam.Color.Keypoints
+
+            print(#transparency,
+                  transparency[1].Time, transparency[1].Value, transparency[1].Envelope,
+                  transparency[2].Time, transparency[2].Value,
+                  #colour,
+                  colour[1].Time, tostring(colour[1].Value),
+                  colour[2].Time, tostring(colour[2].Value))
+            """));
+    }
+
+    /// <summary>
+    /// A sequence default is the same kind of value a script builds itself, which is what
+    /// makes it usable: the keypoint array constructor has to accept it back.
+    /// </summary>
+    [Fact]
+    public void ASequenceDefaultIsTheSameShapeAsAScriptBuiltOne()
+    {
+        Assert.Equal("true true", fixture.Single("""
+            local beam = Instance.new("Beam")
+
+            local rebuilt = NumberSequence.new(beam.Transparency.Keypoints)
+            local colours = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, Color3.new(1, 0, 0)),
+                ColorSequenceKeypoint.new(1, Color3.new(0, 0, 1)),
+            })
+
+            print(#rebuilt.Keypoints == 2, #colours.Keypoints == 2)
+            """));
     }
 
     // -------------------------------------------------- enum-valued properties

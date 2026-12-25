@@ -86,6 +86,48 @@ public sealed class LoadStringTests : IClassFixture<EmulatorFixture>
     }
 
     [Fact]
+    public void LoadFileCompilesAFileFromTheWorkspace()
+    {
+        Assert.Equal("9 from a file", _fixture.Single("""
+            writefile("loadfile_target.luau", "return 4 + 5, 'from a file'")
+            local chunk = loadfile("loadfile_target.luau")
+            print(chunk())
+            """));
+    }
+
+    [Fact]
+    public void LoadFileReturnsTheErrorForAMissingFile()
+    {
+        // Returned rather than raised, like a syntax error: a script asking for a file
+        // that is not there is a result valid code can get.
+        Assert.Equal("nil string true", _fixture.Single("""
+            local chunk, err = loadfile("loadfile_absent.luau")
+            print(typeof(chunk), typeof(err), err:find("loadfile_absent.luau") ~= nil)
+            """));
+    }
+
+    [Fact]
+    public void LoadFileReportsASyntaxErrorAgainstTheFilesName()
+    {
+        Assert.Equal("nil true", _fixture.Single("""
+            writefile("loadfile_broken.luau", "Example = ")
+            local chunk, err = loadfile("loadfile_broken.luau")
+            print(typeof(chunk), err:find('%[string "loadfile_broken.luau"%]:1:') ~= nil)
+            """));
+    }
+
+    [Fact]
+    public void LoadFileCannotReachOutsideTheWorkspace()
+    {
+        // The path check is the filesystem API's, so this asserts loadfile goes through
+        // it rather than opening what it was handed.
+        Assert.Equal("false true", _fixture.Single("""
+            local ok, err = pcall(loadfile, "../../../outside.luau")
+            print(ok, err ~= nil)
+            """));
+    }
+
+    [Fact]
     public void ARuntimeErrorInTheChunkPropagatesToTheCaller()
     {
         // Distinct from a syntax error: this one is raised, because by then the chunk is

@@ -195,7 +195,19 @@ public sealed class LuauVm : IDisposable
     /// <c>[string "name"]:1:</c> rather than <c>name:1:</c>. That is the form
     /// <c>loadstring</c> is specified to produce; everything else wants the plain name.
     /// </param>
-    public unsafe bool TryLoad(Lua L, string source, string chunkName, out string error, bool quoteChunkName = false)
+    /// <param name="registerChunk">
+    /// Whether the chunk counts as the executor's own, which is what
+    /// <c>isexecutorclosure</c> answers from. False for code the emulator compiles on the
+    /// emulated client's behalf - a required ModuleScript - because a real executor hands
+    /// that compilation to Roblox's own loader and the resulting closures are the game's.
+    /// </param>
+    public unsafe bool TryLoad(
+        Lua L,
+        string source,
+        string chunkName,
+        out string error,
+        bool quoteChunkName = false,
+        bool registerChunk = true)
     {
         byte[] bytecode = Compile(source);
 
@@ -219,7 +231,7 @@ public sealed class LuauVm : IDisposable
         // chunk name on its way to short_src, and isexecutorclosure compares against
         // short_src, so anything reconstructed here would have to match that formatting
         // exactly and would drift the first time it changed.
-        if (L.GetInfo(-1, out string shortSource, out _, out _))
+        if (registerChunk && L.GetInfo(-1, out string shortSource, out _, out _))
             _loadedChunks.Add(shortSource);
 
         error = "";

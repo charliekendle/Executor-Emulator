@@ -96,9 +96,12 @@ public static class RobloxReflection
     /// <paramref name="value"/>, or null.
     /// </summary>
     /// <remarks>
-    /// Needed because a default is recorded as Roblox's numeric value, and the emulator's
-    /// own enum items are numbered positionally. Going through the name is the only
-    /// conversion that stays correct across that difference.
+    /// A default is recorded as Roblox's numeric value, and the emulator's enums are a
+    /// projection of this same database, so the two agree: this lookup is a translation
+    /// between two consistent sets rather than a bridge across a disagreement, which is
+    /// what it was while <c>RobloxEnums</c> numbered its items positionally. Going by
+    /// name is still the right habit - it is what keeps a refreshed database from
+    /// silently renumbering anything underneath the emulator.
     /// </remarks>
     public static string? EnumItemName(string enumType, long value)
     {

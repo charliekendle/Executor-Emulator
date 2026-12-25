@@ -43,6 +43,16 @@ public sealed class RobloxInstance
     /// <summary>Signals created for this instance, keyed by member name.</summary>
     public Dictionary<string, RobloxSignal> Signals { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// CollectionService tags on this instance.
+    /// </summary>
+    /// <remarks>
+    /// Held on the instance rather than in a table inside CollectionService because that
+    /// is where Roblox keeps them: the <c>Tags</c> property is on Instance, and
+    /// <c>Clone</c> copies them. A set, because adding a tag twice adds one tag.
+    /// </remarks>
+    public HashSet<string> Tags { get; } = new(StringComparer.Ordinal);
+
     public RobloxInstance? Parent
     {
         get => _parent;
@@ -199,19 +209,33 @@ public sealed class RobloxInstance
             signal.DisconnectAll();
     }
 
-    public RobloxInstance Clone()
+    /// <summary>
+    /// Copies this instance and its descendants.
+    /// </summary>
+    /// <param name="copyValue">
+    /// Applied to every property and attribute value. A value held as a Luau registry
+    /// reference needs a reference of its own in the copy, or the next write to the
+    /// original would release the one the copy reads through; the bridge supplies that and
+    /// passes everything else along unchanged. Omitted - in a context with no VM to
+    /// reference into - the values are shared.
+    /// </param>
+    public RobloxInstance Clone(Func<object?, object?>? copyValue = null)
     {
         var copy = new RobloxInstance(ClassName, Name);
 
         foreach (KeyValuePair<string, object?> property in Properties)
-            copy.Properties[property.Key] = property.Value;
+            copy.Properties[property.Key] = copyValue is null ? property.Value : copyValue(property.Value);
 
         foreach (KeyValuePair<string, object?> attribute in Attributes)
-            copy.Attributes[attribute.Key] = attribute.Value;
+            copy.Attributes[attribute.Key] = copyValue is null ? attribute.Value : copyValue(attribute.Value);
+
+        // Roblox's Clone carries the tags over, and code that tags a template and clones
+        // it expects the copies to be tagged.
+        copy.Tags.UnionWith(Tags);
 
         foreach (RobloxInstance child in _children)
         {
-            RobloxInstance childCopy = child.Clone();
+            RobloxInstance childCopy = child.Clone(copyValue);
             childCopy.Parent = copy;
         }
 

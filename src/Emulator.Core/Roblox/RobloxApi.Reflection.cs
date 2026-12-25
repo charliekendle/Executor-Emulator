@@ -147,7 +147,7 @@ public sealed partial class RobloxApi
 
         // Stored under the canonical name, so a write through size_xml is visible as Size
         // and the other way round - which is the whole point of an alias.
-        instance.Properties[property.CanonicalName] = _bridge.CaptureValue(L, 3);
+        _bridge.StoreValue(L, instance.Properties, property.CanonicalName, 3);
 
         L.PushBoolean(property.IsHidden);
         return 1;
@@ -348,6 +348,12 @@ public sealed partial class RobloxApi
                     : "");
                 return null;
 
+            case "ContentId" or "NetAssetRef":
+                // Both are asset references and both reach Luau as the string a script
+                // would assign. Every recorded default of either is the empty string.
+                L.PushString(value.GetString() ?? "");
+                return null;
+
             case "Enum":
                 return PushEnumItem(L, property, value.GetInt64());
 
@@ -383,6 +389,72 @@ public sealed partial class RobloxApi
                 // [[xScale, xOffset], [yScale, yOffset]], which is the argument order.
                 CallConstructor(L, "UDim2", "new", Flatten(value, 4));
                 return null;
+
+            case "NumberSequence" or "ColorSequence":
+                return PushSequence(L, value, property, entry.Name);
+
+            case "Rect":
+                // [[minX, minY], [maxX, maxY]], which is the four-number argument order.
+                CallConstructor(L, "Rect", "new", Flatten(value, 4));
+                return null;
+
+            case "Vector3int16":
+                CallConstructor(L, "Vector3int16", "new", Numbers(value, 3));
+                return null;
+
+            case "PhysicalProperties":
+                // The one recorded form is the string "Default", which is the database
+                // saying no custom properties are set. nil is that, rather than a value
+                // this emulator could not convert: the property really is unset, and
+                // CustomPhysicalProperties is the one property whose whole purpose is to
+                // be absent until something assigns it.
+                if (value.ValueKind == JsonValueKind.String && value.GetString() == "Default")
+                {
+                    L.PushNil();
+                    return null;
+                }
+
+                return $"the default of '{property.Name}' is a PhysicalProperties in a form " +
+                       "this emulator has not seen before, so it is not converted rather than " +
+                       "guessed at";
+
+            case "OptionalCFrame":
+                // An optional CFrame that is null is a property holding no CFrame, which
+                // is exactly what nil means here - the one encoding where nil is the
+                // value rather than a failure to produce one. Every recorded default is
+                // null; a present one is an ordinary CFrame.
+                if (value.ValueKind == JsonValueKind.Null)
+                {
+                    L.PushNil();
+                    return null;
+                }
+
+                return PushEncodedValue(
+                    L,
+                    JsonDocument.Parse($"{{\"CFrame\":{value.GetRawText()}}}").RootElement,
+                    property);
+
+            case "Ray":
+                return PushRay(L, value, property);
+
+            case "Axes":
+                return PushEnumItemSet(L, value, property, "Axes", "Axis");
+
+            case "Faces":
+                return PushEnumItemSet(L, value, property, "Faces", "NormalId");
+
+            case "Font":
+                return PushFont(L, value, property);
+
+            case "MaterialColors" or "AssetContentMap":
+                // These two have no Luau type to be converted into. Roblox reaches the
+                // first through Terrain:GetMaterialColor and does not expose the second at
+                // all, so there is no value a script could have been handed. Both are
+                // Custom or None scriptability, so this message is only ever reached
+                // through gethiddenproperty.
+                return $"'{property.Name}' holds a {entry.Name}, which Roblox exposes through " +
+                       "its own methods rather than as a value type. There is nothing to hand " +
+                       "back that a script could use.";
 
             case "CFrame":
             {
@@ -466,51 +538,253 @@ public sealed partial class RobloxApi
         if (itemName is null)
             return $"'{property.Name}' defaults to {property.DataType} value {value}, which is not an item of that enum";
 
+        if (!PushEnumItemNamed(L, property.DataType, itemName))
+        {
+            // Both sides read the reflection database now - the enums the emulator
+            // installs are a projection of the same file these defaults come from - so a
+            // miss here means the installer and the database have gone out of step rather
+            // than that the enum is one the emulator never modelled.
+            return $"'{property.Name}' defaults to Enum.{property.DataType}.{itemName}, " +
+                   $"which was not installed from the reflection database";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Leaves <c>Enum.&lt;type&gt;.&lt;name&gt;</c> on the stack, or nothing at all.
+    /// </summary>
+    /// <remarks>
+    /// Raw at every step: an enum's table carries an <c>__index</c> that raises on an
+    /// unknown member, and calling that from managed code would unwind a Luau error
+    /// through this frame. Items are plain fields, so a raw lookup finds all of them and
+    /// leaves a miss reportable rather than raised.
+    /// </remarks>
+    private static bool PushEnumItemNamed(Lua L, string enumType, string itemName)
+    {
         if (L.GetGlobal("Enum") != LuaType.Table)
         {
             L.Pop();
-            return "the Enum global is missing";
+            return false;
         }
 
-        if (L.GetField(-1, property.DataType) == LuaType.Nil)
+        if (L.RawGetField(-1, enumType) == LuaType.Nil)
         {
             L.Pop(2);
-
-            // The emulator models a few dozen of Roblox's several hundred enums. Saying
-            // which one is missing is more use than a number pretending to be an EnumItem.
-            return $"'{property.Name}' defaults to Enum.{property.DataType}.{itemName}, " +
-                   $"and this emulator does not model the {property.DataType} enum";
+            return false;
         }
 
-        if (L.GetField(-1, itemName) == LuaType.Nil)
+        if (L.RawGetField(-1, itemName) == LuaType.Nil)
         {
             L.Pop(3);
-            return $"Enum.{property.DataType} has no item named '{itemName}'";
+            return false;
         }
 
         L.Remove(-2); // the enum type table
         L.Remove(-2); // the Enum global
-        return null;
+        return true;
+    }
+
+    /// <summary>
+    /// Builds a Ray from the database's <c>{origin, direction}</c>, whose arguments are
+    /// Vector3s rather than numbers.
+    /// </summary>
+    private static string? PushRay(Lua L, JsonElement encoded, PropertyDescriptor property)
+    {
+        string failure = $"'{property.Name}' defaults to a Ray this emulator could not build";
+
+        if (!PushConstructor(L, "Ray", "new"))
+            return failure;
+
+        CallConstructor(L, "Vector3", "new", Numbers(encoded.GetProperty("origin"), 3));
+        CallConstructor(L, "Vector3", "new", Numbers(encoded.GetProperty("direction"), 3));
+
+        if (L.PCall(2, 1) == LuaStatus.Ok)
+            return null;
+
+        L.Pop();
+        return failure;
+    }
+
+    /// <summary>
+    /// Builds an Axes or a Faces from the database's array of enum item names.
+    /// </summary>
+    /// <remarks>
+    /// The names are the items' own - <c>["X", "Y", "Z"]</c> for an Axes, the six face
+    /// names for a Faces - so they are resolved through the Enum global rather than
+    /// mapped here, which keeps the one list of items in the reflection database.
+    /// </remarks>
+    private static string? PushEnumItemSet(
+        Lua L, JsonElement encoded, PropertyDescriptor property, string typeName, string enumType)
+    {
+        string failure = $"'{property.Name}' defaults to a {typeName} this emulator could not build";
+
+        if (!PushConstructor(L, typeName, "new"))
+            return failure;
+
+        int count = 0;
+
+        foreach (JsonElement item in encoded.EnumerateArray())
+        {
+            string name = item.GetString() ?? "";
+
+            if (!PushEnumItemNamed(L, enumType, name))
+            {
+                L.Pop(count + 1); // the items pushed so far and the constructor
+                return $"'{property.Name}' names Enum.{enumType}.{name}, which was not " +
+                       "installed from the reflection database";
+            }
+
+            count++;
+        }
+
+        if (L.PCall(count, 1) == LuaStatus.Ok)
+            return null;
+
+        L.Pop();
+        return failure;
+    }
+
+    /// <summary>
+    /// Builds a Font from the database's family, weight and style.
+    /// </summary>
+    /// <remarks>
+    /// The weight and style are recorded as item <em>names</em>, which is what
+    /// <c>Font.new</c> takes - the family is a content string, and the recorded
+    /// <c>cachedFaceId</c> is dropped because Roblox's Font exposes no member holding it.
+    /// </remarks>
+    private static string? PushFont(Lua L, JsonElement encoded, PropertyDescriptor property)
+    {
+        string failure = $"'{property.Name}' defaults to a Font this emulator could not build";
+
+        if (!PushConstructor(L, "Font", "new"))
+            return failure;
+
+        L.PushString(encoded.GetProperty("family").GetString() ?? "");
+
+        string weight = encoded.TryGetProperty("weight", out JsonElement w) ? w.GetString() ?? "Regular" : "Regular";
+        string style = encoded.TryGetProperty("style", out JsonElement s) ? s.GetString() ?? "Normal" : "Normal";
+
+        if (!PushEnumItemNamed(L, "FontWeight", weight))
+        {
+            L.Pop(2);
+            return $"'{property.Name}' names Enum.FontWeight.{weight}, which was not installed " +
+                   "from the reflection database";
+        }
+
+        if (!PushEnumItemNamed(L, "FontStyle", style))
+        {
+            L.Pop(3);
+            return $"'{property.Name}' names Enum.FontStyle.{style}, which was not installed " +
+                   "from the reflection database";
+        }
+
+        if (L.PCall(3, 1) == LuaStatus.Ok)
+            return null;
+
+        L.Pop();
+        return failure;
     }
 
     /// <summary>Calls <c>Global.member(...)</c> with numbers, leaving the result on the stack.</summary>
-    private static void CallConstructor(Lua L, string global, string member, double[] arguments)
+    /// <summary>
+    /// Builds a NumberSequence or a ColorSequence from the database's keypoint list.
+    /// </summary>
+    /// <remarks>
+    /// Unlike the other composites these are variable-length, and their keypoints are
+    /// themselves prelude values, so the constructors are called by hand rather than
+    /// through <see cref="CallConstructor"/>: a ColorSequenceKeypoint takes a Color3 as
+    /// its second argument, not a number.
+    /// <para>
+    /// A keypoint's envelope is optional in the database and absent throughout the
+    /// ColorSequence defaults, which carry none; Roblox's own constructor defaults it to
+    /// zero.
+    /// </para>
+    /// </remarks>
+    private static string? PushSequence(
+        Lua L, JsonElement encoded, PropertyDescriptor property, string typeName)
+    {
+        string failure =
+            $"'{property.Name}' defaults to a {typeName} this emulator could not build";
+
+        if (!PushConstructor(L, typeName, "new"))
+            return failure;
+
+        JsonElement keypoints = encoded.GetProperty("keypoints");
+
+        L.CreateTable(keypoints.GetArrayLength(), 0);
+        int array = L.AbsIndex(-1);
+        int index = 0;
+
+        foreach (JsonElement keypoint in keypoints.EnumerateArray())
+        {
+            if (!PushConstructor(L, typeName + "Keypoint", "new"))
+            {
+                L.Pop(2); // the array and the sequence constructor
+                return failure;
+            }
+
+            L.PushNumber(keypoint.GetProperty("time").GetDouble());
+
+            int arguments = 2;
+
+            if (keypoint.TryGetProperty("color", out JsonElement colour))
+            {
+                CallConstructor(L, "Color3", "new", Numbers(colour, 3));
+            }
+            else
+            {
+                L.PushNumber(keypoint.GetProperty("value").GetDouble());
+
+                if (keypoint.TryGetProperty("envelope", out JsonElement envelope))
+                {
+                    L.PushNumber(envelope.GetDouble());
+                    arguments = 3;
+                }
+            }
+
+            if (L.PCall(arguments, 1) != LuaStatus.Ok)
+            {
+                L.Pop(3); // the error, the array and the sequence constructor
+                return failure;
+            }
+
+            L.RawSetI(array, ++index);
+        }
+
+        if (L.PCall(1, 1) == LuaStatus.Ok)
+            return null;
+
+        L.Pop();
+        return failure;
+    }
+
+    /// <summary>Leaves a prelude constructor on the stack, or nothing if there is none.</summary>
+    private static bool PushConstructor(Lua L, string global, string member)
     {
         if (L.GetGlobal(global) != LuaType.Table)
         {
             L.Pop();
-            L.PushNil();
-            return;
+            return false;
         }
 
         if (L.GetField(-1, member) != LuaType.Function)
         {
             L.Pop(2);
-            L.PushNil();
-            return;
+            return false;
         }
 
         L.Remove(-2); // drop the table, leave the function
+        return true;
+    }
+
+    private static void CallConstructor(Lua L, string global, string member, double[] arguments)
+    {
+        if (!PushConstructor(L, global, member))
+        {
+            L.PushNil();
+            return;
+        }
 
         foreach (double argument in arguments)
             L.PushNumber(argument);

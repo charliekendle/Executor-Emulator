@@ -355,7 +355,7 @@ public sealed class HookApi : IApiModule
     /// Lua closure is the emulator's if its chunk is one this VM compiled, and the VM
     /// records every chunk name it loads.
     /// </remarks>
-    private static bool IsExecutorClosure(Lua L, int idx, ExecutorContext context)
+    internal static bool IsExecutorClosure(Lua L, int idx, ExecutorContext context)
     {
         if (L.IsCClosure(idx))
             return L.IsExecutorCClosure(idx);

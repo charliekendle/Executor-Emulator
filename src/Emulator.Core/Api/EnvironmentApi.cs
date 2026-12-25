@@ -25,11 +25,20 @@ namespace Emulator.Core.Api;
 ///   Roblox client's own script security model. There is no such model here, so they
 ///   are not pretended: see <see cref="UnsupportedApi"/>.
 /// </remarks>
-public sealed class EnvironmentApi : IApiModule
+public sealed partial class EnvironmentApi : IApiModule
 {
     public string Name => "environment";
 
-    /// <summary>Set by the host so <c>setclipboard</c> can reach the UI thread.</summary>
+    /// <summary>
+    /// Where <c>setclipboard</c> delivers what a script wrote. Set by the host.
+    /// </summary>
+    /// <remarks>
+    /// The host is not expected to hand this to the operating system. The desktop app
+    /// shows it in a pane instead and leaves putting it on the real clipboard to the user,
+    /// because a script silently replacing what someone was about to paste is behaviour
+    /// this emulator exists to make visible rather than to reproduce. Called on the script
+    /// thread, so a UI host must marshal.
+    /// </remarks>
     public Action<string>? ClipboardWriter { get; set; }
 
     public void Install(Lua L, ExecutorContext context)
@@ -54,6 +63,7 @@ public sealed class EnvironmentApi : IApiModule
         });
 
         L.SetGlobalHostFunction("getgc", lua => GetGc(lua, context));
+        L.SetGlobalHostFunction("filtergc", lua => FilterGc(lua, context));
 
         L.SetGlobalHostFunction("identifyexecutor", lua =>
         {
@@ -143,10 +153,14 @@ public sealed class EnvironmentApi : IApiModule
 
         Action<string>? writer = ClipboardWriter;
         if (writer is null)
-            return L.RaiseError("setclipboard: no clipboard is available in this host");
+            return L.RaiseError("setclipboard: this host has nowhere to put clipboard text");
 
         writer(text);
-        context.NoteSensitive($"setclipboard replaced the clipboard with {text.Length:N0} character(s)");
+
+        context.NoteSensitive(
+            $"setclipboard wrote {text.Length:N0} character(s). The text is held in the emulator, " +
+            "not on the system clipboard.");
+
         return 0;
     }
 
@@ -194,7 +208,26 @@ public sealed class EnvironmentApi : IApiModule
             fileName += ".rbxlx";
         }
 
-        string xml = RbxlxWriter.Save(target, includeRoot: !ReferenceEquals(target, context.DataModel));
+        // A property holding a Roblox value type holds a registry reference, so the values
+        // are read back here, on the VM thread, rather than converted when they are
+        // stored: a stored property stays the live Luau value, which is what lets a script
+        // read back the same table with the same methods.
+        var unencodable = new SortedSet<string>(StringComparer.Ordinal);
+
+        RobloxValue? ReadValue(string property, LuaValueRef reference)
+        {
+            RobloxValue? value = context.ReadRobloxValue?.Invoke(L, reference);
+
+            if (value is null)
+                unencodable.Add(property);
+
+            return value;
+        }
+
+        string xml = RbxlxWriter.Save(
+            target,
+            includeRoot: !ReferenceEquals(target, context.DataModel),
+            resolveValue: ReadValue);
 
         string path;
         try
@@ -211,6 +244,16 @@ public sealed class EnvironmentApi : IApiModule
 
         context.NoteSensitive(
             $"saveinstance wrote {xml.Length:N0} bytes to {context.Workspace.ToScriptPath(path)}");
+
+        if (unencodable.Count > 0)
+        {
+            // Said once per run, naming the properties, because a silently thinner file is
+            // exactly the kind of quiet wrongness this tool exists to avoid.
+            context.NoteApproximated(
+                "saveinstance",
+                $"omitted {unencodable.Count} propert{(unencodable.Count == 1 ? "y" : "ies")} " +
+                $"holding a value type the writer cannot encode: {string.Join(", ", unencodable)}");
+        }
 
         L.PushString(context.Workspace.ToScriptPath(path));
         return 1;

@@ -20,7 +20,10 @@ local Vector3, Vector2, CFrame, Color3, UDim, UDim2
 -- Vector3
 -- ---------------------------------------------------------------------------
 
-local Vector3Meta = {}
+-- Every value type's metatable carries __type, which is what `typeof` reports. Without
+-- it the only thing left to go on is the shape of the fields, and two types can share a
+-- shape - a UDim2's X and Y against a Vector2's.
+local Vector3Meta = { __type = "Vector3" }
 Vector3Meta.__index = Vector3Meta
 
 local function newVector3(x: number, y: number, z: number)
@@ -172,7 +175,7 @@ end
 -- Vector2
 -- ---------------------------------------------------------------------------
 
-local Vector2Meta = {}
+local Vector2Meta = { __type = "Vector2" }
 
 local function newVector2(x: number, y: number)
     return setmetatable({ X = x or 0, Y = y or 0 }, Vector2Meta)
@@ -234,7 +237,7 @@ Vector2 = {
 -- order CFrame:components() reports after the three position values.
 -- ---------------------------------------------------------------------------
 
-local CFrameMeta = {}
+local CFrameMeta = { __type = "CFrame" }
 
 local function newCFrameRaw(x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22)
     return setmetatable({
@@ -539,7 +542,7 @@ end
 -- Color3
 -- ---------------------------------------------------------------------------
 
-local Color3Meta = {}
+local Color3Meta = { __type = "Color3" }
 Color3Meta.__index = Color3Meta
 
 local function newColor3(r, g, b)
@@ -644,7 +647,7 @@ Color3Meta.ToHSV = function(self) return Color3.toHSV(self) end
 -- UDim and UDim2
 -- ---------------------------------------------------------------------------
 
-local UDimMeta = {}
+local UDimMeta = { __type = "UDim" }
 UDimMeta.__index = UDimMeta
 
 local function newUDim(scale, offset)
@@ -659,7 +662,7 @@ function UDimMeta.__tostring(a) return string.format("%g, %d", a.Scale, a.Offset
 
 UDim = { new = newUDim }
 
-local UDim2Meta = {}
+local UDim2Meta = { __type = "UDim2" }
 UDim2Meta.__index = UDim2Meta
 
 local function newUDim2(xs, xo, ys, yo)
@@ -698,7 +701,7 @@ UDim2 = {
 -- Misc value types
 -- ---------------------------------------------------------------------------
 
-local RayMeta = {}
+local RayMeta = { __type = "Ray" }
 RayMeta.__index = RayMeta
 RayMeta.__tostring = function(r) return tostring(r.Origin) .. " -> " .. tostring(r.Direction) end
 
@@ -718,62 +721,418 @@ function RayMeta:Distance(point)
     return (self:ClosestPoint(point) - point).Magnitude
 end
 
+-- These five hold components and nothing else, so their metatables exist only to carry
+-- __type. Fields are read raw by the managed side, which a bare metatable does not
+-- change.
+local NumberRangeMeta = { __type = "NumberRange" }
+local NumberSequenceKeypointMeta = { __type = "NumberSequenceKeypoint" }
+local NumberSequenceMeta = { __type = "NumberSequence" }
+local ColorSequenceKeypointMeta = { __type = "ColorSequenceKeypoint" }
+local ColorSequenceMeta = { __type = "ColorSequence" }
+
 local NumberRange = {
     new = function(min, max)
-        return { Min = min, Max = max or min }
+        return setmetatable({ Min = min, Max = max or min }, NumberRangeMeta)
     end,
 }
 
 local NumberSequenceKeypoint = {
     new = function(time, value, envelope)
-        return { Time = time, Value = value, Envelope = envelope or 0 }
+        return setmetatable(
+            { Time = time, Value = value, Envelope = envelope or 0 },
+            NumberSequenceKeypointMeta
+        )
     end,
 }
 
 local NumberSequence = {
     new = function(a, b)
         if type(a) == "table" then
-            return { Keypoints = a }
+            return setmetatable({ Keypoints = a }, NumberSequenceMeta)
         end
-        return {
+        return setmetatable({
             Keypoints = {
                 NumberSequenceKeypoint.new(0, a),
                 NumberSequenceKeypoint.new(1, b or a),
             },
-        }
+        }, NumberSequenceMeta)
     end,
 }
 
 local ColorSequenceKeypoint = {
-    new = function(time, value) return { Time = time, Value = value } end,
+    new = function(time, value)
+        return setmetatable({ Time = time, Value = value }, ColorSequenceKeypointMeta)
+    end,
 }
 
 local ColorSequence = {
     new = function(a, b)
-        if type(a) == "table" and a.Keypoints then
-            return a
+        if type(a) == "table" then
+            if a.Keypoints then
+                return setmetatable({ Keypoints = a.Keypoints }, ColorSequenceMeta)
+            end
+
+            -- An array of keypoints is Roblox's other constructor. A Color3 is a table
+            -- too, which is what indexing 1 tells apart: a Color3's metatable is itself,
+            -- so this is a lookup and not a call.
+            if a[1] ~= nil then
+                return setmetatable({ Keypoints = a }, ColorSequenceMeta)
+            end
         end
-        return {
+        return setmetatable({
             Keypoints = {
                 ColorSequenceKeypoint.new(0, a),
                 ColorSequenceKeypoint.new(1, b or a),
             },
-        }
+        }, ColorSequenceMeta)
     end,
 }
+
+local Region3Meta = { __type = "Region3" }
 
 local Region3 = {
     new = function(min, max)
-        return {
+        return setmetatable({
             CFrame = CFrame.new((min + max) * 0.5),
             Size = max - min,
-        }
+        }, Region3Meta)
     end,
 }
 
+-- ---------------------------------------------------------------------------
+-- Rect
+-- ---------------------------------------------------------------------------
+
+local RectMeta = { __type = "Rect" }
+
+-- Width and Height are derived rather than stored, for the same reason Vector3's
+-- Magnitude is: storing them would go stale if Min or Max were written.
+function RectMeta.__index(self, key)
+    if key == "Width" then
+        return self.Max.X - self.Min.X
+    elseif key == "Height" then
+        return self.Max.Y - self.Min.Y
+    end
+    return rawget(RectMeta, key)
+end
+
+function RectMeta.__eq(a, b) return a.Min == b.Min and a.Max == b.Max end
+
+function RectMeta.__tostring(r)
+    return string.format("%g, %g, %g, %g", r.Min.X, r.Min.Y, r.Max.X, r.Max.Y)
+end
+
+local Rect = {
+    -- Three overloads, as Roblox documents: nothing, two Vector2s, or four numbers.
+    new = function(a, b, c, d)
+        if a == nil then
+            return setmetatable({ Min = newVector2(0, 0), Max = newVector2(0, 0) }, RectMeta)
+        end
+
+        if type(a) == "table" then
+            return setmetatable({ Min = a, Max = b }, RectMeta)
+        end
+
+        return setmetatable({
+            Min = newVector2(a, b),
+            Max = newVector2(c, d),
+        }, RectMeta)
+    end,
+}
+
+-- ---------------------------------------------------------------------------
+-- Vector3int16
+-- ---------------------------------------------------------------------------
+
+local Vector3int16Meta = { __type = "Vector3int16" }
+
+local function newVector3int16(x, y, z)
+    -- Roblox stores these as 16-bit integers; the truncation is the type's whole point,
+    -- so a fractional argument is truncated here rather than kept.
+    local function whole(n) return n == nil and 0 or (n < 0 and math.ceil(n) or math.floor(n)) end
+    return setmetatable({ X = whole(x), Y = whole(y), Z = whole(z) }, Vector3int16Meta)
+end
+
+function Vector3int16Meta.__index(self, key)
+    -- The lowercase members are deprecated in Roblox and still present.
+    if key == "x" then
+        return self.X
+    elseif key == "y" then
+        return self.Y
+    elseif key == "z" then
+        return self.Z
+    end
+    return rawget(Vector3int16Meta, key)
+end
+
+function Vector3int16Meta.__add(a, b) return newVector3int16(a.X + b.X, a.Y + b.Y, a.Z + b.Z) end
+function Vector3int16Meta.__sub(a, b) return newVector3int16(a.X - b.X, a.Y - b.Y, a.Z - b.Z) end
+function Vector3int16Meta.__unm(a) return newVector3int16(-a.X, -a.Y, -a.Z) end
+function Vector3int16Meta.__eq(a, b) return a.X == b.X and a.Y == b.Y and a.Z == b.Z end
+function Vector3int16Meta.__tostring(v) return string.format("%d, %d, %d", v.X, v.Y, v.Z) end
+
+function Vector3int16Meta.__mul(a, b)
+    if type(b) == "number" then
+        return newVector3int16(a.X * b, a.Y * b, a.Z * b)
+    end
+    return newVector3int16(a.X * b.X, a.Y * b.Y, a.Z * b.Z)
+end
+
+function Vector3int16Meta.__div(a, b)
+    if type(b) == "number" then
+        return newVector3int16(a.X / b, a.Y / b, a.Z / b)
+    end
+    return newVector3int16(a.X / b.X, a.Y / b.Y, a.Z / b.Z)
+end
+
+local Vector3int16 = { new = newVector3int16 }
+
+-- ---------------------------------------------------------------------------
+-- Axes and Faces
+-- ---------------------------------------------------------------------------
+--
+-- Both are sets of booleans built from a tuple of EnumItems, and both carry the six face
+-- names. Axes carries X, Y and Z as well, and the two namings describe the same set: the
+-- Top and Bottom faces are the Y axis, Left and Right the X, Front and Back the Z. That
+-- is why Axes.new accepts Enum.NormalId items too - a face names an axis.
+
+local AxesMeta = { __type = "Axes" }
+AxesMeta.__index = AxesMeta
+
+local FacesMeta = { __type = "Faces" }
+FacesMeta.__index = FacesMeta
+
+local FaceToAxis = {
+    Right = "X", Left = "X",
+    Top = "Y", Bottom = "Y",
+    Back = "Z", Front = "Z",
+}
+
+function AxesMeta.__eq(a, b)
+    return a.X == b.X and a.Y == b.Y and a.Z == b.Z
+end
+
+function AxesMeta.__tostring(a)
+    local parts = {}
+    for _, axis in ipairs({ "X", "Y", "Z" }) do
+        if a[axis] then table.insert(parts, axis) end
+    end
+    return table.concat(parts, ", ")
+end
+
+function FacesMeta.__eq(a, b)
+    for face in pairs(FaceToAxis) do
+        if a[face] ~= b[face] then return false end
+    end
+    return true
+end
+
+function FacesMeta.__tostring(f)
+    local parts = {}
+    for _, face in ipairs({ "Top", "Bottom", "Left", "Right", "Back", "Front" }) do
+        if f[face] then table.insert(parts, face) end
+    end
+    return table.concat(parts, ", ")
+end
+
+local Axes = {
+    new = function(...)
+        local set = { X = false, Y = false, Z = false }
+
+        for index = 1, select("#", ...) do
+            local item = select(index, ...)
+
+            if type(item) ~= "table" or item.EnumType == nil then
+                error("Axes.new expects Enum.Axis or Enum.NormalId items", 2)
+            elseif item.EnumType == "Axis" then
+                set[item.Name] = true
+            elseif item.EnumType == "NormalId" then
+                set[FaceToAxis[item.Name]] = true
+            else
+                error("Axes.new cannot take an Enum." .. tostring(item.EnumType) .. " item", 2)
+            end
+        end
+
+        -- The faces follow from the axes rather than being set independently: an Axes
+        -- with X true has both its Left and its Right face.
+        for face, axis in pairs(FaceToAxis) do
+            set[face] = set[axis]
+        end
+
+        return setmetatable(set, AxesMeta)
+    end,
+}
+
+local Faces = {
+    new = function(...)
+        local set = {
+            Top = false, Bottom = false, Left = false,
+            Right = false, Back = false, Front = false,
+        }
+
+        for index = 1, select("#", ...) do
+            local item = select(index, ...)
+
+            if type(item) ~= "table" or item.EnumType ~= "NormalId" then
+                error("Faces.new expects Enum.NormalId items", 2)
+            end
+
+            set[item.Name] = true
+        end
+
+        return setmetatable(set, FacesMeta)
+    end,
+}
+
+-- ---------------------------------------------------------------------------
+-- Font
+-- ---------------------------------------------------------------------------
+--
+-- Family is a content string, which is what the reflection database records for every
+-- FontFace default. Bold is derived from the weight: Roblox pairs the flag with
+-- Enum.FontWeight.Bold, and the documentation does not give a threshold, so anything from
+-- Bold upwards reads as bold and nothing below it does.
+
+local FontMeta = { __type = "Font" }
+
+function FontMeta.__index(self, key)
+    if key == "Bold" then
+        return rawget(self, "Weight").Value >= 700
+    end
+    return rawget(FontMeta, key)
+end
+
+function FontMeta.__eq(a, b)
+    return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
+end
+
+function FontMeta.__tostring(f)
+    return string.format("Font(%s, %s, %s)", f.Family, tostring(f.Weight), tostring(f.Style))
+end
+
+local function newFont(family, weight, style)
+    return setmetatable({
+        Family = family,
+        Weight = weight or Enum.FontWeight.Regular,
+        Style = style or Enum.FontStyle.Normal,
+    }, FontMeta)
+end
+
+local Font = {
+    new = newFont,
+    fromName = function(name, weight, style)
+        return newFont("rbxasset://fonts/families/" .. name .. ".json", weight, style)
+    end,
+    fromId = function(id, weight, style)
+        return newFont("rbxassetid://" .. tostring(id), weight, style)
+    end,
+    fromEnum = function(font)
+        -- Roblox maps each legacy Enum.Font to a family, a weight and a style. The map is
+        -- not in the reflection database and guessing it would put a wrong family on a
+        -- real value, so this one says so instead of answering.
+        error(
+            "Font.fromEnum is not implemented: the Enum.Font to font-family map is Roblox's " ..
+            "own and is not in the reflection database this emulator reads. Font.new with a " ..
+            "family content string works.",
+            2)
+    end,
+}
+
+-- ---------------------------------------------------------------------------
+-- PhysicalProperties
+-- ---------------------------------------------------------------------------
+
+local PhysicalPropertiesMeta = { __type = "PhysicalProperties" }
+PhysicalPropertiesMeta.__index = PhysicalPropertiesMeta
+
+function PhysicalPropertiesMeta.__eq(a, b)
+    return a.Density == b.Density
+        and a.Friction == b.Friction
+        and a.Elasticity == b.Elasticity
+        and a.FrictionWeight == b.FrictionWeight
+        and a.ElasticityWeight == b.ElasticityWeight
+        and a.AcousticAbsorption == b.AcousticAbsorption
+end
+
+function PhysicalPropertiesMeta.__tostring(p)
+    return string.format(
+        "%g, %g, %g, %g, %g",
+        p.Density, p.Friction, p.Elasticity, p.FrictionWeight, p.ElasticityWeight)
+end
+
+local PhysicalProperties = {
+    new = function(a, friction, elasticity, frictionWeight, elasticityWeight, acousticAbsorption)
+        if type(a) == "table" then
+            -- The material overload. Roblox reads the material's own density, friction
+            -- and elasticity out of its physics table, which is not in the reflection
+            -- database, so this refuses rather than inventing figures that a script would
+            -- then compute with.
+            error(
+                "PhysicalProperties.new(material) is not implemented: a material's density, " ..
+                "friction and elasticity are Roblox's own physics figures and are not in the " ..
+                "reflection database this emulator reads. The numeric constructors work.",
+                2)
+        end
+
+        return setmetatable({
+            Density = a,
+            Friction = friction,
+            Elasticity = elasticity,
+            FrictionWeight = frictionWeight or 1,
+            ElasticityWeight = elasticityWeight or 1,
+            AcousticAbsorption = acousticAbsorption or 1,
+        }, PhysicalPropertiesMeta)
+    end,
+}
+
+-- ---------------------------------------------------------------------------
+-- TweenInfo
+-- ---------------------------------------------------------------------------
+--
+-- The defaults are read from the Enum global at call time rather than captured here,
+-- because the enums are installed by the managed side after this module runs. Roblox's
+-- own defaults, in its own order: 1 second, Quad, Out, no repeats, no reverse, no delay.
+
+local TweenInfoMeta = { __type = "TweenInfo" }
+
+function TweenInfoMeta.__index(self, key)
+    error(key .. " is not a valid member of TweenInfo", 2)
+end
+
+function TweenInfoMeta.__tostring(info)
+    return string.format("%g", info.Time)
+end
+
+local TweenInfo = {
+    new = function(time, easingStyle, easingDirection, repeatCount, reverses, delayTime)
+        easingStyle = easingStyle or Enum.EasingStyle.Quad
+        easingDirection = easingDirection or Enum.EasingDirection.Out
+
+        -- Roblox raises for these two: they need control points or physical parameters
+        -- that TweenInfo.new has nowhere to take.
+        if easingStyle.Name == "Bezier" or easingStyle.Name == "Spring" then
+            error("Unable to create TweenInfo with EasingStyle " .. easingStyle.Name, 2)
+        end
+
+        -- Frozen rather than guarded with __newindex, which a present field never
+        -- reaches: Roblox's TweenInfo "cannot be written to after its creation", and a
+        -- readonly table is how Luau itself says that.
+        return table.freeze(setmetatable({
+            Time = time or 1,
+            EasingStyle = easingStyle,
+            EasingDirection = easingDirection,
+            RepeatCount = repeatCount or 0,
+            Reverses = reverses or false,
+            DelayTime = delayTime or 0,
+        }, TweenInfoMeta))
+    end,
+}
+
+local BrickColorMeta = { __type = "BrickColor" }
+
 -- Random mirrors Roblox's API over Luau's own generator. It is not the same algorithm,
 -- so a given seed produces a different sequence than it would in Roblox.
-local RandomMeta = {}
+local RandomMeta = { __type = "Random" }
 RandomMeta.__index = RandomMeta
 
 local Random = {
@@ -818,6 +1177,13 @@ function Prelude.install(env)
     env.UDim2 = UDim2
     env.Ray = Ray
     env.Region3 = Region3
+    env.Rect = Rect
+    env.Vector3int16 = Vector3int16
+    env.Axes = Axes
+    env.Faces = Faces
+    env.Font = Font
+    env.PhysicalProperties = PhysicalProperties
+    env.TweenInfo = TweenInfo
     env.NumberRange = NumberRange
     env.NumberSequence = NumberSequence
     env.NumberSequenceKeypoint = NumberSequenceKeypoint
@@ -830,12 +1196,21 @@ function Prelude.install(env)
     env.BrickColor = {
         new = function(arg)
             if type(arg) == "string" then
-                return { Name = arg, Color = newColor3(0.639, 0.635, 0.647), Number = 194 }
+                return setmetatable(
+                    { Name = arg, Color = newColor3(0.639, 0.635, 0.647), Number = 194 },
+                    BrickColorMeta
+                )
             end
-            return { Name = "Medium stone grey", Color = newColor3(0.639, 0.635, 0.647), Number = 194 }
+            return setmetatable(
+                { Name = "Medium stone grey", Color = newColor3(0.639, 0.635, 0.647), Number = 194 },
+                BrickColorMeta
+            )
         end,
         Random = function()
-            return { Name = "Really red", Color = newColor3(1, 0, 0), Number = 1004 }
+            return setmetatable(
+                { Name = "Really red", Color = newColor3(1, 0, 0), Number = 1004 },
+                BrickColorMeta
+            )
         end,
     }
 
