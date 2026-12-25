@@ -129,3 +129,18 @@ literal — the script-visible copy is the one nobody remembers to update.
 
 By contributing you agree your work is licensed under the [MIT Licence](LICENSE), the same
 as the rest of the project.
+
+## AI-Assisted Contributions
+
+AI tools may be used during development, including for code generation, debugging, research and documentation.
+
+However, contributors remain fully responsible for everything they submit, regardless of whether it was written with AI assistance.
+
+- **Disclose AI usage.** State whether AI tools were used in your pull request and briefly describe what they were used for.
+- **Review generated code.** AI-generated code must be understood, reviewed and tested by the contributor before submission.
+- **No blindly generated implementations.** Do not submit code you cannot explain or verify.
+- **Follow project standards.** AI-generated contributions must meet the same requirements for correctness, testing, performance and maintainability as manually written code.
+- **Verify documentation.** AI-generated research and API implementations must be checked against authoritative documentation, particularly the sUNC documentation.
+- **No fabricated results.** Never claim tests passed, features work or behaviour was verified unless you actually checked.
+
+AI assistance is welcome, but it does not transfer responsibility from the contributor to the tool.
