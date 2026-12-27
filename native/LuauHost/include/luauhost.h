@@ -163,12 +163,22 @@ LH_API lua_State* LH_CALL lh_mainthread(lua_State* L);
 LH_API void LH_CALL lh_resetthread(lua_State* L);
 
 // --------------------------------------------------------- execution control
+
+// lh_control_poll results.
+#define LH_CONTROL_RUNNING 0
+#define LH_CONTROL_CANCELLED 1
+#define LH_CONTROL_TIMED_OUT 2
+
+// Returned by an operation that raised a Luau error, which is left on top of the
+// stack. Clear of every lua_Type and boolean these functions otherwise return.
+#define LH_RAISED (-100)
+
 LH_API lh_Control* LH_CALL lh_control_create(void);
 LH_API void LH_CALL lh_control_free(lh_Control* c);
 LH_API void LH_CALL lh_control_cancel(lh_Control* c);
 LH_API void LH_CALL lh_control_reset(lh_Control* c);
 LH_API void LH_CALL lh_control_set_timeout(lh_Control* c, double seconds);
-LH_API int32_t LH_CALL lh_control_timed_out(lh_Control* c);
+LH_API int32_t LH_CALL lh_control_poll(lh_Control* c);
 LH_API void LH_CALL lh_attach_control(lua_State* L, lh_Control* c);
 
 // ------------------------------------------------------------ host functions
@@ -256,16 +266,16 @@ LH_API int32_t LH_CALL lh_getfield(lua_State* L, int32_t idx, const char* k);
 LH_API int32_t LH_CALL lh_rawget(lua_State* L, int32_t idx);
 LH_API int32_t LH_CALL lh_rawgeti(lua_State* L, int32_t idx, int32_t n);
 LH_API int32_t LH_CALL lh_rawgetfield(lua_State* L, int32_t idx, const char* k);
-LH_API void LH_CALL lh_settable(lua_State* L, int32_t idx);
-LH_API void LH_CALL lh_setfield(lua_State* L, int32_t idx, const char* k);
-LH_API void LH_CALL lh_rawset(lua_State* L, int32_t idx);
-LH_API void LH_CALL lh_rawseti(lua_State* L, int32_t idx, int32_t n);
-LH_API void LH_CALL lh_rawsetfield(lua_State* L, int32_t idx, const char* k);
+LH_API int32_t LH_CALL lh_settable(lua_State* L, int32_t idx);
+LH_API int32_t LH_CALL lh_setfield(lua_State* L, int32_t idx, const char* k);
+LH_API int32_t LH_CALL lh_rawset(lua_State* L, int32_t idx);
+LH_API int32_t LH_CALL lh_rawseti(lua_State* L, int32_t idx, int32_t n);
+LH_API int32_t LH_CALL lh_rawsetfield(lua_State* L, int32_t idx, const char* k);
 LH_API int32_t LH_CALL lh_next(lua_State* L, int32_t idx);
 LH_API int32_t LH_CALL lh_rawiter(lua_State* L, int32_t idx, int32_t iter);
 LH_API void LH_CALL lh_cleartable(lua_State* L, int32_t idx);
 LH_API int32_t LH_CALL lh_getglobal(lua_State* L, const char* k);
-LH_API void LH_CALL lh_setglobal(lua_State* L, const char* k);
+LH_API int32_t LH_CALL lh_setglobal(lua_State* L, const char* k);
 
 // ---------------------------------------------------------------- metatables
 LH_API int32_t LH_CALL lh_getmetatable(lua_State* L, int32_t idx);

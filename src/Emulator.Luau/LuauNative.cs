@@ -102,9 +102,9 @@ internal static unsafe partial class LuauNative
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void ControlSetTimeout(IntPtr c, double seconds);
 
-    [LibraryImport(Library, EntryPoint = "lh_control_timed_out")]
+    [LibraryImport(Library, EntryPoint = "lh_control_poll")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial int ControlTimedOut(IntPtr c);
+    internal static partial int ControlPoll(IntPtr c);
 
     [LibraryImport(Library, EntryPoint = "lh_attach_control")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -434,23 +434,23 @@ internal static unsafe partial class LuauNative
 
     [LibraryImport(Library, EntryPoint = "lh_settable")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial void SetTable(IntPtr L, int idx);
+    internal static partial int SetTable(IntPtr L, int idx);
 
     [LibraryImport(Library, EntryPoint = "lh_setfield")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial void SetField(IntPtr L, int idx, byte* k);
+    internal static partial int SetField(IntPtr L, int idx, byte* k);
 
     [LibraryImport(Library, EntryPoint = "lh_rawset")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial void RawSet(IntPtr L, int idx);
+    internal static partial int RawSet(IntPtr L, int idx);
 
     [LibraryImport(Library, EntryPoint = "lh_rawseti")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial void RawSetI(IntPtr L, int idx, int n);
+    internal static partial int RawSetI(IntPtr L, int idx, int n);
 
     [LibraryImport(Library, EntryPoint = "lh_rawsetfield")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial void RawSetField(IntPtr L, int idx, byte* k);
+    internal static partial int RawSetField(IntPtr L, int idx, byte* k);
 
     [LibraryImport(Library, EntryPoint = "lh_next")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -470,7 +470,7 @@ internal static unsafe partial class LuauNative
 
     [LibraryImport(Library, EntryPoint = "lh_setglobal")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial void SetGlobal(IntPtr L, byte* k);
+    internal static partial int SetGlobal(IntPtr L, byte* k);
 
     // -------------------------------------------------------------- metatables
 

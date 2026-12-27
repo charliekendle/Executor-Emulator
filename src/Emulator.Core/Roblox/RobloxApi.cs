@@ -92,6 +92,7 @@ public sealed partial class RobloxApi : IApiModule
         context.DataModel = DataModel;
         InstallInstanceMetatable(L);
         InstallSignalMetatable(L);
+        InstallBindableMethods(L);
         InstallEnums(L);
         InstallGlobals(L);
     }
@@ -102,16 +103,24 @@ public sealed partial class RobloxApi : IApiModule
     /// Compiles and runs Prelude.luau, which defines the value types, then copies its
     /// exports into the executor environment.
     /// </summary>
-    private static void InstallPrelude(Lua L, ExecutorContext context)
+    private void InstallPrelude(Lua L, ExecutorContext context)
     {
         string source = ReadEmbeddedPrelude();
 
         int baseTop = L.Top;
 
-        if (!context.Vm.TryLoad(L, source, "RobloxPrelude", out string error))
+        // registerChunk: false - landmine 12. The prelude defines Roblox's value types:
+        // UDim2.new and CFrame.new are the engine's functions, not the executor's, and a
+        // real executor never compiled them at all. Registered, every datatype
+        // constructor answered isexecutorclosure with true, which is the emulator
+        // flattering itself about which half of it wrote the function. Found by a
+        // Path2DControlPoint test asserting the honest answer.
+        if (!context.Vm.TryLoad(L, source, "RobloxPrelude", out string error, registerChunk: false))
             throw new InvalidOperationException($"the Roblox prelude failed to compile: {error}");
 
-        LuaStatus status = L.PCall(0, 1);
+        PushPreludeHost(L);
+
+        LuaStatus status = L.PCall(1, 1);
         if (status != LuaStatus.Ok)
         {
             string message = L.ToStringValue(-1) ?? "unknown error";
@@ -133,6 +142,51 @@ public sealed partial class RobloxApi : IApiModule
         }
 
         L.Top = baseTop;
+    }
+
+    /// <summary>
+    /// Pushes the table the prelude receives as its argument: what its types need and Luau
+    /// cannot answer. It is never installed as a global, so no script can reach it.
+    /// </summary>
+    /// <remarks>
+    /// DateTime does its own calendar arithmetic and asks here only for the zone. The
+    /// prelude has already checked the range, so every value converts to a DateTime.
+    /// </remarks>
+    private void PushPreludeHost(Lua L)
+    {
+        L.CreateTable(0, 5);
+
+        L.SetHostFunction(-1, "typeOf", TypeOf);
+
+        // The seed of a Random made without one. math.random would do, except that drawing
+        // from it would move a sequence the script had seeded with math.randomseed.
+        L.SetHostFunction(-1, "entropy", lua =>
+        {
+            lua.PushNumber(Random.Shared.NextInt64(1L << 53));
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "unixMillis", lua =>
+        {
+            lua.PushNumber(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "localOffsetMillis", lua =>
+        {
+            DateTime utc = DateTime.UnixEpoch.AddMilliseconds(lua.CheckNumber(1));
+            lua.PushNumber(TimeZoneInfo.Local.GetUtcOffset(utc).TotalMilliseconds);
+            return 1;
+        });
+
+        L.SetHostFunction(-1, "localToUniversalMillis", lua =>
+        {
+            double millis = lua.CheckNumber(1);
+            DateTime local = DateTime.SpecifyKind(
+                DateTime.UnixEpoch.AddMilliseconds(millis), DateTimeKind.Unspecified);
+            lua.PushNumber(millis - TimeZoneInfo.Local.GetUtcOffset(local).TotalMilliseconds);
+            return 1;
+        });
     }
 
     private static string ReadEmbeddedPrelude()
@@ -173,8 +227,8 @@ public sealed partial class RobloxApi : IApiModule
         RobloxInstance contextActionService = AddService("ContextActionService");
         RobloxInstance userInputService = AddService("UserInputService");
         RobloxInstance tweenService = AddService("TweenService");
-        AddService("MarketplaceService");
-        AddService("TeleportService");
+        RobloxInstance marketplaceService = AddService("MarketplaceService");
+        RobloxInstance teleportService = AddService("TeleportService");
         AddService("CoreGui");
 
         RobloxInstance collectionService = AddService("CollectionService");
@@ -199,6 +253,7 @@ public sealed partial class RobloxApi : IApiModule
         ConfigureTweenService(tweenService);
         ConfigureDebris(debris);
         ConfigureInputServices(userInputService, contextActionService);
+        ConfigureMonetizationServices(marketplaceService, teleportService);
         ConfigureDataModelMembers();
     }
 
@@ -315,17 +370,20 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
+        // One for the life of the player, as in Roblox: a script that connects to
+        // GetMouse().Move in one place and compares GetMouse() in another has the same one.
+        var mouse = new RobloxInstance("Mouse", "Mouse");
+        mouse.Properties["X"] = 0;
+        mouse.Properties["Y"] = 0;
+        mouse.Properties["Hit"] = null;
+        mouse.Properties["Target"] = null;
+
         CustomMethod(player, "GetMouse", lua =>
         {
             _context.NoteApproximated(
                 "Player:GetMouse",
                 "returns an inert Mouse object; there is no render surface or input device behind it");
 
-            var mouse = new RobloxInstance("Mouse", "Mouse");
-            mouse.Properties["X"] = 0;
-            mouse.Properties["Y"] = 0;
-            mouse.Properties["Hit"] = null;
-            mouse.Properties["Target"] = null;
             _bridge.PushInstance(lua, mouse);
             return 1;
         });
@@ -1165,7 +1223,10 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(-1, "Clone", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
-            _bridge.PushInstance(lua, self.Clone(value => _bridge.DuplicateValue(lua, value)));
+
+            // Documented: nil for an instance that is not Archivable.
+            _bridge.PushInstance(
+                lua, self.Archivable ? self.Clone(value => _bridge.DuplicateValue(lua, value)) : null);
             return 1;
         });
 
@@ -1189,7 +1250,11 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(-1, "SetAttribute", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
-            _bridge.StoreValue(lua, self.Attributes, lua.CheckString(2), 3);
+            string attribute = lua.CheckString(2);
+
+            if (_bridge.StoreValue(lua, self.Attributes, attribute, 3))
+                self.RaiseAttributeChanged(attribute);
+
             return 0;
         });
 
@@ -1305,7 +1370,7 @@ public sealed partial class RobloxApi : IApiModule
                 _bridge.PushInstance(L, self.Parent);
                 return 1;
             case "Archivable":
-                L.PushBoolean(true);
+                L.PushBoolean(self.Archivable);
                 return 1;
         }
 
@@ -1319,6 +1384,14 @@ public sealed partial class RobloxApi : IApiModule
             methods.TryGetValue(key, out HostFunction? method))
         {
             L.PushHostFunction(key, method);
+            return 1;
+        }
+
+        if (IsBindableMethod(self, key))
+        {
+            L.GetRef(_bindableMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
             return 1;
         }
 
@@ -1397,7 +1470,8 @@ public sealed partial class RobloxApi : IApiModule
     }
 
     /// <summary>
-    /// Members Roblox defines that need the other end of a network boundary.
+    /// Members Roblox defines that need something this emulator does not have: the other end
+    /// of a network boundary, a 3D world, an account.
     /// </summary>
     /// <remarks>
     /// The same reasoning as <c>replicatesignal</c>: the whole contract of each of these is
@@ -1429,6 +1503,31 @@ public sealed partial class RobloxApi : IApiModule
             return NoServer;
         }
 
+        // WorldRoot's spatial queries. RaycastParams and OverlapParams are real, so a script
+        // gets as far as the query itself.
+        if (RobloxClassHierarchy.IsA(self.ClassName, "WorldRoot")
+            && key is "Raycast" or "Blockcast" or "Spherecast" or "Shapecast"
+                or "GetPartBoundsInBox" or "GetPartBoundsInRadius" or "GetPartsInPart"
+                or "ArePartsTouchingOthers" or "IsRegion3Empty" or "IsRegion3EmptyWithIgnoreList"
+                or "FindPartOnRay" or "findPartOnRay"
+                or "FindPartOnRayWithIgnoreList" or "FindPartOnRayWithWhitelist"
+                or "FindPartsInRegion3" or "findPartsInRegion3"
+                or "FindPartsInRegion3WithIgnoreList" or "FindPartsInRegion3WithWhiteList")
+        {
+            return "it is answered from the 3D world, and this emulator has no geometry or " +
+                "physics to search. An empty result would say that nothing was hit, which is " +
+                "not known";
+        }
+
+        // The monetization services. Their reasons are not the network boundary - there is
+        // no UI to prompt with, no account to charge, nowhere to teleport to - and keeping
+        // them apart is the whole point of naming a reason at all.
+        if (self.ClassName == "MarketplaceService" && MarketplaceRefusals.TryGetValue(key, out string? marketplace))
+            return marketplace;
+
+        if (self.ClassName == "TeleportService" && TeleportRefusals.TryGetValue(key, out string? teleport))
+            return teleport;
+
         return null;
     }
 
@@ -1437,9 +1536,9 @@ public sealed partial class RobloxApi : IApiModule
     /// </summary>
     /// <remarks>
     /// Connecting to one of these succeeds and the connection is real. Several now
-    /// genuinely fire: the tree events, the input events, RunService's three frame
-    /// signals, and the ClickDetector and ProximityPrompt ones the <c>fire*</c> functions
-    /// raise. The rest still never do, because there is no physics or replication to
+    /// genuinely fire: the tree and change events, the input events, RunService's three
+    /// frame signals, a BindableEvent's Event, and the ClickDetector and ProximityPrompt
+    /// ones the <c>fire*</c> functions raise. The rest still never do, because there is no physics or replication to
     /// raise them - and for those the connection being accepted is what matters, since
     /// scripts set them up during initialisation and would otherwise fail before reaching
     /// the logic worth looking at.
@@ -1451,7 +1550,7 @@ public sealed partial class RobloxApi : IApiModule
     /// </remarks>
     private static bool IsKnownSignalName(string name) => name is
         "Changed" or "ChildAdded" or "ChildRemoved" or "DescendantAdded" or "DescendantRemoving" or
-        "AncestryChanged" or "Destroying" or
+        "AncestryChanged" or "Destroying" or "AttributeChanged" or
         "Touched" or "TouchEnded" or "Died" or "HealthChanged" or "StateChanged" or
         "CharacterAdded" or "CharacterRemoving" or "PlayerAdded" or "PlayerRemoving" or
         "MouseButton1Click" or "MouseButton1Down" or "MouseButton1Up" or "MouseButton2Click" or
@@ -1462,6 +1561,14 @@ public sealed partial class RobloxApi : IApiModule
         "Triggered" or "TriggerEnded" or "PromptButtonHoldBegan" or "PromptButtonHoldEnded" or
         "PromptShown" or "PromptHidden" or
         "InputBegan" or "InputEnded" or "InputChanged" or
+        // MarketplaceService and TeleportService. None of these can fire - no purchase can
+        // complete and no teleport can be attempted - but a script connects them during
+        // setup, and refusing the connection would stop it before the logic worth reading.
+        "PromptBulkPurchaseFinished" or "PromptBundlePurchaseFinished" or
+        "PromptGamePassPurchaseFinished" or "PromptPremiumPurchaseFinished" or
+        "PromptProductPurchaseFinished" or "PromptPurchaseFinished" or
+        "PromptRobloxSubscriptionPurchaseFinished" or "PromptSubscriptionPurchaseFinished" or
+        "LocalPlayerArrivedFromTeleport" or "TeleportInitFailed" or
         "OnClientEvent" or "OnServerEvent" or "Event" or
         "ServerCollectResult" or "ServerCollectConditionalResult" or
         "Heartbeat" or "Stepped" or "RenderStepped";
@@ -1546,41 +1653,29 @@ public sealed partial class RobloxApi : IApiModule
 
             case "ClassName":
                 return L.RaiseError("ClassName is a read-only property");
+
+            case "Archivable":
+                L.CheckBoolean(3);
+                break;
         }
 
-        object? previous = self.Properties.GetValueOrDefault(key);
-        _bridge.StoreValue(L, self.Properties, key, 3);
-        NotifyPropertyChanged(self, key, previous);
-
+        WriteProperty(L, self, key, 3);
         return 0;
     }
 
     /// <summary>
-    /// Raises <c>Changed</c> and <c>GetPropertyChangedSignal</c> for a property that has
-    /// just been written, if the write actually changed it.
+    /// Stores the value at <paramref name="idx"/> as a property, raising <c>Changed</c> if
+    /// that actually changed it.
     /// </summary>
     /// <remarks>
     /// Shared with the tween stepper, which writes properties on the emulator's own
     /// behalf: a script watching a property has no way to tell who wrote it, and in
     /// Roblox a tween fires these too.
     /// </remarks>
-    private void NotifyPropertyChanged(RobloxInstance self, string key, object? previous)
+    private void WriteProperty(Lua L, RobloxInstance self, string key, int idx)
     {
-        // Only on an actual change, as in Roblox.
-        if (Equals(previous, self.Properties.GetValueOrDefault(key)))
-            return;
-
-        if (self.Signals.TryGetValue("Changed", out RobloxSignal? changed))
-        {
-            changed.Queue(key);
-            _bridge.MarkDirty(changed);
-        }
-
-        if (self.Signals.TryGetValue($"Changed:{key}", out RobloxSignal? propertyChanged))
-        {
-            propertyChanged.Queue();
-            _bridge.MarkDirty(propertyChanged);
-        }
+        if (_bridge.StoreValue(L, self.Properties, key, idx))
+            self.RaiseChanged(key);
     }
 
     // ---------------------------------------------------- signal metatable
@@ -1597,15 +1692,7 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(methodsIdx, "Once", lua => Connect(lua, once: true));
         L.SetHostFunction(methodsIdx, "ConnectParallel", lua => Connect(lua, once: false));
 
-        L.SetHostFunction(methodsIdx, "Wait", lua =>
-        {
-            RobloxSignal? signal = _bridge.ToSignal(lua, 1);
-
-            // Yielding until an event the emulator never raises would hang the run.
-            return lua.RaiseError(
-                $"{signal?.Name ?? "signal"}:Wait() would yield forever: the emulator does not raise this event. " +
-                "Use Connect if the script only needs the handler registered.");
-        });
+        L.SetHostFunction(methodsIdx, "Wait", WaitForSignal);
 
         L.SetField(-2, "__index");
 
@@ -1641,12 +1728,84 @@ public sealed partial class RobloxApi : IApiModule
         int threadRef = L.Ref(-1);
         L.Pop();
 
-        RobloxSignal.Connection connection = signal.Connect(handlerRef, once, threadRef);
+        RobloxSignal.Connection connection = signal.Connect(new RobloxSignal.Connection(handlerRef, once, threadRef)
+        {
+            OnExecutorThread = ThreadTagger.IsExecutorThread(L),
+        });
+
         int handle = _bridge.RegisterConnection(connection);
 
         PushConnection(L, signal, connection, handle);
         return 1;
     }
+
+    /// <summary>
+    /// <c>signal:Wait()</c>: blocks until the signal fires and returns its arguments.
+    /// </summary>
+    /// <remarks>
+    /// It refuses when nothing is left that could raise the signal, rather than for a list
+    /// of signals the emulator never raises. The list was wrong as soon as one of them
+    /// started firing, and could not see that a script which defers a
+    /// <c>firetouchinterest</c> will raise <c>Touched</c> itself. What can still happen is
+    /// known exactly: scheduled work, running tweens, frame handlers and queued events are
+    /// all there is.
+    /// </remarks>
+    private int WaitForSignal(Lua L)
+    {
+        RobloxSignal? signal = _bridge.ToSignal(L, 1);
+        if (signal is null)
+            return L.RaiseError("attempt to wait on something that is not a signal");
+
+        int[]? arguments = null;
+        bool waiting = true;
+
+        RobloxSignal.Connection connection = signal.Connect(
+            new RobloxSignal.Connection(Lua.NoRef, once: true, Lua.NoRef)
+            {
+                Waiter = (lua, first, count) =>
+                {
+                    if (!waiting)
+                        return;
+
+                    arguments = new int[count];
+                    for (int i = 0; i < count; i++)
+                        arguments[i] = lua.Ref(first + i);
+                },
+            });
+
+        string? interrupted = _context.BlockUntil!(L, () => arguments is not null || !CanAnythingFire());
+
+        waiting = false;
+        signal.Disconnect(connection);
+
+        if (interrupted is not null)
+            return L.RaiseError(interrupted);
+
+        if (arguments is null)
+        {
+            return L.RaiseError(
+                $"{signal.Name}:Wait() would yield forever: nothing is scheduled or running that could " +
+                "raise this event, and the emulator does not raise it by itself. " +
+                "Use Connect if the script only needs the handler registered.");
+        }
+
+        L.RawCheckStack(arguments.Length);
+
+        foreach (int argument in arguments)
+        {
+            L.GetRef(argument);
+            L.Unref(argument);
+        }
+
+        return arguments.Length;
+    }
+
+    /// <summary>Whether letting time pass could run anything at all.</summary>
+    private bool CanAnythingFire() =>
+        _context.HasRunnableTasks!() ||
+        _bridge.HasDispatchableEvents ||
+        _running.Any(tween => tween.IsRunning) ||
+        HasFrameListeners;
 
     private unsafe void PushConnection(Lua L, RobloxSignal signal, RobloxSignal.Connection connection, int handle)
     {
@@ -1662,14 +1821,14 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(-1, "Disconnect", lua =>
         {
             signal.Disconnect(connection);
-            lua.Unref(connection.HandlerRef);
+            connection.Release(lua);
             return 0;
         });
 
         L.SetHostFunction(-1, "disconnect", lua =>
         {
             signal.Disconnect(connection);
-            lua.Unref(connection.HandlerRef);
+            connection.Release(lua);
             return 0;
         });
 
@@ -1712,12 +1871,34 @@ public sealed partial class RobloxApi : IApiModule
         L.CreateTable(0, RobloxEnums.Definitions.Count);
         int enumRootIdx = L.AbsIndex(-1);
 
+        // Behind the metatable rather than beside the enums, so that a script walking Enum
+        // with pairs still meets nothing but enums.
+        L.CreateTable(0, 1);
+        L.CreateTable(0, 1);
+        L.SetHostFunction(-1, "GetEnums", lua =>
+        {
+            lua.CreateTable(RobloxEnums.Definitions.Count, 0);
+            lua.GetRef(_enumTableRef);
+            int index = 0;
+
+            foreach (string enumName in RobloxEnums.Definitions.Keys)
+            {
+                lua.RawGetField(-1, enumName);
+                lua.RawSetI(-3, ++index);
+            }
+
+            lua.Pop();
+            return 1;
+        });
+        L.SetField(-2, "__index");
+        L.SetMetatable(enumRootIdx);
+
         foreach (KeyValuePair<string, RobloxEnumItem[]> definition in RobloxEnums.Definitions)
         {
             string enumName = definition.Key;
             RobloxEnumItem[] items = definition.Value;
 
-            L.CreateTable(0, items.Length + 1);
+            L.CreateTable(0, items.Length + 3);
             int enumIdx = L.AbsIndex(-1);
 
             foreach (RobloxEnumItem item in items)
@@ -1737,6 +1918,15 @@ public sealed partial class RobloxApi : IApiModule
 
                 return 1;
             });
+
+            // Both answer nil for no match, which is what they are for: the way to ask
+            // without raising. The item is found in managed code first because pushing a
+            // name the enum lacks would raise - landmine 9.
+            L.SetHostFunction(enumIdx, "FromName", lua =>
+                PushMatchingEnumItem(lua, enumName, items, lua.CheckString(2), null));
+
+            L.SetHostFunction(enumIdx, "FromValue", lua =>
+                PushMatchingEnumItem(lua, enumName, items, null, lua.CheckNumber(2)));
 
             // Reading an undefined member of a defined enum is a typo; say so at the
             // point of use rather than yielding nil and failing later.
@@ -1810,6 +2000,22 @@ public sealed partial class RobloxApi : IApiModule
         L.SetMetatable(-2);
 
         L.SetField(enumIdx, itemName);
+    }
+
+    private int PushMatchingEnumItem(
+        Lua L, string enumName, RobloxEnumItem[] items, string? name, double? value)
+    {
+        foreach (RobloxEnumItem item in items)
+        {
+            if (item.Name == name || item.Value == value)
+            {
+                PushEnumItem(L, enumName, item.Name);
+                return 1;
+            }
+        }
+
+        L.PushNil();
+        return 1;
     }
 
     /// <summary>Pushes an existing EnumItem by name, or nil if the emulator does not define it.</summary>
@@ -2065,11 +2271,12 @@ public sealed partial class RobloxApi : IApiModule
             if (signal is null)
                 return lua.RaiseError("getconnections expects an RBXScriptSignal");
 
-            IReadOnlyList<RobloxSignal.Connection> connections = signal.Snapshot();
+            // A Wait in progress is not a connection a script made.
+            RobloxSignal.Connection[] connections = [.. signal.Snapshot().Where(c => c.Waiter is null)];
 
-            lua.CreateTable(connections.Count, 0);
+            lua.CreateTable(connections.Length, 0);
 
-            for (int i = 0; i < connections.Count; i++)
+            for (int i = 0; i < connections.Length; i++)
             {
                 PushConnectionObject(lua, signal, connections[i]);
                 lua.RawSetI(-2, i + 1);
@@ -2098,41 +2305,14 @@ public sealed partial class RobloxApi : IApiModule
             if (!connection.Connected || !connection.Enabled)
                 continue;
 
-            FireHandler(L, signal, connection.HandlerRef, firstArgument, count);
-        }
-    }
+            // Before the call, not after: the handler may raise the same signal again.
+            if (connection.Once)
+                signal.Disconnect(connection);
 
-    /// <summary>
-    /// Calls one handler with <paramref name="count"/> arguments taken from the stack
-    /// starting at <paramref name="firstArgument"/>.
-    /// </summary>
-    /// <remarks>
-    /// Protected, and a failure is reported rather than raised: Roblox runs each
-    /// connection on a thread of its own, so one handler erroring does not stop the
-    /// others or fail the caller. <c>PCall</c> rather than <c>Call</c> for the reason
-    /// every host function here uses it - a Luau error must not unwind a managed frame.
-    /// </remarks>
-    private void FireHandler(Lua L, RobloxSignal signal, int handlerRef, int firstArgument, int count)
-    {
-        int baseTop = L.Top;
+            _bridge.CallHandler(L, signal, connection, firstArgument, count);
 
-        try
-        {
-            if (L.GetRef(handlerRef) != LuaType.Function)
-                return;
-
-            for (int i = 0; i < count; i++)
-                L.PushValue(firstArgument + i);
-
-            if (L.PCall(count, 0) != LuaStatus.Ok)
-            {
-                string error = L.ToStringValue(-1) ?? "unknown error";
-                _context.Console.Error($"{signal.Name} handler failed: {error}");
-            }
-        }
-        finally
-        {
-            L.Top = baseTop;
+            if (connection.Once)
+                connection.Release(L);
         }
     }
 
@@ -2181,7 +2361,7 @@ public sealed partial class RobloxApi : IApiModule
             if (!connection.Connected || !connection.Enabled)
                 return 0;
 
-            FireHandler(lua, signal, connection.HandlerRef, 2, lua.Top - 1);
+            _bridge.CallHandler(lua, signal, connection, 2, lua.Top - 1);
             return 0;
         });
 
@@ -2219,6 +2399,7 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(objectIdx, "Disconnect", lua =>
         {
             signal.Disconnect(connection);
+            connection.Release(lua);
             return 0;
         });
 

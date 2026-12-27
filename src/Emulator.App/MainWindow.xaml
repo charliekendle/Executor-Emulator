@@ -19,41 +19,81 @@
         <!-- toolbar -->
         <Border Grid.Row="0" Background="{StaticResource Surface}" Padding="10,8"
                 BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
-            <StackPanel Orientation="Horizontal">
-                <Button x:Name="ExecuteButton" Style="{StaticResource PrimaryButton}" Click="OnExecute"
-                        ToolTip="Run the current editor contents (F5)">Execute</Button>
-                <Button x:Name="StopButton" Style="{StaticResource DangerButton}" Click="OnStop"
+            <!-- A DockPanel rather than one StackPanel, so the session's state (HTTP, and
+                 Settings) sits at the right edge and the things you act on stay left. -->
+            <DockPanel LastChildFill="False">
+                <Button x:Name="ExecuteButton" DockPanel.Dock="Left" Style="{StaticResource AccentButton}"
+                        Click="OnExecute" ToolTip="Run the current editor contents (F5)">Run</Button>
+                <Button x:Name="StopButton" DockPanel.Dock="Left" Style="{StaticResource ToolButton}"
+                        Click="OnStop" MinWidth="62"
                         IsEnabled="False" ToolTip="Interrupt the running script (Shift+F5)">Stop</Button>
 
-                <Separator Margin="8,0" Background="{StaticResource BorderBrushColor}" />
+                <Separator DockPanel.Dock="Left" Margin="8,0" Background="{StaticResource BorderBrushColor}" />
 
-                <Button Style="{StaticResource ToolButton}" Click="OnClear"
-                        ToolTip="Clear the output console">Clear</Button>
-                <Button Style="{StaticResource ToolButton}" Click="OnOpen"
-                        ToolTip="Open a .lua or .luau file (Ctrl+O)">Open</Button>
-                <Button Style="{StaticResource ToolButton}" Click="OnSave"
-                        ToolTip="Save the editor contents (Ctrl+S)">Save</Button>
+                <Button DockPanel.Dock="Left" Style="{StaticResource ToolButton}" Click="OnClear"
+                        MinWidth="62" ToolTip="Clear the output console">Clear</Button>
+                <Button DockPanel.Dock="Left" Style="{StaticResource ToolButton}" Click="OnOpen"
+                        MinWidth="62" ToolTip="Open a .lua or .luau file (Ctrl+O)">Open</Button>
+                <Button DockPanel.Dock="Left" Style="{StaticResource ToolButton}" Click="OnSave"
+                        MinWidth="62" ToolTip="Save the editor contents (Ctrl+S)">Save</Button>
 
-                <Separator Margin="8,0" Background="{StaticResource BorderBrushColor}" />
+                <Separator DockPanel.Dock="Left" Margin="8,0" Background="{StaticResource BorderBrushColor}" />
 
                 <!-- Game identity. Set before a run so scripts that gate on PlaceId take
                      their real branch. -->
-                <TextBlock Text="Place ID" VerticalAlignment="Center" Margin="0,0,6,0"
+                <TextBlock DockPanel.Dock="Left" Text="Place ID" VerticalAlignment="Center" Margin="0,0,6,0"
                            Foreground="{StaticResource Muted}" />
-                <TextBox x:Name="PlaceIdBox" Width="130" VerticalAlignment="Center"
+                <TextBox x:Name="PlaceIdBox" DockPanel.Dock="Left" Width="112" VerticalAlignment="Center"
                          FontFamily="{StaticResource MonoFont}"
-                         ToolTip="The value reported as game.PlaceId. Identity only: this does not connect to the place or grant any session."
+                         ToolTip="The value reported as game.PlaceId. Entering one looks the place up on Roblox&apos;s public API automatically, when HTTP is enabled. Identity only: this does not connect to the place or grant any session."
                          LostFocus="OnPlaceIdChanged" KeyDown="OnPlaceIdKeyDown" />
-                <Button x:Name="ResolveButton" Style="{StaticResource ToolButton}" Click="OnResolvePlace"
-                        MinWidth="64" Margin="6,0,6,0"
-                        ToolTip="Look the place up on Roblox's public API to fill in the universe id and name. Needs HTTP enabled.">Resolve</Button>
-                <TextBlock x:Name="PlaceSummary" VerticalAlignment="Center" MaxWidth="260"
-                           TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}" />
+                <Button x:Name="ResolveButton" DockPanel.Dock="Left" Style="{StaticResource ToolButton}"
+                        Click="OnResolvePlace" MinWidth="64" Margin="6,0,8,0"
+                        ToolTip="Look the place up again. Entering a new id does this on its own; this is for retrying after a failure. Needs HTTP enabled.">Resolve</Button>
 
-                <Separator Margin="8,0" Background="{StaticResource BorderBrushColor}" />
+                <!-- The place as one object: icon, name, ids, and whether it resolved. It
+                     used to be four controls and a sentence, which read as four things. -->
+                <Border x:Name="PlaceChip" DockPanel.Dock="Left" Style="{StaticResource Chip}"
+                        Padding="5,3,10,3" MaxWidth="280">
+                    <StackPanel Orientation="Horizontal">
+                        <!-- Collapsed rather than blank, so a place with no icon keeps no gap. -->
+                        <Border x:Name="PlaceIconFrame" Width="26" Height="26" Margin="0,0,8,0"
+                                VerticalAlignment="Center" Visibility="Collapsed"
+                                CornerRadius="5" ClipToBounds="True"
+                                BorderThickness="1" BorderBrush="{StaticResource BorderBrushColor}">
+                            <Image x:Name="PlaceIcon" Stretch="UniformToFill" />
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="PlaceChipName" FontWeight="SemiBold" FontSize="12"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="PlaceChipDetail" FontSize="10.5" Margin="0,1,0,0"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       TextTrimming="CharacterEllipsis"
+                                       Foreground="{StaticResource Muted}" />
+                        </StackPanel>
+                        <!-- A tick, not a word: the chip already says which place it is. -->
+                        <Path x:Name="PlaceResolvedTick" Margin="7,0,0,0" VerticalAlignment="Center"
+                              Visibility="Collapsed"
+                              Data="M 0,4.2 L 2.6,6.8 L 8,1"
+                              Stroke="{StaticResource SuccessBrush}" StrokeThickness="2"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                              ToolTip="Resolved from Roblox's public API" />
+                    </StackPanel>
+                </Border>
 
-                <Button Style="{StaticResource ToolButton}" Click="OnOpenSettings">Settings</Button>
-            </StackPanel>
+                <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" MinWidth="72"
+                        Margin="6,0,0,0" Click="OnOpenSettings">Settings</Button>
+
+                <!-- The master HTTP switch, as a state rather than a buried checkbox. -->
+                <Border x:Name="HttpStatePill" DockPanel.Dock="Right" Style="{StaticResource Pill}">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="HttpStateDot" Width="7" Height="7" VerticalAlignment="Center"
+                                 Fill="{StaticResource SuccessBrush}" Margin="0,0,7,0" />
+                        <TextBlock x:Name="HttpStateText" FontSize="11.5" VerticalAlignment="Center"
+                                   Text="HTTP on" />
+                    </StackPanel>
+                </Border>
+            </DockPanel>
         </Border>
 
         <!-- http notice -->
@@ -121,8 +161,9 @@
             <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" />
 
             <!-- centre tabs -->
-            <TabControl Grid.Column="2" x:Name="MainTabs" Background="{StaticResource Background}"
-                        BorderThickness="0">
+            <TabControl Grid.Column="2" x:Name="MainTabs"
+                        Style="{StaticResource SegmentedTabControl}"
+                        ItemContainerStyle="{StaticResource SegmentedTabItem}">
 
                 <TabItem Header="Editor">
                     <Grid>
@@ -175,11 +216,27 @@
                                      VirtualizingPanel.IsVirtualizing="True"
                                      VirtualizingPanel.VirtualizationMode="Recycling"
                                      ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                                <!-- Four columns: a severity bar, the time, the severity as a
+                                     word, then the line. Colour alone would be the only
+                                     signal otherwise, and severity is what this pane is
+                                     for - see ConsoleRow. -->
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding Display}" Foreground="{Binding Brush}"
-                                                   FontFamily="{StaticResource MonoFont}"
-                                                   TextWrapping="NoWrap" />
+                                        <StackPanel Orientation="Horizontal">
+                                            <Rectangle Width="3" Fill="{Binding MarkBrush}"
+                                                       VerticalAlignment="Stretch" Margin="0,0,9,0" />
+                                            <TextBlock Text="{Binding Time}" Width="58"
+                                                       FontFamily="{StaticResource MonoFont}" FontSize="11"
+                                                       Foreground="{StaticResource Muted}"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding Tag}" Width="66"
+                                                       FontSize="10" FontWeight="Bold"
+                                                       Foreground="{Binding MarkBrush}"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding Text}" Foreground="{Binding Brush}"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       TextWrapping="NoWrap" />
+                                        </StackPanel>
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
                             </ListBox>
@@ -473,13 +530,26 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="200" />
                                             <ColumnDefinition Width="260" />
+                                            <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Grid.Column="0" Text="identifyexecutor() returns"
                                                    VerticalAlignment="Center" />
-                                        <TextBox Grid.Column="1" x:Name="ExecutorNameBox" LostFocus="OnSettingsChanged" />
+                                        <ComboBox Grid.Column="1" x:Name="ExecutorNameBox"
+                                                  AutomationProperties.Name="identifyexecutor() returns"
+                                                  DropDownOpened="OnExecutorNamesOpened"
+                                                  SelectionChanged="OnSettingsChanged" />
+                                        <TextBlock Grid.Column="2" x:Name="ExecutorVersionLabel" Margin="10,0,0,0"
+                                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                                   FontFamily="{StaticResource MonoFont}" FontSize="11"
+                                                   Foreground="{StaticResource Muted}" />
                                     </Grid>
+                                    <TextBlock x:Name="ExecutorNamesNote" Margin="200,6,0,0" FontSize="11"
+                                               TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="Names come from ScriptBlox when the list is opened." />
                                     <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
                                                Text="Naming a real executor here will make scripts take code paths this emulator cannot honour, and the unsupported APIs will still fail." />
+                                    <TextBlock Margin="0,6,0,0" FontSize="11" Foreground="{StaticResource Muted}"
+                                               Text="Powered by ScriptBlox.com" />
                                 </StackPanel>
                             </Border>
 
@@ -529,14 +599,9 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <Border Grid.Row="0" Background="{StaticResource SurfaceRaised}" Padding="10,8"
-                            BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,0,0,1">
-                        <StackPanel>
-                            <TextBlock x:Name="RunStatus" Text="Ready" FontWeight="SemiBold" />
-                            <TextBlock x:Name="RunDetail" Foreground="{StaticResource Muted}" FontSize="11"
-                                       Margin="0,2,0,0" TextWrapping="Wrap" />
-                        </StackPanel>
-                    </Border>
+                    <!-- The run state used to live here, at the top of this rail. It is in
+                         the status bar now: one place that says what the VM is doing,
+                         visible from whichever tab is open rather than only this one. -->
 
                     <DockPanel Grid.Row="1">
                         <TextBlock DockPanel.Dock="Top" Text="EMULATION NOTES" Style="{StaticResource SectionHeader}" />
@@ -602,13 +667,28 @@
         </Grid>
 
         <!-- status bar -->
-        <Border Grid.Row="3" Background="{StaticResource Surface}" Padding="10,4"
+        <!-- Status bar. The run state leads it, because that is the one fact that changes
+             while you watch. The dot takes its colour from the label rather than being set
+             twice, so the two can never disagree. -->
+        <Border Grid.Row="3" Background="{StaticResource SurfaceRaised}" Padding="12,5"
                 BorderBrush="{StaticResource BorderBrushColor}" BorderThickness="0,1,0,0">
-            <DockPanel>
-                <TextBlock x:Name="StatusLeft" Foreground="{StaticResource Muted}" FontSize="11" />
-                <TextBlock x:Name="StatusRight" DockPanel.Dock="Right" HorizontalAlignment="Right"
+            <DockPanel LastChildFill="False">
+                <Ellipse DockPanel.Dock="Left" Width="7" Height="7" VerticalAlignment="Center"
+                         Margin="0,0,7,0" Fill="{Binding Foreground, ElementName=RunStatus}" />
+                <TextBlock x:Name="RunStatus" DockPanel.Dock="Left" Text="Ready"
+                           FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                <TextBlock x:Name="RunDetail" DockPanel.Dock="Left" Margin="12,0,0,0"
+                           MaxWidth="420" TextTrimming="CharacterEllipsis"
                            Foreground="{StaticResource Muted}" FontSize="11"
-                           FontFamily="{StaticResource MonoFont}" />
+                           VerticalAlignment="Center" />
+
+                <TextBlock x:Name="StatusRight" DockPanel.Dock="Right" Margin="12,0,0,0"
+                           Foreground="{StaticResource Muted}" FontSize="11"
+                           FontFamily="{StaticResource MonoFont}" VerticalAlignment="Center" />
+                <TextBlock x:Name="StatusLeft" DockPanel.Dock="Right"
+                           Foreground="{StaticResource Muted}" FontSize="11"
+                           MaxWidth="460" TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
             </DockPanel>
         </Border>
     </Grid>

@@ -45,8 +45,14 @@ public sealed class EmulatorSettings
     /// What <c>identifyexecutor()</c> reports. Left honest by default - claiming to be
     /// a real executor would make scripts take code paths this emulator cannot honour.
     /// </summary>
-    public string ExecutorName { get; set; } = "ExecutorEmulator";
+    public string ExecutorName { get; set; } = DefaultExecutorName;
 
+    public const string DefaultExecutorName = "ExecutorEmulator";
+
+    /// <summary>
+    /// The second value <c>identifyexecutor()</c> returns: the version of the executor named
+    /// by <see cref="ExecutorName"/>, or the emulator's own where that is not known.
+    /// </summary>
     public string ExecutorVersion { get; set; } = BuildInfo.Version;
 
     /// <summary>

@@ -91,6 +91,14 @@ public enum DebugResult
     NoStack = -7,
 }
 
+/// <summary>What is ending the current run early, matching <c>LH_CONTROL_*</c>.</summary>
+public enum RunLimit
+{
+    None = 0,
+    Stopped = 1,
+    TimedOut = 2,
+}
+
 /// <summary>
 /// Reasons a script run ended. Distinguishes a user stop and a timeout from an
 /// ordinary runtime error, because the UI reports them very differently.

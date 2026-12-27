@@ -209,6 +209,11 @@ public sealed class EmulatorStore : IDisposable
         SetSetting("allowLoadstring", settings.AllowLoadstring ? "1" : "0");
         SetSetting("executorName", settings.ExecutorName);
 
+        // The emulator's own version is never saved, or an upgrade would go on reporting the
+        // version it replaced.
+        SetSetting("executorVersion",
+            settings.ExecutorVersion == BuildInfo.Version ? "" : settings.ExecutorVersion);
+
         SetSetting("placeId", identity.PlaceId.ToString());
         SetSetting("gameId", identity.GameId.ToString());
         SetSetting("placeName", identity.PlaceName);
@@ -252,6 +257,9 @@ public sealed class EmulatorStore : IDisposable
 
         if (GetSetting("executorName") is { Length: > 0 } executorName)
             settings.ExecutorName = executorName;
+
+        if (GetSetting("executorVersion") is { Length: > 0 } executorVersion)
+            settings.ExecutorVersion = executorVersion;
 
         if (GetSetting("placeId") is { } placeId && long.TryParse(placeId, out long pid))
             identity.PlaceId = pid;

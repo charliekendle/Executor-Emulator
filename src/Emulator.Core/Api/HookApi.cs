@@ -436,7 +436,7 @@ public sealed class HookApi : IApiModule
 
         try
         {
-            if (L.GetField(metatableIdx, name) != LuaType.Function)
+            if (L.RawGetField(metatableIdx, name) != LuaType.Function)
             {
                 L.Pop();
                 return L.RaiseError($"hookmetamethod: '{name}' is not a function on that metatable");
@@ -464,6 +464,10 @@ public sealed class HookApi : IApiModule
 /// Marks the Luau threads the emulator creates to run user scripts.
 /// </summary>
 /// <remarks>
+/// A thread inherits the mark of the one that creates it, so a script's coroutines and
+/// scheduled functions carry it too. The emulated engine has to set it by hand when it
+/// calls a script's function back, since it does that from a thread of its own.
+///
 /// This is what gives <c>checkcaller</c> a real answer. A sentinel pointer is stored in
 /// the thread's own data slot, so the check is a pointer comparison with no lookup.
 /// </remarks>

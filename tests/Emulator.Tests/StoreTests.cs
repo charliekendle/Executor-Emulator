@@ -167,6 +167,7 @@ public sealed class StoreTests : IDisposable
             AllowHttp = true,
             AllowLoadstring = true,
             ExecutorName = "TestExecutor",
+            ExecutorVersion = "7.8.9",
             ScriptTimeout = TimeSpan.FromSeconds(45),
         };
 
@@ -184,9 +185,21 @@ public sealed class StoreTests : IDisposable
         Assert.True(restored.AllowHttp);
         Assert.True(restored.AllowLoadstring);
         Assert.Equal("TestExecutor", restored.ExecutorName);
+        Assert.Equal("7.8.9", restored.ExecutorVersion);
         Assert.Equal(TimeSpan.FromSeconds(45), restored.ScriptTimeout);
         Assert.Equal(1234567890, restoredIdentity.PlaceId);
         Assert.Equal("A Place", restoredIdentity.PlaceName);
+    }
+
+    [Fact]
+    public void TheEmulatorsOwnVersionIsNotSaved()
+    {
+        using EmulatorStore store = NewStore();
+
+        store.SaveSettings(new EmulatorSettings { ExecutorVersion = "7.8.9" }, new GameIdentity());
+        store.SaveSettings(new EmulatorSettings(), new GameIdentity());
+
+        Assert.Equal("", store.GetSetting("executorVersion"));
     }
 
     /// <summary>

@@ -25,7 +25,6 @@ public sealed class HttpInterceptor : IDisposable
     private readonly EmulatorSettings _settings;
     private readonly ConsoleSink _console;
     private readonly HttpClient _client;
-    private readonly HttpClient _redirectingClient;
     private readonly List<HttpExchange> _history = [];
     private readonly Lock _historyLock = new();
     private int _nextId;
@@ -62,16 +61,16 @@ public sealed class HttpInterceptor : IDisposable
         _settings = settings;
         _console = console;
 
-        _client = CreateClient(followRedirects: false);
-        _redirectingClient = CreateClient(followRedirects: true);
+        _client = CreateClient();
     }
 
-    private HttpClient CreateClient(bool followRedirects)
+    private static HttpClient CreateClient()
     {
         var handler = new SocketsHttpHandler
         {
-            AllowAutoRedirect = followRedirects,
-            MaxAutomaticRedirections = 5,
+            // Followed by SendAsync instead. The handler would go wherever the server
+            // pointed without asking, and every host has to pass IsPermitted.
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(10),
             // Scripts commonly hit the same host repeatedly; pooling avoids a fresh TLS
@@ -134,46 +133,73 @@ public sealed class HttpInterceptor : IDisposable
             return exchange;
         }
 
-        if (!IsPermitted(exchange, uri, out string denyReason))
+        if (!IsPermitted(exchange, uri, url, out string denyReason))
         {
-            exchange.State = HttpExchangeState.Denied;
-            exchange.Error = denyReason;
-            _console.Security($"blocked {exchange.Method} {url} — {denyReason}");
-            ExchangeCompleted?.Invoke(exchange);
+            Deny(exchange, url, denyReason);
             return exchange;
         }
 
         long startedAt = Stopwatch.GetTimestamp();
+        HttpResponseMessage? response = null;
 
         try
         {
-            using var request = new HttpRequestMessage(new HttpMethod(exchange.Method), uri);
-
-            if (body is not null)
-            {
-                string contentType = exchange.RequestHeaders.TryGetValue("Content-Type", out string? ct)
-                    ? ct
-                    : "application/json";
-
-                request.Content = new StringContent(body, Encoding.UTF8);
-                request.Content.Headers.ContentType =
-                    System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
-            }
-
-            ApplyHeaders(request, exchange);
-
-            HttpClient client = _settings.FollowRedirects ? _redirectingClient : _client;
-
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(_settings.HttpTimeout);
 
-            using HttpResponseMessage response = await client
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
-                .ConfigureAwait(false);
+            var verb = new HttpMethod(exchange.Method);
+            Uri target = uri;
+
+            for (int redirects = 0; ; redirects++)
+            {
+                timeoutCts.CancelAfter(_settings.HttpTimeout);
+
+                using HttpRequestMessage request = BuildRequest(exchange, verb, target, uri, body);
+
+                response = await _client
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                    .ConfigureAwait(false);
+
+                if (!_settings.FollowRedirects ||
+                    redirects == MaxRedirects ||
+                    RedirectTarget(response, target) is not { } next)
+                {
+                    break;
+                }
+
+                // Asking can put a prompt on screen, and the time the user takes to read it
+                // is not the server's.
+                timeoutCts.CancelAfter(Timeout.InfiniteTimeSpan);
+
+                if (!IsPermitted(exchange, next, next.AbsoluteUri, out denyReason))
+                {
+                    exchange.Elapsed = Stopwatch.GetElapsedTime(startedAt);
+                    Deny(exchange, next.AbsoluteUri, $"{url} redirected to it, and {denyReason}");
+                    return exchange;
+                }
+
+                // As browsers do, and as HttpClient did here: a redirected POST becomes a
+                // GET, except for 307 and 308, which exist to say that it must not.
+                bool becomesGet = response.StatusCode switch
+                {
+                    HttpStatusCode.SeeOther => verb != HttpMethod.Head,
+                    HttpStatusCode.Moved or HttpStatusCode.Found or HttpStatusCode.Ambiguous => verb == HttpMethod.Post,
+                    _ => false,
+                };
+
+                if (becomesGet)
+                {
+                    verb = HttpMethod.Get;
+                    body = null;
+                }
+
+                target = next;
+                response.Dispose();
+                response = null;
+            }
 
             exchange.StatusCode = (int)response.StatusCode;
             exchange.StatusText = response.ReasonPhrase ?? response.StatusCode.ToString();
-            exchange.FinalUrl = response.RequestMessage?.RequestUri?.ToString() ?? url;
+            exchange.FinalUrl = target.ToString();
 
             foreach (var header in response.Headers)
                 exchange.ResponseHeaders[header.Key] = string.Join(", ", header.Value);
@@ -202,17 +228,73 @@ public sealed class HttpInterceptor : IDisposable
             exchange.Elapsed = Stopwatch.GetElapsedTime(startedAt);
             Fail(exchange, $"{ex.GetType().Name}: {ex.Message}");
         }
+        finally
+        {
+            response?.Dispose();
+        }
 
-        ExchangeCompleted?.Invoke(exchange);
+        if (!IsHidden(exchange))
+            ExchangeCompleted?.Invoke(exchange);
+
         return exchange;
     }
 
-    private void ApplyHeaders(HttpRequestMessage request, HttpExchange exchange)
+    private const int MaxRedirects = 5;
+
+    /// <summary>Where a response redirects to, or null if it is not one to follow.</summary>
+    private static Uri? RedirectTarget(HttpResponseMessage response, Uri from)
+    {
+        if (response.StatusCode is not (HttpStatusCode.Ambiguous or HttpStatusCode.Moved or HttpStatusCode.Found
+                or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect) ||
+            response.Headers.Location is not { } location)
+        {
+            return null;
+        }
+
+        Uri target = location.IsAbsoluteUri ? location : new Uri(from, location);
+
+        // Never from https down to http, which would expose what the first request kept
+        // private, and never to a scheme that is not HTTP at all.
+        bool followable = target.Scheme == Uri.UriSchemeHttps ||
+            (target.Scheme == Uri.UriSchemeHttp && from.Scheme == Uri.UriSchemeHttp);
+
+        return followable ? target : null;
+    }
+
+    private HttpRequestMessage BuildRequest(
+        HttpExchange exchange, HttpMethod method, Uri target, Uri original, string? body)
+    {
+        var request = new HttpRequestMessage(method, target);
+
+        if (body is not null)
+        {
+            string contentType = exchange.RequestHeaders.TryGetValue("Content-Type", out string? ct)
+                ? ct
+                : "application/json";
+
+            request.Content = new StringContent(body, Encoding.UTF8);
+            request.Content.Headers.ContentType =
+                System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+        }
+
+        ApplyHeaders(request, exchange, sameOrigin: Uri.Compare(
+            target, original, UriComponents.SchemeAndServer, UriFormat.Unescaped,
+            StringComparison.OrdinalIgnoreCase) == 0);
+
+        return request;
+    }
+
+    private void ApplyHeaders(HttpRequestMessage request, HttpExchange exchange, bool sameOrigin)
     {
         bool sawUserAgent = false;
 
         foreach (KeyValuePair<string, string> header in exchange.RequestHeaders)
         {
+            // Credentials were given for the host the script named, not for wherever that
+            // host chose to send the request next.
+            if (!sameOrigin && CredentialHeaders.Contains(header.Key, StringComparer.OrdinalIgnoreCase))
+                continue;
+
             if (string.Equals(header.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
                 continue; // already applied to the content
 
@@ -231,6 +313,8 @@ public sealed class HttpInterceptor : IDisposable
             exchange.RequestHeaders["User-Agent"] = _settings.UserAgent;
         }
     }
+
+    private static readonly string[] CredentialHeaders = ["Authorization", "Cookie"];
 
     /// <summary>
     /// Reads the body up to the configured cap.
@@ -268,7 +352,8 @@ public sealed class HttpInterceptor : IDisposable
         return buffer.ToArray();
     }
 
-    private bool IsPermitted(HttpExchange exchange, Uri uri, out string reason)
+    /// <param name="url">What to show the user: the address about to be requested.</param>
+    private bool IsPermitted(HttpExchange exchange, Uri uri, string url, out string reason)
     {
         if (!_settings.AllowHttp)
         {
@@ -290,6 +375,24 @@ public sealed class HttpInterceptor : IDisposable
             return true;
         }
 
+        // The emulator's own lookups to Roblox go without asking. Pressing Resolve is
+        // already the decision the prompt would be asking for, and it asked four times -
+        // the universes, games, thumbnails and CDN hosts - for one button press.
+        //
+        // Deliberately narrow on both sides. Only Emulator-sourced requests qualify, so a
+        // script calling httpget on the same host still prompts; and only Roblox's own
+        // domains qualify, so this is not a general "trust the emulator" hole. It is still
+        // under AllowHttp, which is the switch that means no network at all.
+        //
+        // ScriptBlox is the one other host, for the executor names in Settings. Opening
+        // that dropdown is the decision there. The whole host is matched, not subdomains.
+        if (exchange.Source == HttpApiSource.Emulator &&
+            (IsRobloxHost(host) || host.Equals(ExecutorListHost, StringComparison.OrdinalIgnoreCase)))
+        {
+            reason = "";
+            return true;
+        }
+
         Func<HttpApprovalRequest, bool>? handler = ApprovalHandler;
         if (handler is null)
         {
@@ -299,7 +402,7 @@ public sealed class HttpInterceptor : IDisposable
             return false;
         }
 
-        bool approved = handler(new HttpApprovalRequest(exchange.Method, exchange.Url, host, exchange.Source));
+        bool approved = handler(new HttpApprovalRequest(exchange.Method, url, host, exchange.Source));
 
         if (approved)
         {
@@ -314,8 +417,62 @@ public sealed class HttpInterceptor : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Roblox's own domains, for the pre-approval above.
+    /// </summary>
+    /// <remarks>
+    /// Matched on a dot boundary or the whole host, never as a substring: a bare
+    /// <c>EndsWith("roblox.com")</c> would also match <c>notroblox.com</c>, and a
+    /// <c>Contains</c> would match <c>roblox.com.example.net</c>, which is an attacker's
+    /// host with Roblox's name in front of it. Both are the classic way this check is got
+    /// wrong, and both would hand a script's chosen host a free pass.
+    /// </remarks>
+    private static bool IsRobloxHost(string host)
+    {
+        foreach (string domain in RobloxDomains)
+        {
+            if (host.Equals(domain, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (host.Length > domain.Length
+                && host[^(domain.Length + 1)] == '.'
+                && host.EndsWith(domain, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static readonly string[] RobloxDomains = ["roblox.com", "rbxcdn.com"];
+
+    private static readonly string ExecutorListHost = new Uri(ExecutorList.DefaultUrl).Host;
+
+    /// <summary>
+    /// Writes a request's result to the console, unless it was one of the emulator's own.
+    /// </summary>
+    /// <remarks>
+    /// A place lookup is four requests, and four lines of someone else's HTTP between a
+    /// script's own output is noise - the user asked for a place id, not for a transcript
+    /// of how it was found.
+    /// <para>
+    /// Only the console line is suppressed. The exchange is still recorded and still shows
+    /// in the HTTP Inspector, which is the thing <see cref="PlaceLookup"/>'s own comment is
+    /// about: hiding the emulator's traffic from the inspector would make the inspector a
+    /// lie, and the inspector is the feature this project exists for. A quiet console and
+    /// a complete audit trail are not in conflict.
+    /// </para>
+    /// <para>
+    /// Failures are not suppressed - see <see cref="Fail"/>. A lookup that did not work is
+    /// exactly when someone needs to know a request was made.
+    /// </para>
+    /// </remarks>
     private void LogCompletion(HttpExchange exchange)
     {
+        if (exchange.Source == HttpApiSource.Emulator)
+            return;
+
         string note = exchange.Truncated ? " (truncated)" : "";
         string message =
             $"{exchange.Method} {exchange.Url} -> {exchange.StatusCode} {exchange.StatusText}, " +
@@ -327,11 +484,25 @@ public sealed class HttpInterceptor : IDisposable
             _console.Warning(message);
     }
 
+    private void Deny(HttpExchange exchange, string url, string reason)
+    {
+        exchange.State = HttpExchangeState.Denied;
+        exchange.Error = reason;
+
+        if (IsHidden(exchange))
+            return;
+
+        _console.Security($"blocked {exchange.Method} {url} — {reason}");
+        ExchangeCompleted?.Invoke(exchange);
+    }
+
     private void Fail(HttpExchange exchange, string error)
     {
         exchange.State = HttpExchangeState.Failed;
         exchange.Error = error;
-        _console.Error($"{exchange.Method} {exchange.Url} failed: {error}");
+
+        if (!IsHidden(exchange))
+            _console.Error($"{exchange.Method} {exchange.Url} failed: {error}");
     }
 
     private void Record(HttpExchange exchange)
@@ -341,8 +512,23 @@ public sealed class HttpInterceptor : IDisposable
             _history.Add(exchange);
         }
 
-        ExchangeRecorded?.Invoke(exchange);
+        if (!IsHidden(exchange))
+            ExchangeRecorded?.Invoke(exchange);
     }
+
+    /// <summary>
+    /// Requests left out of the HTTP Inspector, the request list and the console, failures
+    /// included. They stay in <see cref="History"/>.
+    /// </summary>
+    /// <remarks>
+    /// Only for requests that serve the emulator's own settings and say nothing about a
+    /// script. Matched on the whole URL and the source, so a script fetching the same
+    /// address is still shown.
+    /// </remarks>
+    private static readonly string[] HiddenUrls = [ExecutorList.DefaultUrl];
+
+    private static bool IsHidden(HttpExchange exchange) =>
+        exchange.Source == HttpApiSource.Emulator && HiddenUrls.Contains(exchange.Url);
 
     public void ClearHistory()
     {
@@ -355,6 +541,5 @@ public sealed class HttpInterceptor : IDisposable
     public void Dispose()
     {
         _client.Dispose();
-        _redirectingClient.Dispose();
     }
 }

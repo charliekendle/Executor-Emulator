@@ -65,6 +65,12 @@ public sealed class LuauVm : IDisposable
     /// one script is visible as <c>getgenv().x</c> in the next. That is modelled here
     /// as a table whose <c>__index</c> and <c>__newindex</c> behaviour is plain: reads
     /// fall back to the real globals, writes land in this table.
+    ///
+    /// <c>__index</c> is a function rather than the globals table itself, which is the
+    /// only difference from a real executor and buys <see cref="UndefinedGlobalRead"/>:
+    /// the read that returns nothing is reported instead of vanishing. It costs a
+    /// managed call per *miss* only - a hit never reaches it, because the key is found
+    /// in this table or the metamethod resolves it on the first lookup.
     /// </remarks>
     private void CreateGlobalEnv()
     {
@@ -73,13 +79,53 @@ public sealed class LuauVm : IDisposable
         L.CreateTable(0, 32);
 
         L.CreateTable(0, 1);
-        L.PushValue(Lua.GlobalsIndex);
+
+        L.PushHostFunction("__index", lua =>
+        {
+            // Never raises. A metamethod that raised would unwind a Luau error through
+            // this managed frame on every undefined global, which is landmine 1 at its
+            // most reachable - and an undefined global is not an error in Lua.
+            if (lua.TypeOf(2) != LuaType.String)
+            {
+                lua.PushNil();
+                return 1;
+            }
+
+            string key = lua.ToStringValue(2) ?? string.Empty;
+
+            if (lua.GetGlobal(key) != LuaType.Nil)
+                return 1;
+
+            if (_reportedUndefinedGlobals.Add(key))
+                UndefinedGlobalRead?.Invoke(key);
+
+            return 1;
+        });
+
         L.SetField(-2, "__index");
         L.SetMetatable(-2);
 
         _globalEnvRef = L.Ref(-1);
         L.Pop();
     }
+
+    /// <summary>
+    /// Raised the first time a script reads a global this emulator does not define.
+    /// </summary>
+    /// <remarks>
+    /// Lua answers an undefined global with nil and says nothing, so the failure
+    /// surfaces one line later as "attempt to index nil with 'new'" - which names the
+    /// member but never the global, and in a minified chunk reports line 1 for the whole
+    /// file. That was unreadable on exactly the scripts this tool exists to read. The
+    /// name is reported once per name per run; <see cref="ResetControl"/> clears the set.
+    ///
+    /// Reads of a global that *is* defined never reach this. Feature detection
+    /// (<c>if syn then</c>) does, and is reported, which is noise rather than error -
+    /// hence a note rather than a warning at the far end.
+    /// </remarks>
+    public Action<string>? UndefinedGlobalRead { get; set; }
+
+    private readonly HashSet<string> _reportedUndefinedGlobals = [];
 
     /// <summary>Pushes the shared executor environment table onto the stack.</summary>
     public void PushGlobalEnv(Lua L) => L.GetRef(_globalEnvRef);
@@ -121,18 +167,15 @@ public sealed class LuauVm : IDisposable
     }
 
     /// <summary>
-    /// Clears any pending stop request and timeout, and re-arms the VM interrupt.
-    /// Must be called before each run.
+    /// Clears any pending stop request and timeout. Must be called before each run, and
+    /// after it.
     /// </summary>
     /// <remarks>
-    /// Re-arming is not optional. When the interrupt fires it clears itself before
-    /// raising, so that the error it throws cannot re-enter the interrupt while the VM is
-    /// unwinding. The consequence is that after any stop or timeout the state has no
-    /// safepoint check at all, and the next runaway script would spin with nothing able
-    /// to interrupt it. Re-attaching here restores it.
-    ///
-    /// Safe only between runs: Luau permits changing callbacks other than the interrupt
-    /// pointer only while the VM is not executing, and this runs on the VM's own thread.
+    /// Neither call is optional. A stop or a timeout stays in force until it is cleared
+    /// here, raising at every safepoint, which is what stops a script that catches the
+    /// error and carries on. So the next run has to start by clearing the last one's, and
+    /// a finished run has to clear its own, or Luau run on the emulator's behalf between
+    /// runs would be stopped by a limit that was never about it.
     /// </remarks>
     public void ResetControl()
     {
@@ -140,7 +183,10 @@ public sealed class LuauVm : IDisposable
             return;
 
         LuauNative.ControlReset(_control);
-        LuauNative.AttachControl(_state, _control);
+
+        // Per run, not per VM: the same missing global is worth reporting again the next
+        // time the script is run, because the reader is diagnosing that run.
+        _reportedUndefinedGlobals.Clear();
     }
 
     /// <summary>Arms a wall-clock execution limit. Zero or less disables it.</summary>
@@ -150,7 +196,19 @@ public sealed class LuauVm : IDisposable
             LuauNative.ControlSetTimeout(_control, timeout.TotalSeconds);
     }
 
-    public bool TimedOut => _control != IntPtr.Zero && LuauNative.ControlTimedOut(_control) != 0;
+    /// <summary>
+    /// Whether the run has been stopped or has outlived its limit, checked against the
+    /// clock now.
+    /// </summary>
+    /// <remarks>
+    /// The VM asks this for itself at every safepoint. Host code that sleeps has to ask,
+    /// because no Luau runs while it does and so no safepoint is reached.
+    /// </remarks>
+    public RunLimit Limit => (RunLimit)LuauNative.ControlPoll(_control);
+
+    /// <summary>The message a script sees for <paramref name="limit"/>.</summary>
+    public static string DescribeLimit(RunLimit limit) =>
+        limit == RunLimit.Stopped ? "execution stopped" : "execution timed out";
 
     // --------------------------------------------------------------- compile
 
@@ -244,7 +302,13 @@ public sealed class LuauVm : IDisposable
     /// Runs a script to completion on its own Luau thread using the shared executor
     /// environment, and reports how it ended.
     /// </summary>
-    public ScriptResult Execute(string source, string chunkName = "Script", TimeSpan? timeout = null)
+    /// <param name="pump">
+    /// Runs whatever the script scheduled, once its main chunk has returned. Called inside
+    /// the run so that it is held to the same deadline, and so that a chunk it resumes is
+    /// reported by how it finally ended.
+    /// </param>
+    public ScriptResult Execute(
+        string source, string chunkName = "Script", TimeSpan? timeout = null, Action? pump = null)
     {
         ThrowIfDisposed();
 
@@ -277,6 +341,30 @@ public sealed class LuauVm : IDisposable
             LuaStatus status = thread.Resume(L, 0);
             double elapsed = Lua.Clock() - started;
 
+            // Read before the pump, which can run for much longer and is not what an
+            // ordinary error in the main chunk should be measured by.
+            ScriptResult? failure = status is LuaStatus.Ok or LuaStatus.Yield
+                ? null
+                : BuildError(thread, elapsed);
+
+            pump?.Invoke();
+
+            if (failure is not null)
+                return failure;
+
+            // Scheduled work can resume a chunk that yielded, so ask again.
+            if (status == LuaStatus.Yield)
+            {
+                status = thread.Status();
+                elapsed = Lua.Clock() - started;
+            }
+
+            // The chunk can return normally past a stop or a timeout by catching the error,
+            // and the pump can hit either on its own. Neither is a completed run.
+            RunLimit limit = Limit;
+            if (limit != RunLimit.None)
+                return LimitReached(limit, "", Lua.Clock() - started);
+
             return status switch
             {
                 LuaStatus.Ok => ScriptResult.Success(elapsed),
@@ -286,7 +374,7 @@ public sealed class LuauVm : IDisposable
                 // plainly rather than pretending it finished.
                 LuaStatus.Yield => ScriptResult.Failure(
                     ScriptOutcome.Completed,
-                    "script yielded and was not resumed (the emulator does not run a task scheduler beyond task.wait)",
+                    "script yielded and nothing resumed it (no scheduled work was left that could)",
                     "",
                     elapsed),
 
@@ -304,12 +392,19 @@ public sealed class LuauVm : IDisposable
         string message = thread.ToStringValue(-1) ?? "unknown runtime error";
         string traceback = thread.DebugTrace();
 
-        ScriptOutcome outcome = TimedOut ? ScriptOutcome.TimedOut
-            : message.Contains("execution stopped", StringComparison.Ordinal) ? ScriptOutcome.Stopped
-            : ScriptOutcome.RuntimeError;
+        RunLimit limit = Limit;
 
-        return ScriptResult.Failure(outcome, message, traceback, elapsed);
+        return limit == RunLimit.None
+            ? ScriptResult.Failure(ScriptOutcome.RuntimeError, message, traceback, elapsed)
+            : LimitReached(limit, traceback, elapsed) with { Error = message };
     }
+
+    private static ScriptResult LimitReached(RunLimit limit, string traceback, double elapsed) =>
+        ScriptResult.Failure(
+            limit == RunLimit.Stopped ? ScriptOutcome.Stopped : ScriptOutcome.TimedOut,
+            DescribeLimit(limit),
+            traceback,
+            elapsed);
 
     // ------------------------------------------------------------------- gc
 

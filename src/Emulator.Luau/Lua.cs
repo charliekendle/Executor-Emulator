@@ -95,7 +95,8 @@ public readonly unsafe struct Lua(IntPtr state)
 
     public bool IsBoolean(int idx) => TypeOf(idx) == LuaType.Boolean;
 
-    public bool Equal(int a, int b) => LuauNative.Equal(State, a, b) != 0;
+    /// <summary>Compares as <c>==</c> does, honouring <c>__eq</c>.</summary>
+    public bool Equal(int a, int b) => ThrowIfRaised(LuauNative.Equal(State, a, b)) != 0;
 
     public bool RawEqual(int a, int b) => LuauNative.RawEqual(State, a, b) != 0;
 
@@ -159,7 +160,10 @@ public readonly unsafe struct Lua(IntPtr state)
     public string ToDisplayString(int idx)
     {
         byte* p = LuauNative.ToStringMeta(State, idx, out nuint len);
-        string s = p is null ? "" : Encoding.UTF8.GetString(p, (int)len);
+        if (p is null)
+            throw LuauRaisedException.Take(this);
+
+        string s = Encoding.UTF8.GetString(p, (int)len);
         Pop(); // luaL_tolstring pushes its result
         return s;
     }
@@ -476,12 +480,27 @@ public readonly unsafe struct Lua(IntPtr state)
 
     public void NewTable() => LuauNative.CreateTable(State, 0, 0);
 
-    public LuaType GetTable(int idx) => (LuaType)LuauNative.GetTable(State, idx);
+    /// <summary>
+    /// Converts an operation that raised a Luau error into an exception carrying it.
+    /// </summary>
+    /// <remarks>
+    /// The native side has already contained the unwind. An exception is the legal way to
+    /// carry the error the rest of the way up through managed frames, and the dispatcher
+    /// raises it again, unchanged, on the far side of them.
+    /// </remarks>
+    private int ThrowIfRaised(int result)
+    {
+        const int Raised = -100; // LH_RAISED
+
+        return result == Raised ? throw LuauRaisedException.Take(this) : result;
+    }
+
+    public LuaType GetTable(int idx) => (LuaType)ThrowIfRaised(LuauNative.GetTable(State, idx));
 
     public LuaType GetField(int idx, string k)
     {
         using Utf8Buffer key = new(k);
-        return (LuaType)LuauNative.GetField(State, idx, key.Pointer);
+        return (LuaType)ThrowIfRaised(LuauNative.GetField(State, idx, key.Pointer));
     }
 
     public LuaType RawGet(int idx) => (LuaType)LuauNative.RawGet(State, idx);
@@ -494,25 +513,25 @@ public readonly unsafe struct Lua(IntPtr state)
         return (LuaType)LuauNative.RawGetField(State, idx, key.Pointer);
     }
 
-    public void SetTable(int idx) => LuauNative.SetTable(State, idx);
+    public void SetTable(int idx) => ThrowIfRaised(LuauNative.SetTable(State, idx));
 
     public void SetField(int idx, string k)
     {
         using Utf8Buffer key = new(k);
-        LuauNative.SetField(State, idx, key.Pointer);
+        ThrowIfRaised(LuauNative.SetField(State, idx, key.Pointer));
     }
 
-    public void RawSet(int idx) => LuauNative.RawSet(State, idx);
+    public void RawSet(int idx) => ThrowIfRaised(LuauNative.RawSet(State, idx));
 
-    public void RawSetI(int idx, int n) => LuauNative.RawSetI(State, idx, n);
+    public void RawSetI(int idx, int n) => ThrowIfRaised(LuauNative.RawSetI(State, idx, n));
 
     public void RawSetField(int idx, string k)
     {
         using Utf8Buffer key = new(k);
-        LuauNative.RawSetField(State, idx, key.Pointer);
+        ThrowIfRaised(LuauNative.RawSetField(State, idx, key.Pointer));
     }
 
-    public bool Next(int idx) => LuauNative.Next(State, idx) != 0;
+    public bool Next(int idx) => ThrowIfRaised(LuauNative.Next(State, idx)) != 0;
 
     public int RawIter(int idx, int iter) => LuauNative.RawIter(State, idx, iter);
 
@@ -521,13 +540,13 @@ public readonly unsafe struct Lua(IntPtr state)
     public LuaType GetGlobal(string k)
     {
         using Utf8Buffer key = new(k);
-        return (LuaType)LuauNative.GetGlobal(State, key.Pointer);
+        return (LuaType)ThrowIfRaised(LuauNative.GetGlobal(State, key.Pointer));
     }
 
     public void SetGlobal(string k)
     {
         using Utf8Buffer key = new(k);
-        LuauNative.SetGlobal(State, key.Pointer);
+        ThrowIfRaised(LuauNative.SetGlobal(State, key.Pointer));
     }
 
     /// <summary>Sets a field on the table at <paramref name="idx"/> to a host function.</summary>
@@ -555,7 +574,7 @@ public readonly unsafe struct Lua(IntPtr state)
 
     public bool GetMetatable(int idx) => LuauNative.GetMetatable(State, idx) != 0;
 
-    public bool SetMetatable(int idx) => LuauNative.SetMetatable(State, idx) != 0;
+    public bool SetMetatable(int idx) => ThrowIfRaised(LuauNative.SetMetatable(State, idx)) != 0;
 
     public void SetReadOnly(int idx, bool enabled) => LuauNative.SetReadOnly(State, idx, enabled ? 1 : 0);
 
@@ -595,7 +614,16 @@ public readonly unsafe struct Lua(IntPtr state)
 
     public bool IsYieldable => LuauNative.IsYieldable(State) != 0;
 
+    /// <summary>
+    /// Pushes a new thread, which starts with this thread's <see cref="GetThreadData"/>.
+    /// </summary>
     public Lua NewThread() => new(LuauNative.NewThread(State));
+
+    /// <summary>
+    /// Closes this thread, so that nothing can resume it. Only legal for one that is
+    /// suspended, has not started, or has finished.
+    /// </summary>
+    public void ResetThread() => LuauNative.ResetThread(State);
 
     public Lua MainThread => new(LuauNative.MainThread(State));
 

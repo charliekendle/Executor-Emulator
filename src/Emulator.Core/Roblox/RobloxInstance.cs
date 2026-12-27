@@ -18,16 +18,33 @@ public sealed class RobloxInstance
 {
     private readonly List<RobloxInstance> _children = [];
     private RobloxInstance? _parent;
+    private string _name;
 
     public RobloxInstance(string className, string? name = null)
     {
         ClassName = className;
-        Name = name ?? className;
+        _name = name ?? className;
     }
 
     public string ClassName { get; }
 
-    public string Name { get; set; }
+    public string Name
+    {
+        get => _name;
+        set
+        {
+            if (string.Equals(_name, value, StringComparison.Ordinal))
+                return;
+
+            _name = value;
+            RaiseChanged("Name");
+        }
+    }
+
+    /// <summary>
+    /// Whether <see cref="Clone"/> copies this instance. True until something sets it.
+    /// </summary>
+    public bool Archivable => Properties.GetValueOrDefault("Archivable") is not false;
 
     /// <summary>Set for services, which cannot be reparented or destroyed.</summary>
     public bool IsService { get; init; }
@@ -64,6 +81,14 @@ public sealed class RobloxInstance
             if (IsService)
                 throw new InvalidOperationException($"the {ClassName} service cannot be reparented");
 
+            // Destroying an instance locks its Parent, which is what stops a script that
+            // kept a reference from quietly putting it back.
+            if (IsDestroyed)
+            {
+                throw new InvalidOperationException(
+                    $"The Parent property of {Name} is locked, current parent: NULL, new parent {value!.Name}");
+            }
+
             // Reparenting into your own subtree would build a cycle that every tree walk
             // here would then loop on forever.
             for (RobloxInstance? ancestor = value; ancestor is not null; ancestor = ancestor._parent)
@@ -78,10 +103,71 @@ public sealed class RobloxInstance
             _parent = value;
             value?._children.Add(this);
 
+            QueueDescendantEvent("DescendantRemoving", previous, value);
             previous?.Signals.GetValueOrDefault("ChildRemoved")?.Queue(this);
             value?.Signals.GetValueOrDefault("ChildAdded")?.Queue(this);
+            QueueDescendantEvent("DescendantAdded", value, previous);
+
             Signals.GetValueOrDefault("AncestryChanged")?.Queue(this, value);
+
+            foreach (RobloxInstance descendant in GetDescendants())
+                descendant.Signals.GetValueOrDefault("AncestryChanged")?.Queue(this, value);
+
+            RaiseChanged("Parent");
         }
+    }
+
+    /// <summary>
+    /// Queues a descendant event for this instance and everything under it, on each
+    /// instance from <paramref name="from"/> upwards that is not also above
+    /// <paramref name="other"/>.
+    /// </summary>
+    /// <remarks>
+    /// Stopping there is what makes a move within a tree silent at the top of it: an
+    /// ancestor of both parents has neither gained nor lost a descendant.
+    /// </remarks>
+    private void QueueDescendantEvent(string signalName, RobloxInstance? from, RobloxInstance? other)
+    {
+        for (RobloxInstance? ancestor = from;
+             ancestor is not null && !ancestor.IsSelfOrAncestorOf(other);
+             ancestor = ancestor._parent)
+        {
+            if (!ancestor.Signals.TryGetValue(signalName, out RobloxSignal? signal) || signal.ConnectionCount == 0)
+                continue;
+
+            signal.Queue(this);
+
+            foreach (RobloxInstance descendant in GetDescendants())
+                signal.Queue(descendant);
+        }
+    }
+
+    private bool IsSelfOrAncestorOf(RobloxInstance? other)
+    {
+        for (RobloxInstance? current = other; current is not null; current = current._parent)
+        {
+            if (ReferenceEquals(current, this))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Raises <c>Changed</c> and <c>GetPropertyChangedSignal</c> for a property that has
+    /// just taken a new value.
+    /// </summary>
+    public void RaiseChanged(string property)
+    {
+        Signals.GetValueOrDefault("Changed")?.Queue(property);
+        Signals.GetValueOrDefault($"Changed:{property}")?.Queue();
+    }
+
+    /// <summary>Raises <c>AttributeChanged</c> and <c>GetAttributeChangedSignal</c>.</summary>
+    public void RaiseAttributeChanged(string attribute)
+    {
+        Signals.GetValueOrDefault("AttributeChanged")?.Queue(attribute);
+        Signals.GetValueOrDefault($"AttributeChanged:{attribute}")?.Queue();
     }
 
     public RobloxSignal GetOrCreateSignal(string name)
@@ -198,19 +284,25 @@ public sealed class RobloxInstance
         if (IsService)
             throw new InvalidOperationException($"the {ClassName} service cannot be destroyed");
 
-        // Snapshot first: Destroy mutates the child list through the Parent setter.
-        foreach (RobloxInstance child in _children.ToArray())
-            child.Destroy();
+        Signals.GetValueOrDefault("Destroying")?.Queue();
 
+        // In the order Roblox documents: unparent, lock, disconnect, then the children.
+        // Taking the children first would fire ChildRemoved here for each of them, and
+        // leave nothing under this instance for DescendantRemoving to report.
         Parent = null;
         IsDestroyed = true;
 
         foreach (RobloxSignal signal in Signals.Values)
             signal.DisconnectAll();
+
+        // Snapshot first: Destroy mutates the child list through the Parent setter.
+        foreach (RobloxInstance child in _children.ToArray())
+            child.Destroy();
     }
 
     /// <summary>
-    /// Copies this instance and its descendants.
+    /// Copies this instance and its descendants, leaving out any descendant that is not
+    /// <see cref="Archivable"/>. Whether this one is, is for the caller to check.
     /// </summary>
     /// <param name="copyValue">
     /// Applied to every property and attribute value. A value held as a Luau registry
@@ -235,6 +327,9 @@ public sealed class RobloxInstance
 
         foreach (RobloxInstance child in _children)
         {
+            if (!child.Archivable)
+                continue;
+
             RobloxInstance childCopy = child.Clone(copyValue);
             childCopy.Parent = copy;
         }

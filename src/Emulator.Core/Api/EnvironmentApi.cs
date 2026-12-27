@@ -98,6 +98,7 @@ public sealed partial class EnvironmentApi : IApiModule
 
         L.SetGlobalHostFunction("isreadonly", lua =>
         {
+            lua.CheckTable(1);
             lua.PushBoolean(lua.GetReadOnly(1));
             return 1;
         });

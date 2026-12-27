@@ -1,3 +1,5 @@
+using Emulator.Luau;
+
 namespace Emulator.Core.Roblox;
 
 /// <summary>
@@ -31,7 +33,11 @@ public sealed class RobloxSignal(string name)
 
     public sealed class Connection(int handlerRef, bool once, int threadRef)
     {
-        public int HandlerRef { get; } = handlerRef;
+        /// <summary>
+        /// The handler as a registry reference, or -1 once <see cref="Release"/> has given
+        /// it back.
+        /// </summary>
+        public int HandlerRef { get; private set; } = handlerRef;
 
         /// <summary>
         /// The thread that called Connect, held as a registry reference.
@@ -41,7 +47,19 @@ public sealed class RobloxSignal(string name)
         /// recovered afterwards. -1 when the connection was made by the emulator rather
         /// than by a script.
         /// </remarks>
-        public int ThreadRef { get; } = threadRef;
+        public int ThreadRef { get; private set; } = threadRef;
+
+        /// <summary>
+        /// Whether an executor thread made the connection, so that <c>checkcaller</c>
+        /// answers the same inside the handler as it did outside it.
+        /// </summary>
+        public bool OnExecutorThread { get; init; }
+
+        /// <summary>
+        /// What a <c>Wait</c> does with the arguments, given where they are on the stack
+        /// and how many. Null for an ordinary connection, which has a handler instead.
+        /// </summary>
+        public Action<Lua, int, int>? Waiter { get; init; }
 
         public bool Once { get; } = once;
 
@@ -55,17 +73,27 @@ public sealed class RobloxSignal(string name)
         /// to the signal and can be enabled again, it just does not receive events.
         /// </remarks>
         public bool Enabled { get; set; } = true;
+
+        /// <summary>
+        /// Gives back the registry references. Safe to call twice: the slots are reused, so
+        /// a second release would free whatever had taken them since.
+        /// </summary>
+        public void Release(Lua L)
+        {
+            L.Unref(HandlerRef);
+            L.Unref(ThreadRef);
+            HandlerRef = Lua.NoRef;
+            ThreadRef = Lua.NoRef;
+        }
     }
 
-    /// <summary>One queued firing: the handler to call and the arguments to pass.</summary>
-    public sealed record PendingFire(int HandlerRef, IReadOnlyList<object?> Arguments, bool Once);
+    /// <summary>One queued firing: the connection to call and the arguments to pass.</summary>
+    public sealed record PendingFire(Connection Connection, IReadOnlyList<object?> Arguments);
 
-    private readonly Queue<IReadOnlyList<object?>> _pending = new();
+    private List<PendingFire> _pending = [];
 
-    public Connection Connect(int handlerRef, bool once = false, int threadRef = -1)
+    public Connection Connect(Connection connection)
     {
-        var connection = new Connection(handlerRef, once, threadRef);
-
         lock (_gate)
         {
             _connections.Add(connection);
@@ -83,6 +111,10 @@ public sealed class RobloxSignal(string name)
         }
     }
 
+    /// <summary>
+    /// Disconnects everything. Firings already queued are still delivered: they happened
+    /// while the connection was live, and <c>Destroying</c> is always one of them.
+    /// </summary>
     public void DisconnectAll()
     {
         lock (_gate)
@@ -91,7 +123,6 @@ public sealed class RobloxSignal(string name)
                 connection.Connected = false;
 
             _connections.Clear();
-            _pending.Clear();
         }
     }
 
@@ -107,6 +138,11 @@ public sealed class RobloxSignal(string name)
     }
 
     /// <summary>Records a firing to be dispatched later. Does not enter Luau.</summary>
+    /// <remarks>
+    /// Paired with its connections now rather than at dispatch, so a connection receives
+    /// what fired while it was connected and nothing from before or after. One-shot
+    /// connections are removed here for the same reason: this is their one firing.
+    /// </remarks>
     public void Queue(params object?[] arguments)
     {
         lock (_gate)
@@ -114,43 +150,33 @@ public sealed class RobloxSignal(string name)
             if (_connections.Count == 0)
                 return; // nothing is listening; do not accumulate
 
-            _pending.Enqueue(arguments);
+            foreach (Connection connection in _connections.ToArray())
+            {
+                if (!connection.Enabled)
+                    continue;
+
+                _pending.Add(new PendingFire(connection, arguments));
+
+                if (connection.Once)
+                {
+                    connection.Connected = false;
+                    _connections.Remove(connection);
+                }
+            }
         }
 
         Queued?.Invoke(this);
     }
 
-    /// <summary>
-    /// Takes everything queued and pairs it with the handlers that should receive it.
-    /// One-shot connections are removed as they are taken.
-    /// </summary>
+    /// <summary>Takes everything queued since the last call.</summary>
     public List<PendingFire> TakePending()
     {
-        var result = new List<PendingFire>();
-
         lock (_gate)
         {
-            while (_pending.Count > 0)
-            {
-                IReadOnlyList<object?> arguments = _pending.Dequeue();
-
-                foreach (Connection connection in _connections.ToArray())
-                {
-                    if (!connection.Connected || !connection.Enabled)
-                        continue;
-
-                    result.Add(new PendingFire(connection.HandlerRef, arguments, connection.Once));
-
-                    if (connection.Once)
-                    {
-                        connection.Connected = false;
-                        _connections.Remove(connection);
-                    }
-                }
-            }
+            List<PendingFire> taken = _pending;
+            _pending = [];
+            return taken;
         }
-
-        return result;
     }
 
     public IReadOnlyList<Connection> Snapshot()

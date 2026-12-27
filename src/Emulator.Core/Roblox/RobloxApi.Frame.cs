@@ -1,3 +1,4 @@
+using Emulator.Core.Api;
 using Emulator.Luau;
 
 namespace Emulator.Core.Roblox;
@@ -75,9 +76,24 @@ public sealed partial class RobloxApi
     private bool _frameClockAnchored;
 
     /// <summary>One <c>BindToRenderStep</c>.</summary>
-    private sealed record RenderStepBinding(string Name, int Priority, int HandlerRef);
+    private sealed record RenderStepBinding(string Name, int Priority, int HandlerRef, bool OnExecutorThread);
 
     private readonly List<RenderStepBinding> _renderStepBindings = [];
+
+    /// <summary>Whether anything a script supplied runs on each frame.</summary>
+    private bool HasFrameListeners
+    {
+        get
+        {
+            RobloxInstance runService = DataModel.FindFirstChildOfClass("RunService")!;
+
+            return _renderStepBindings.Count > 0 ||
+                FrameSignalNames.Any(name =>
+                    runService.Signals.GetValueOrDefault(name) is { ConnectionCount: > 0 });
+        }
+    }
+
+    private static readonly string[] FrameSignalNames = ["RenderStepped", "Stepped", "Heartbeat"];
 
     /// <summary>Re-anchors the frame clock, called at the start of every run.</summary>
     private void ResetFrameClock() => _frameClockAnchored = false;
@@ -186,23 +202,11 @@ public sealed partial class RobloxApi
 
             int baseTop = L.Top;
 
-            try
-            {
-                if (L.GetRef(binding.HandlerRef) != LuaType.Function)
-                    continue;
+            L.PushNumber(delta);
+            _bridge.StartCallback(
+                L, binding.HandlerRef, binding.OnExecutorThread, L.Top, 1, $"render step '{binding.Name}'");
 
-                L.PushNumber(delta);
-
-                if (L.PCall(1, 0) != LuaStatus.Ok)
-                {
-                    string error = L.ToStringValue(-1) ?? "unknown error";
-                    _context.Console.Error($"render step '{binding.Name}' failed: {error}");
-                }
-            }
-            finally
-            {
-                L.Top = baseTop;
-            }
+            L.Top = baseTop;
         }
     }
 
@@ -246,7 +250,8 @@ public sealed partial class RobloxApi
             // to go back - it is the last thing keeping that handler alive.
             RemoveRenderStepBinding(lua, name);
 
-            _renderStepBindings.Add(new RenderStepBinding(name, priority, handlerRef));
+            _renderStepBindings.Add(new RenderStepBinding(
+                name, priority, handlerRef, ThreadTagger.IsExecutorThread(lua)));
             return 0;
         });
 

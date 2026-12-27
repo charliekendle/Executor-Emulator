@@ -106,6 +106,20 @@ public sealed class ExecutorContext(
     /// </remarks>
     public Action<Lua, int, int>? DeferCall { get; set; }
 
+    /// <summary>
+    /// Blocks the running script, letting frames and scheduled work run, until the
+    /// function returns true. Returns null, or the message to raise if the run was stopped
+    /// or timed out first. Set by the task module, for the same reason as
+    /// <see cref="DeferCall"/>.
+    /// </summary>
+    public Func<Lua, Func<bool>, string?>? BlockUntil { get; set; }
+
+    /// <summary>
+    /// Whether anything queued by <c>task.defer</c> or <c>task.delay</c> could still run
+    /// while the caller blocks. Set by the task module.
+    /// </summary>
+    public Func<bool>? HasRunnableTasks { get; set; }
+
     /// <summary>Scripts queued by queue_on_teleport, awaiting the next place change.</summary>
     public IReadOnlyList<string> TeleportQueue => _teleportQueue;
 

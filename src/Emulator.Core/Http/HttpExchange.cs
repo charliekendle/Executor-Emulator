@@ -11,6 +11,19 @@ public enum HttpApiSource
     HttpRequest,
     SynRequest,
     HttpService,
+
+    /// <summary>
+    /// The emulator's own request, not a script's: the place lookup behind the Resolve
+    /// button and the icon fetch that follows it.
+    /// </summary>
+    /// <remarks>
+    /// Separate from the script sources for two reasons. It labels the request honestly in
+    /// the Inspector - these were previously filed as <c>HttpGet</c>, which reads as a
+    /// script having called <c>httpget</c>. And it is what lets
+    /// <see cref="HttpInterceptor"/> skip the per-host prompt for Roblox's own hosts: the
+    /// user pressing Resolve is already the decision the prompt would be asking for.
+    /// </remarks>
+    Emulator,
 }
 
 public enum HttpExchangeState

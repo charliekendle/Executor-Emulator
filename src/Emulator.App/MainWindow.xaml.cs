@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using System.Xml;
 using Emulator.Core;
@@ -30,6 +31,9 @@ public partial class MainWindow : Window
     private HttpInterceptor _http = null!;
     private ScriptHost _host = null!;
     private PlaceLookup _placeLookup = null!;
+    private ExecutorList _executorList = null!;
+    private IReadOnlyList<ExecutorList.Executor> _executors = [];
+    private bool _fetchingExecutorNames;
 
     private readonly ObservableCollection<ConsoleRow> _consoleRows = [];
     private readonly ObservableCollection<HttpRow> _httpRows = [];
@@ -95,6 +99,7 @@ public partial class MainWindow : Window
         _http.ExchangeCompleted += OnExchangeCompleted;
 
         _placeLookup = new PlaceLookup(_http);
+        _executorList = new ExecutorList(_http);
 
         _host = new ScriptHost(_settings, _workspace, _console, _http, _identity);
         _host.RunStarted += () => Dispatcher.Invoke(() => SetRunning(true));
@@ -605,6 +610,7 @@ public partial class MainWindow : Window
     private void UpdateHttpNotice()
     {
         HttpNotice.Visibility = _settings.AllowHttp ? Visibility.Collapsed : Visibility.Visible;
+        UpdateHttpStatePill();
     }
 
     // ================================================ place identity
@@ -623,21 +629,22 @@ public partial class MainWindow : Window
     private void ApplyPlaceId()
     {
         string text = PlaceIdBox.Text.Trim();
+        bool isNewPlace = false;
 
         if (text.Length == 0)
         {
-            _identity.PlaceId = 0;
+            if (_identity.ChangePlace(0))
+                ClearPlaceIcon();
         }
         else if (long.TryParse(text, out long placeId) && placeId >= 0)
         {
-            if (placeId != _identity.PlaceId)
+            if (_identity.ChangePlace(placeId))
             {
-                _identity.PlaceId = placeId;
+                // The icon belongs to the place that was resolved, not to the number in
+                // the box. Leaving it up would label the new id with the old place.
+                ClearPlaceIcon();
 
-                // A different place means a different server; issue a fresh JobId so a
-                // script fingerprinting the server sees a change.
-                _identity.NewJobId();
-                _identity.Resolved = false;
+                isNewPlace = placeId > 0;
             }
         }
         else
@@ -651,9 +658,16 @@ public partial class MainWindow : Window
         _store.SaveSettings(_settings, _identity);
         UpdatePlaceSummary();
         LoadSettingsIntoUi();
+
+        // Typing an id is the request; pressing Resolve afterwards was a second way of
+        // saying the same thing. Only on a genuinely new id, so re-committing the box -
+        // which LostFocus does every time the field is clicked away from - does not
+        // re-fetch what is already resolved.
+        if (isNewPlace && _settings.AllowHttp)
+            _ = ResolvePlaceAsync();
     }
 
-    private async void OnResolvePlace(object sender, RoutedEventArgs e)
+    private void OnResolvePlace(object sender, RoutedEventArgs e)
     {
         ApplyPlaceId();
 
@@ -672,18 +686,53 @@ public partial class MainWindow : Window
             return;
         }
 
+        _ = ResolvePlaceAsync();
+    }
+
+    /// <summary>
+    /// Looks the current place id up and shows what came back.
+    /// </summary>
+    /// <remarks>
+    /// Shared by the Resolve button and by committing a new id in the box. The button's
+    /// handler keeps the two message boxes - an empty id and HTTP being off are worth
+    /// saying when someone pressed a button and nothing happened. The automatic path has
+    /// neither: a dialog every time a field loses focus would be unusable, so it simply
+    /// does not resolve, and the button is still there to say why.
+    /// <para>
+    /// Re-entrancy is held off by the button's own enabled state rather than a second
+    /// flag, since both callers go through here and neither can start while it is down. An
+    /// id entered meanwhile is not lost: the lookup in progress discards its answer, and the
+    /// loop asks again for the id that is there now.
+    /// </para>
+    /// </remarks>
+    private async Task ResolvePlaceAsync()
+    {
+        if (!ResolveButton.IsEnabled)
+            return;
+
         ResolveButton.IsEnabled = false;
-        PlaceSummary.Text = "resolving…";
+        PlaceChipDetail.Text = "resolving…";
+
+        byte[]? icon = null;
 
         try
         {
-            PlaceLookup.LookupResult result = await _placeLookup.ResolveAsync(_identity);
+            PlaceLookup.LookupResult result;
+            long placeId;
+
+            do
+            {
+                placeId = _identity.PlaceId;
+                result = await _placeLookup.ResolveAsync(_identity);
+            }
+            while (_identity.PlaceId != placeId && _identity.PlaceId > 0 && _settings.AllowHttp);
 
             if (result.Success)
                 _console.Info(result.Message);
             else
                 _console.Warning(result.Message);
 
+            icon = result.Icon;
             _store.SaveSettings(_settings, _identity);
         }
         finally
@@ -691,13 +740,106 @@ public partial class MainWindow : Window
             ResolveButton.IsEnabled = true;
             UpdatePlaceSummary();
             LoadSettingsIntoUi();
+            ShowPlaceIcon(icon);
         }
     }
 
+    /// <summary>
+    /// Fills the place chip: name on top, ids beneath, a tick when the details came from
+    /// Roblox rather than from the box.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="GameIdentity.Describe"/> is still the one sentence that says all of it,
+    /// and it is what the chip's tooltip carries; the chip splits it only because two
+    /// short lines read faster in a toolbar than one long one.
+    /// </remarks>
     private void UpdatePlaceSummary()
     {
-        PlaceSummary.Text = _identity.Describe();
+        if (_identity.PlaceId == 0)
+        {
+            PlaceChipName.Text = "No place set";
+            PlaceChipName.Foreground = (Brush)FindResource("Muted");
+            PlaceChipDetail.Text = "scripts read PlaceId 0";
+            PlaceResolvedTick.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            PlaceChipName.Text = _identity.Resolved ? _identity.PlaceName : "Unresolved place";
+            PlaceChipName.Foreground = (Brush)FindResource(_identity.Resolved ? "Foreground" : "Muted");
+
+            PlaceChipDetail.Text = _identity.GameId != 0
+                ? $"{_identity.PlaceId} · universe {_identity.GameId}"
+                : _identity.PlaceId.ToString();
+
+            PlaceResolvedTick.Visibility = _identity.Resolved ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        PlaceChip.ToolTip = _identity.Describe();
         JobIdLabel.Text = _identity.JobId;
+    }
+
+    /// <summary>The toolbar's HTTP state pill, kept in step with the master switch.</summary>
+    private void UpdateHttpStatePill()
+    {
+        bool on = _settings.AllowHttp;
+
+        HttpStateDot.Fill = (Brush)FindResource(on ? "SuccessBrush" : "Muted");
+        HttpStateText.Text = on ? "HTTP on" : "HTTP off";
+        HttpStatePill.ToolTip = on
+            ? "Outbound HTTP is enabled. Every request still appears in the HTTP Inspector."
+            : "Outbound HTTP is disabled. Scripts calling HttpGet or request will fail.";
+    }
+
+    /// <summary>
+    /// Shows the place's icon beside the summary, or leaves the frame collapsed.
+    /// </summary>
+    /// <remarks>
+    /// <c>OnLoad</c> is set to <c>OnDemand</c> and the stream is copied into the bitmap
+    /// before the image is frozen, so nothing holds the stream after this returns. Frozen
+    /// because the bitmap outlives the call and WPF will not share an unfrozen one across
+    /// a later render pass without complaint.
+    /// <para>
+    /// A decode failure is swallowed to a cleared frame rather than a dialog: the icon is
+    /// decoration on an identity that already resolved, and a message box over a bad PNG
+    /// would interrupt work that succeeded.
+    /// </para>
+    /// </remarks>
+    private void ShowPlaceIcon(byte[]? png)
+    {
+        if (png is null || png.Length == 0)
+        {
+            ClearPlaceIcon();
+            return;
+        }
+
+        try
+        {
+            using var stream = new MemoryStream(png);
+
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = stream;
+            bitmap.EndInit();
+            bitmap.Freeze();
+
+            PlaceIcon.Source = bitmap;
+            PlaceIconFrame.ToolTip = _identity.IconUrl;
+            PlaceIconFrame.Visibility = Visibility.Visible;
+        }
+        catch (NotSupportedException)
+        {
+            // Not an image WPF can decode.
+            ClearPlaceIcon();
+        }
+    }
+
+    private void ClearPlaceIcon()
+    {
+        PlaceIcon.Source = null;
+        PlaceIconFrame.ToolTip = null;
+        PlaceIconFrame.Visibility = Visibility.Collapsed;
+        _identity.IconUrl = "";
     }
 
     private void OnNewJobId(object sender, RoutedEventArgs e)
@@ -712,14 +854,22 @@ public partial class MainWindow : Window
         if (_suppressSettingsEvents)
             return;
 
-        if (long.TryParse(SettingsPlaceIdBox.Text.Trim(), out long placeId) && placeId >= 0)
-            _identity.PlaceId = placeId;
+        if (long.TryParse(SettingsPlaceIdBox.Text.Trim(), out long placeId) &&
+            placeId >= 0 &&
+            _identity.ChangePlace(placeId))
+        {
+            // The boxes below still show the old place's universe and name, so reading them
+            // now would put back what the change just cleared.
+            ClearPlaceIcon();
+        }
+        else
+        {
+            if (long.TryParse(GameIdBox.Text.Trim(), out long gameId) && gameId >= 0)
+                _identity.GameId = gameId;
 
-        if (long.TryParse(GameIdBox.Text.Trim(), out long gameId) && gameId >= 0)
-            _identity.GameId = gameId;
-
-        if (PlaceNameBox.Text.Trim() is { Length: > 0 } placeName)
-            _identity.PlaceName = placeName;
+            if (PlaceNameBox.Text.Trim() is { Length: > 0 } placeName)
+                _identity.PlaceName = placeName;
+        }
 
         if (LocalUserNameBox.Text.Trim() is { Length: > 0 } userName)
             _identity.LocalUserName = userName;
@@ -754,7 +904,11 @@ public partial class MainWindow : Window
             HttpTimeoutBox.Text = _settings.HttpTimeout.TotalSeconds.ToString("F0");
             MaxResponseBox.Text = (_settings.MaxResponseBytes / (1024 * 1024)).ToString();
             ScriptTimeoutBox.Text = _settings.ScriptTimeout.TotalSeconds.ToString("F0");
-            ExecutorNameBox.Text = _settings.ExecutorName;
+            if (!ExecutorNameBox.Items.Contains(_settings.ExecutorName))
+                ExecutorNameBox.ItemsSource = ExecutorList.Choices(_settings.ExecutorName, _executors);
+
+            ExecutorNameBox.SelectedItem = _settings.ExecutorName;
+            ExecutorVersionLabel.Text = $"version {_settings.ExecutorVersion}";
 
             PlaceIdBox.Text = _identity.PlaceId == 0 ? "" : _identity.PlaceId.ToString();
             SettingsPlaceIdBox.Text = _identity.PlaceId.ToString();
@@ -794,11 +948,59 @@ public partial class MainWindow : Window
         if (double.TryParse(ScriptTimeoutBox.Text, out double scriptTimeout) && scriptTimeout > 0)
             _settings.ScriptTimeout = TimeSpan.FromSeconds(scriptTimeout);
 
-        if (ExecutorNameBox.Text.Trim() is { Length: > 0 } executorName)
+        if (ExecutorNameBox.SelectedItem is string executorName && executorName != _settings.ExecutorName)
+        {
             _settings.ExecutorName = executorName;
+            _settings.ExecutorVersion = ExecutorList.VersionOf(executorName, _executors);
+        }
 
         _store.SaveSettings(_settings, _identity);
         UpdateHttpNotice();
+        LoadSettingsIntoUi();
+    }
+
+    /// <summary>
+    /// Fetches the executor names the first time the list is opened, and again on a later
+    /// opening if that failed.
+    /// </summary>
+    private async void OnExecutorNamesOpened(object? sender, EventArgs e)
+    {
+        if (_executors.Count > 0 || _fetchingExecutorNames)
+            return;
+
+        if (!_settings.AllowHttp)
+        {
+            ExecutorNamesNote.Text = "Turn on outbound HTTP above to load the names from ScriptBlox.";
+            return;
+        }
+
+        _fetchingExecutorNames = true;
+        ExecutorNamesNote.Text = "Loading names from ScriptBlox…";
+
+        ExecutorList.FetchResult result = await _executorList.FetchAsync();
+
+        _fetchingExecutorNames = false;
+
+        if (result.Error is not null)
+        {
+            ExecutorNamesNote.Text = $"Could not load the names: {result.Error}. Open the list again to retry.";
+            return;
+        }
+
+        _executors = result.Executors;
+        ExecutorNamesNote.Text = $"{_executors.Count} names from ScriptBlox.";
+
+        _suppressSettingsEvents = true;
+        ExecutorNameBox.ItemsSource = ExecutorList.Choices(_settings.ExecutorName, _executors);
+        _suppressSettingsEvents = false;
+
+        // Also catches up a name picked in an earlier session, whose version has moved on.
+        if (_executors.Any(executor => executor.Name == _settings.ExecutorName))
+        {
+            _settings.ExecutorVersion = ExecutorList.VersionOf(_settings.ExecutorName, _executors);
+            _store.SaveSettings(_settings, _identity);
+        }
+
         LoadSettingsIntoUi();
     }
 
@@ -987,11 +1189,35 @@ public partial class MainWindow : Window
 
     // ==================================================== view rows
 
-    /// <summary>One console line, with the colour its severity implies.</summary>
+    /// <summary>One console line, in the four columns the row template draws.</summary>
+    /// <remarks>
+    /// Severity is carried three ways on purpose: a coloured gutter bar, a word, and the
+    /// text colour. Colour alone is the one that fails - for a colour-blind reader, and in
+    /// a screenshot pasted into an issue - and severity is the thing this console exists to
+    /// report, so it should not rest on hue.
+    /// <para>
+    /// <see cref="Display"/> is the whole line as one string and is what Copy puts on the
+    /// clipboard, so copied output keeps its timestamp and its tag whatever the row looks
+    /// like.
+    /// </para>
+    /// </remarks>
     private sealed class ConsoleRow(ConsoleEntry entry, FrameworkElement resources)
     {
         public string Display { get; } =
             $"{entry.Timestamp:HH:mm:ss.fff}  {Prefix(entry.Severity)}{entry.Text}";
+
+        public string Time { get; } = entry.Timestamp.ToString("HH:mm:ss");
+
+        public string Tag { get; } = entry.Severity switch
+        {
+            ConsoleSeverity.Warning => "WARN",
+            ConsoleSeverity.Error => "ERROR",
+            ConsoleSeverity.Security => "SECURITY",
+            ConsoleSeverity.Info => "EMULATOR",
+            _ => "",
+        };
+
+        public string Text { get; } = entry.Text;
 
         public Brush Brush { get; } = (Brush)resources.FindResource(entry.Severity switch
         {
@@ -1000,6 +1226,19 @@ public partial class MainWindow : Window
             ConsoleSeverity.Security => "SecurityBrush",
             ConsoleSeverity.Info => "InfoBrush",
             _ => "Foreground",
+        });
+
+        /// <summary>
+        /// The gutter bar. Plain output gets the border colour rather than nothing, so
+        /// every row has a left edge and the column of bars stays straight.
+        /// </summary>
+        public Brush MarkBrush { get; } = (Brush)resources.FindResource(entry.Severity switch
+        {
+            ConsoleSeverity.Warning => "WarningBrush",
+            ConsoleSeverity.Error => "ErrorBrush",
+            ConsoleSeverity.Security => "SecurityBrush",
+            ConsoleSeverity.Info => "InfoBrush",
+            _ => "BorderBrushColor",
         });
 
         private static string Prefix(ConsoleSeverity severity) => severity switch

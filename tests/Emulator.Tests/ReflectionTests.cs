@@ -345,9 +345,9 @@ public sealed class ReflectionTests(EmulatorFixture fixture) : IClassFixture<Emu
     [Fact]
     public void AFontsBoldFlagFollowsItsWeight()
     {
-        // Roblox pairs Bold with Enum.FontWeight.Bold, which is 700, and documents no
-        // threshold; everything from Bold upwards reads as bold.
-        Assert.Equal("false false true true", fixture.Single("""
+        // "Becomes true if the weight is Enum.FontWeight.SemiBold or thicker." This expected
+        // Bold as the threshold until the datatype audit read the Weight property's text.
+        Assert.Equal("false true true true", fixture.Single("""
             local function bold(weight) return Font.new("rbxasset://x.json", weight).Bold end
             print(bold(Enum.FontWeight.Regular), bold(Enum.FontWeight.SemiBold),
                   bold(Enum.FontWeight.Bold), bold(Enum.FontWeight.Heavy))
@@ -453,8 +453,8 @@ public sealed class ReflectionTests(EmulatorFixture fixture) : IClassFixture<Emu
     [Fact]
     public void PhysicalPropertiesAndFontRefuseTheConstructorsTheyCannotAnswer()
     {
-        // Both need a Roblox table the reflection database does not carry: the material
-        // physics figures, and the Enum.Font to family map. Neither invents one.
+        // The material physics figures are published nowhere this emulator reads, and
+        // Roblox's Enum.Font table leaves Arial out. Neither invents an answer.
         Assert.Equal("false true false true", fixture.Single("""
             local okMaterial, materialErr = pcall(PhysicalProperties.new, Enum.Material.Plastic)
             local okFont, fontErr = pcall(Font.fromEnum, Enum.Font.Arial)

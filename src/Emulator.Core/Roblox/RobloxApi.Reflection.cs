@@ -147,7 +147,7 @@ public sealed partial class RobloxApi
 
         // Stored under the canonical name, so a write through size_xml is visible as Size
         // and the other way round - which is the whole point of an alias.
-        _bridge.StoreValue(L, instance.Properties, property.CanonicalName, 3);
+        WriteProperty(L, instance, property.CanonicalName, 3);
 
         L.PushBoolean(property.IsHidden);
         return 1;
@@ -293,6 +293,11 @@ public sealed partial class RobloxApi
 
         if (fallback is null)
         {
+            // BasePart.BrickColor is a second view of Color, which is why the database
+            // records it as migrating there and gives it no default of its own.
+            if (property is { Owner: "BasePart", DataType: "BrickColor" })
+                return PushNearestBrickColor(L, instance);
+
             // Some canonical properties genuinely have no recorded default - Name and
             // Position among them, because Studio does not serialise them from a bare
             // instance. nil is the honest answer rather than a made-up zero.
@@ -301,6 +306,28 @@ public sealed partial class RobloxApi
         }
 
         return PushEncodedValue(L, fallback.Value, property);
+    }
+
+    /// <summary>Pushes the BrickColor closest to a part's current Color.</summary>
+    private string? PushNearestBrickColor(Lua L, RobloxInstance part)
+    {
+        if (!PushConstructor(L, "BrickColor", "new"))
+            return "the BrickColor global has been replaced, so it cannot be built from Color";
+
+        PropertyDescriptor color = RobloxReflection.FindProperty(part.ClassName, "Color")!;
+
+        if (PushPropertyValue(L, part, color) is { } failure)
+        {
+            L.Pop();
+            return failure;
+        }
+
+        if (L.PCall(1, 1) == LuaStatus.Ok)
+            return null;
+
+        string error = L.ToStringValue(-1) ?? "unknown error";
+        L.Pop();
+        return $"it could not be built from Color: {error}";
     }
 
     /// <summary>
@@ -342,10 +369,24 @@ public sealed partial class RobloxApi
                 return null;
 
             case "Content":
-                // Either "None" or {"Uri": "rbxasset://..."}.
+                // Either "None" or {"Uri": "rbxasset://..."}. Content.fromUri answers
+                // Content.none for an empty string.
+                if (!PushConstructor(L, "Content", "fromUri"))
+                {
+                    L.PushNil();
+                    return null;
+                }
+
                 L.PushString(value.ValueKind == JsonValueKind.Object
                     ? value.GetProperty("Uri").GetString() ?? ""
                     : "");
+
+                if (L.PCall(1, 1) != LuaStatus.Ok)
+                {
+                    L.Pop();
+                    L.PushNil();
+                }
+
                 return null;
 
             case "ContentId" or "NetAssetRef":
@@ -382,7 +423,7 @@ public sealed partial class RobloxApi
                 return null;
 
             case "BrickColor":
-                L.PushNumber(value.GetInt64());
+                CallConstructor(L, "BrickColor", "new", [value.GetInt64()]);
                 return null;
 
             case "UDim2":

@@ -67,6 +67,21 @@ LH_API void LH_CALL lh_pushhostfunction(lua_State* L, int32_t id, const char* de
 // from here would dominate run time, so it only reads a plain struct.
 // ---------------------------------------------------------------------------
 
+LH_API int32_t LH_CALL lh_control_poll(lh_Control* c)
+{
+    if (!c)
+        return LH_CONTROL_RUNNING;
+
+    if (c->cancel)
+        return LH_CONTROL_CANCELLED;
+
+    double deadline = c->deadline;
+    if (deadline > 0 && lua_clock() > deadline)
+        c->timedOut = 1;
+
+    return c->timedOut ? LH_CONTROL_TIMED_OUT : LH_CONTROL_RUNNING;
+}
+
 static void lh_interrupt(lua_State* L, int gc)
 {
     if (gc >= 0)
@@ -76,19 +91,26 @@ static void lh_interrupt(lua_State* L, int gc)
     if (!c)
         return;
 
-    if (c->cancel)
-    {
-        lua_callbacks(L)->interrupt = NULL;
+    // The interrupt stays armed after raising. A script can catch this error with
+    // pcall, and disarming here would leave everything it did next - the rest of the
+    // loop around that pcall, or work it had deferred - with nothing able to stop it.
+    // Raising again at every safepoint is what gets out past a script that keeps
+    // catching: the loop's own back edge is not inside the pcall.
+    int32_t state = lh_control_poll(c);
+    if (state == LH_CONTROL_CANCELLED)
         luaL_errorL(L, "%s", "execution stopped");
-    }
 
-    double deadline = c->deadline;
-    if (deadline > 0 && lua_clock() > deadline)
-    {
-        c->timedOut = 1;
-        lua_callbacks(L)->interrupt = NULL;
+    if (state == LH_CONTROL_TIMED_OUT)
         luaL_errorL(L, "%s", "execution timed out");
-    }
+}
+
+/// A thread belongs to whoever created it, so it starts with its creator's tag.
+/// Without this a coroutine an executor script makes answers checkcaller() as though
+/// the emulated engine had started it.
+static void lh_userthread(lua_State* parent, lua_State* L)
+{
+    if (parent)
+        lua_setthreaddata(L, lua_getthreaddata(parent));
 }
 
 LH_API lh_Control* LH_CALL lh_control_create(void)
@@ -124,16 +146,12 @@ LH_API void LH_CALL lh_control_set_timeout(lh_Control* c, double seconds)
         c->deadline = seconds > 0 ? lua_clock() + seconds : 0;
 }
 
-LH_API int32_t LH_CALL lh_control_timed_out(lh_Control* c)
-{
-    return c ? c->timedOut : 0;
-}
-
 LH_API void LH_CALL lh_attach_control(lua_State* L, lh_Control* c)
 {
     lua_Callbacks* cb = lua_callbacks(L);
     cb->userdata = c;
     cb->interrupt = c ? lh_interrupt : NULL;
+    cb->userthread = c ? lh_userthread : NULL;
 }
 
 // ---------------------------------------------------------------- library info
@@ -269,6 +287,108 @@ LH_API int32_t LH_CALL lh_isyieldable(lua_State* L)
     return lua_isyieldable(L);
 }
 
+// ---------------------------------------------------------------------------
+// protected operations
+//
+// Everything below can run a metamethod or raise on its own account - a readonly
+// table, a bad key - and every one of them is called from managed code. An error
+// raised here would unwind through that managed frame, so each runs under lua_pcall
+// and reports LH_RAISED with the error object on top of the stack. The managed side
+// turns that into an exception, which the dispatcher turns back into the same error.
+//
+// The common case is a plain table with no metatable, which cannot raise. It is
+// tested for and served directly, because a protected call allocates a closure.
+// ---------------------------------------------------------------------------
+
+static bool lh_has_metatable(lua_State* L, int idx)
+{
+    if (!lua_getmetatable(L, idx))
+        return false;
+
+    lua_pop(L, 1);
+    return true;
+}
+
+static bool lh_plain_table(lua_State* L, int idx)
+{
+    return lua_type(L, idx) == LUA_TTABLE && !lh_has_metatable(L, idx);
+}
+
+static bool lh_plain_writable(lua_State* L, int idx)
+{
+    return lh_plain_table(L, idx) && !lua_getreadonly(L, idx);
+}
+
+static bool lh_valid_key(lua_State* L, int idx)
+{
+    if (lua_isnoneornil(L, idx))
+        return false;
+
+    if (lua_type(L, idx) != LUA_TNUMBER)
+        return true;
+
+    double n = lua_tonumber(L, idx);
+    return n == n;
+}
+
+static int lh_do_tostring(lua_State* L)
+{
+    luaL_tolstring(L, 1, NULL);
+    return 1;
+}
+
+static int lh_do_gettable(lua_State* L)
+{
+    lua_gettable(L, 1);
+    return 1;
+}
+
+static int lh_do_settable(lua_State* L)
+{
+    lua_settable(L, 1);
+    return 0;
+}
+
+static int lh_do_rawset(lua_State* L)
+{
+    lua_rawset(L, 1);
+    return 0;
+}
+
+static int lh_do_setmetatable(lua_State* L)
+{
+    lua_setmetatable(L, 1);
+    return 0;
+}
+
+static int lh_do_equal(lua_State* L)
+{
+    lua_pushboolean(L, lua_equal(L, 1, 2));
+    return 1;
+}
+
+static int lh_do_next(lua_State* L)
+{
+    return lua_next(L, 1) ? 2 : 0;
+}
+
+/// Calls fn protected with the value at idx, then the top `moved` values, which are
+/// consumed whether or not it raises. False means the error object is on top.
+static bool lh_protect(lua_State* L, lua_CFunction fn, int idx, int moved, int nresults)
+{
+    idx = lua_absindex(L, idx);
+    lua_rawcheckstack(L, 3);
+
+    int first = lua_gettop(L) - moved + 1;
+
+    lua_pushcfunction(L, fn, NULL);
+    lua_insert(L, first);
+    lua_pushvalue(L, idx);
+    lua_insert(L, first + 1);
+
+    return lua_pcall(L, moved + 1, nresults, 0) == LUA_OK;
+}
+
 // --------------------------------------------------------------------- stack
 
 LH_API int32_t LH_CALL lh_absindex(lua_State* L, int32_t idx)
@@ -370,7 +490,21 @@ LH_API int32_t LH_CALL lh_isuserdata(lua_State* L, int32_t idx)
 
 LH_API int32_t LH_CALL lh_equal(lua_State* L, int32_t a, int32_t b)
 {
-    return lua_equal(L, a, b);
+    a = lua_absindex(L, a);
+    b = lua_absindex(L, b);
+
+    if (lua_isnone(L, a) || lua_isnone(L, b))
+        return 0;
+
+    lua_rawcheckstack(L, 1);
+    lua_pushvalue(L, b);
+
+    if (!lh_protect(L, lh_do_equal, a, 1, 1))
+        return LH_RAISED;
+
+    int32_t equal = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    return equal;
 }
 
 LH_API int32_t LH_CALL lh_rawequal(lua_State* L, int32_t a, int32_t b)
@@ -462,7 +596,13 @@ LH_API int32_t LH_CALL lh_userdatatag(lua_State* L, int32_t idx)
 
 LH_API const char* LH_CALL lh_tostringmeta(lua_State* L, int32_t idx, size_t* len)
 {
-    return luaL_tolstring(L, idx, len);
+    if (!lh_has_metatable(L, idx))
+        return luaL_tolstring(L, idx, len);
+
+    if (!lh_protect(L, lh_do_tostring, idx, 0, 1))
+        return NULL;
+
+    return lua_tolstring(L, -1, len);
 }
 
 // ------------------------------------------------------------------- writing
@@ -540,12 +680,20 @@ LH_API void LH_CALL lh_createtable(lua_State* L, int32_t narr, int32_t nrec)
 
 LH_API int32_t LH_CALL lh_gettable(lua_State* L, int32_t idx)
 {
-    return lua_gettable(L, idx);
+    if (lh_plain_table(L, idx))
+        return lua_gettable(L, idx);
+
+    return lh_protect(L, lh_do_gettable, idx, 1, 1) ? lua_type(L, -1) : LH_RAISED;
 }
 
 LH_API int32_t LH_CALL lh_getfield(lua_State* L, int32_t idx, const char* k)
 {
-    return lua_getfield(L, idx, k);
+    if (lh_plain_table(L, idx))
+        return lua_getfield(L, idx, k);
+
+    idx = lua_absindex(L, idx);
+    lua_pushstring(L, k);
+    return lh_gettable(L, idx);
 }
 
 LH_API int32_t LH_CALL lh_rawget(lua_State* L, int32_t idx)
@@ -563,34 +711,78 @@ LH_API int32_t LH_CALL lh_rawgetfield(lua_State* L, int32_t idx, const char* k)
     return lua_rawgetfield(L, idx, k);
 }
 
-LH_API void LH_CALL lh_settable(lua_State* L, int32_t idx)
+LH_API int32_t LH_CALL lh_settable(lua_State* L, int32_t idx)
 {
-    lua_settable(L, idx);
+    if (lh_plain_writable(L, idx) && lh_valid_key(L, -2))
+    {
+        lua_settable(L, idx);
+        return 0;
+    }
+
+    return lh_protect(L, lh_do_settable, idx, 2, 0) ? 0 : LH_RAISED;
 }
 
-LH_API void LH_CALL lh_setfield(lua_State* L, int32_t idx, const char* k)
+LH_API int32_t LH_CALL lh_setfield(lua_State* L, int32_t idx, const char* k)
 {
-    lua_setfield(L, idx, k);
+    if (lh_plain_writable(L, idx))
+    {
+        lua_setfield(L, idx, k);
+        return 0;
+    }
+
+    idx = lua_absindex(L, idx);
+    lua_pushstring(L, k);
+    lua_insert(L, -2);
+    return lh_settable(L, idx);
 }
 
-LH_API void LH_CALL lh_rawset(lua_State* L, int32_t idx)
+LH_API int32_t LH_CALL lh_rawset(lua_State* L, int32_t idx)
 {
-    lua_rawset(L, idx);
+    if (!lua_getreadonly(L, idx) && lh_valid_key(L, -2))
+    {
+        lua_rawset(L, idx);
+        return 0;
+    }
+
+    return lh_protect(L, lh_do_rawset, idx, 2, 0) ? 0 : LH_RAISED;
 }
 
-LH_API void LH_CALL lh_rawseti(lua_State* L, int32_t idx, int32_t n)
+LH_API int32_t LH_CALL lh_rawseti(lua_State* L, int32_t idx, int32_t n)
 {
-    lua_rawseti(L, idx, n);
+    if (!lua_getreadonly(L, idx))
+    {
+        lua_rawseti(L, idx, n);
+        return 0;
+    }
+
+    idx = lua_absindex(L, idx);
+    lua_pushinteger(L, n);
+    lua_insert(L, -2);
+    return lh_rawset(L, idx);
 }
 
-LH_API void LH_CALL lh_rawsetfield(lua_State* L, int32_t idx, const char* k)
+LH_API int32_t LH_CALL lh_rawsetfield(lua_State* L, int32_t idx, const char* k)
 {
-    lua_rawsetfield(L, idx, k);
+    if (!lua_getreadonly(L, idx))
+    {
+        lua_rawsetfield(L, idx, k);
+        return 0;
+    }
+
+    idx = lua_absindex(L, idx);
+    lua_pushstring(L, k);
+    lua_insert(L, -2);
+    return lh_rawset(L, idx);
 }
 
 LH_API int32_t LH_CALL lh_next(lua_State* L, int32_t idx)
 {
-    return lua_next(L, idx);
+    int before = lua_gettop(L) - 1; // the key is consumed either way
+
+    if (!lh_protect(L, lh_do_next, idx, 1, LUA_MULTRET))
+        return LH_RAISED;
+
+    return lua_gettop(L) > before;
 }
 
 LH_API int32_t LH_CALL lh_rawiter(lua_State* L, int32_t idx, int32_t iter)
@@ -605,12 +797,12 @@ LH_API void LH_CALL lh_cleartable(lua_State* L, int32_t idx)
 
 LH_API int32_t LH_CALL lh_getglobal(lua_State* L, const char* k)
 {
-    return lua_getglobal(L, k);
+    return lh_getfield(L, LUA_GLOBALSINDEX, k);
 }
 
-LH_API void LH_CALL lh_setglobal(lua_State* L, const char* k)
+LH_API int32_t LH_CALL lh_setglobal(lua_State* L, const char* k)
 {
-    lua_setglobal(L, k);
+    return lh_setfield(L, LUA_GLOBALSINDEX, k);
 }
 
 // ---------------------------------------------------------------- metatables
@@ -622,17 +814,24 @@ LH_API int32_t LH_CALL lh_getmetatable(lua_State* L, int32_t idx)
 
 LH_API int32_t LH_CALL lh_setmetatable(lua_State* L, int32_t idx)
 {
+    if (lua_type(L, idx) == LUA_TTABLE && lua_getreadonly(L, idx))
+        return lh_protect(L, lh_do_setmetatable, idx, 1, 0) ? 1 : LH_RAISED;
+
     return lua_setmetatable(L, idx);
 }
 
+// Luau checks that these are handed a table only in a debug build. In release it
+// reads whatever is at idx as one, which is an access violation for anything else.
+
 LH_API void LH_CALL lh_setreadonly(lua_State* L, int32_t idx, int32_t enabled)
 {
-    lua_setreadonly(L, idx, enabled);
+    if (lua_type(L, idx) == LUA_TTABLE)
+        lua_setreadonly(L, idx, enabled);
 }
 
 LH_API int32_t LH_CALL lh_getreadonly(lua_State* L, int32_t idx)
 {
-    return lua_getreadonly(L, idx);
+    return lua_type(L, idx) == LUA_TTABLE && lua_getreadonly(L, idx);
 }
 
 LH_API void LH_CALL lh_setsafeenv(lua_State* L, int32_t idx, int32_t enabled)

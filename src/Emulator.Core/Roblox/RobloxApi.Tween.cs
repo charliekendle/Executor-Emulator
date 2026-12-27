@@ -453,6 +453,15 @@ public sealed partial class RobloxApi
             for (int i = 0; i < components.Length; i++)
                 components[i] = start[i] + ((target.Goal[i] - start[i]) * eased);
 
+            // Offsets are whole pixels and the constructors truncate, so a curve that ends
+            // a rounding error short of 1 would finish one pixel short of its goal. Rounded
+            // as UDim2:Lerp rounds.
+            if (target.TypeName is "UDim" or "UDim2")
+            {
+                for (int i = 1; i < components.Length; i += 2)
+                    components[i] = Math.Floor(components[i] + 0.5);
+            }
+
             WriteTweenedValue(L, tween.Target, target, components, eased);
         }
     }
@@ -471,7 +480,7 @@ public sealed partial class RobloxApi
             else if (target.TypeName == "CFrame")
             {
                 // Componentwise would blend the rotation matrix into something that is no
-                // longer a rotation. The prelude's Lerp re-orthonormalises, and using it
+                // longer a rotation. The prelude's Lerp is a slerp, and using it
                 // keeps a tweened CFrame and a:Lerp(b, t) in agreement by construction.
                 if (!PushLerpedCFrame(L, target, eased))
                 {
@@ -485,9 +494,7 @@ public sealed partial class RobloxApi
                 return;
             }
 
-            object? previous = instance.Properties.GetValueOrDefault(target.Name);
-            _bridge.StoreValue(L, instance.Properties, target.Name, L.Top);
-            NotifyPropertyChanged(instance, target.Name, previous);
+            WriteProperty(L, instance, target.Name, L.Top);
         }
         finally
         {

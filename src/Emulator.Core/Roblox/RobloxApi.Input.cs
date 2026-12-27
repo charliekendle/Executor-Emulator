@@ -1,3 +1,4 @@
+using Emulator.Core.Api;
 using Emulator.Luau;
 
 namespace Emulator.Core.Roblox;
@@ -77,12 +78,18 @@ public sealed partial class RobloxApi
     /// <c>UnbindAction</c> and by a rebinding of the same name, which is the only thing
     /// that can drop the last reference to it.
     /// </param>
+    /// <param name="Sequence">Rises with each binding, so it orders them on the stack.</param>
     private sealed record BoundAction(
         string Name,
         int HandlerRef,
+        bool OnExecutorThread,
         int Priority,
+        int Sequence,
+        bool CreateTouchButton,
         IReadOnlyList<string> KeyCodes,
         IReadOnlyList<string> InputTypes);
+
+    private int _nextActionSequence;
 
     private void ConfigureInputServices(
         RobloxInstance userInputService,
@@ -526,7 +533,15 @@ public sealed partial class RobloxApi
         if (_boundActions.Remove(name, out BoundAction? previous))
             L.Unref(previous.HandlerRef);
 
-        _boundActions[name] = new BoundAction(name, handlerRef, priority.Value, keyCodes, inputTypes);
+        _boundActions[name] = new BoundAction(
+            name,
+            handlerRef,
+            ThreadTagger.IsExecutorThread(L),
+            priority.Value,
+            _nextActionSequence++,
+            L.ToBoolean(4),
+            keyCodes,
+            inputTypes);
 
         return 0;
     }
@@ -537,17 +552,14 @@ public sealed partial class RobloxApi
         int table = L.AbsIndex(-1);
 
         L.PushInteger(action.Priority);
-        L.SetField(table, "priority");
+        L.SetField(table, "priorityLevel");
 
-        L.PushBoolean(false);
+        L.PushBoolean(action.CreateTouchButton);
         L.SetField(table, "createTouchButton");
 
-        if (L.GetRef(action.HandlerRef) != LuaType.Function)
-        {
-            L.Pop();
-            L.PushNil();
-        }
-
+        // "The index of the action on the stack (increasing)": how many were bound before
+        // it and still are.
+        L.PushInteger(_boundActions.Values.Count(other => other.Sequence < action.Sequence));
         L.SetField(table, "stackOrder");
 
         L.CreateTable(action.KeyCodes.Count + action.InputTypes.Count, 0);
@@ -634,6 +646,7 @@ public sealed partial class RobloxApi
                     action.KeyCodes.Contains(keyCode, StringComparer.Ordinal) ||
                     action.InputTypes.Contains(userInputType, StringComparer.Ordinal))
                 .OrderByDescending(action => action.Priority)
+                .ThenByDescending(action => action.Sequence)
         ];
 
         foreach (BoundAction action in matching)
@@ -679,21 +692,17 @@ public sealed partial class RobloxApi
 
         try
         {
-            if (L.GetRef(action.HandlerRef) != LuaType.Function)
-                return BoundActionResult.Pass;
-
             L.PushString(action.Name);
             PushEnumItem(L, "UserInputState", userInputState);
             _bridge.PushInstance(L, inputObject);
 
-            if (L.PCall(3, 1) != LuaStatus.Ok)
-            {
-                string error = L.ToStringValue(-1) ?? "unknown error";
-                _context.Console.Error($"bound action '{action.Name}' failed: {error}");
-                return BoundActionResult.Pass;
-            }
+            Lua? thread = _bridge.StartCallback(
+                L, action.HandlerRef, action.OnExecutorThread, L.Top - 2, 3, $"bound action '{action.Name}'");
 
-            (string? enumType, string? itemName) = ReadEnumItem(L, L.Top);
+            if (thread is not { } finished)
+                return BoundActionResult.Pass;
+
+            (string? enumType, string? itemName) = finished.Top > 0 ? ReadEnumItem(finished, 1) : (null, null);
 
             bool passed = enumType == "ContextActionResult" && itemName == "Pass";
 

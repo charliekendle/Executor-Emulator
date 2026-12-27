@@ -32,8 +32,7 @@
 // thread tagging
 //
 // Used by checkcaller: the emulator marks the threads it creates to run user
-// scripts, so a script can tell whether it is running on an executor thread or
-// on one the emulated engine spawned for an event handler.
+// scripts, and every thread one of those makes inherits the mark (lh_userthread).
 // ---------------------------------------------------------------------------
 
 LH_API void LH_CALL lh_setthreaddata(lua_State* L, void* data)

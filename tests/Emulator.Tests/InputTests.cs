@@ -369,13 +369,25 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     [Fact]
+    public void TheMostRecentlyBoundActionWinsAtEqualPriority()
+    {
+        Assert.Equal("newer", Run("""
+            cas:BindAction("older", function() print("older") end, false, Enum.KeyCode.E)
+            cas:BindAction("newer", function() print("newer") end, false, Enum.KeyCode.E)
+            vim:SendKeyEvent(true, Enum.KeyCode.E, false, nil)
+            cas:UnbindAction("older")
+            cas:UnbindAction("newer")
+            """));
+    }
+
+    [Fact]
     public void GetBoundActionInfoReportsThePriorityAndInputs()
     {
         Assert.Equal("3000 1 Space", Run("""
             cas:BindActionAtPriority("inspect", function() end, false, 3000, Enum.KeyCode.Space)
 
             local info = cas:GetBoundActionInfo("inspect")
-            print(info.priority, #info.inputTypes, info.inputTypes[1].Name)
+            print(info.priorityLevel, #info.inputTypes, info.inputTypes[1].Name)
             """));
     }
 
@@ -384,7 +396,7 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
     {
         Assert.Equal("2000", Run("""
             cas:BindAction("defaulted", function() end, false, Enum.KeyCode.E)
-            print(cas:GetBoundActionInfo("defaulted").priority)
+            print(cas:GetBoundActionInfo("defaulted").priorityLevel)
             """));
     }
 
@@ -419,7 +431,7 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
             cas:BindActionAtPriority("beta", function() end, false, 3000, Enum.KeyCode.W)
 
             local all = cas:GetAllBoundActionInfo()
-            print(all.alpha.priority, all.beta.priority)
+            print(all.alpha.priorityLevel, all.beta.priorityLevel)
             """));
     }
 

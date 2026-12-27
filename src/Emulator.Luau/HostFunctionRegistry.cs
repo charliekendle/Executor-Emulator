@@ -124,6 +124,10 @@ internal static unsafe class HostFunctionRegistry
         {
             return L.RaiseError($"invalid argument #{ex.Argument} to '{entry.Name}' ({ex.Expected} expected, got {ex.Actual})");
         }
+        catch (LuauRaisedException ex)
+        {
+            return ex.PushError(L);
+        }
         catch (Exception ex)
         {
             // A managed bug in an emulated API must surface as a script-visible error
@@ -142,4 +146,39 @@ public sealed class LuauArgumentException(int argument, string expected, string 
     public string Expected { get; } = expected;
 
     public string Actual { get; } = actual;
+}
+
+/// <summary>
+/// A Luau error raised by an operation managed code asked for, on its way back to Luau.
+/// </summary>
+/// <remarks>
+/// The error object is held in the registry rather than left on the stack: a script can
+/// raise any value, and the managed frames between here and the dispatcher restore the
+/// stack top in their finally blocks, which would drop it.
+/// </remarks>
+public sealed class LuauRaisedException : Exception
+{
+    private readonly int _errorRef;
+
+    private LuauRaisedException(string message, int errorRef) : base(message) => _errorRef = errorRef;
+
+    /// <summary>Pops the error object off the top of the stack.</summary>
+    internal static LuauRaisedException Take(Lua L)
+    {
+        string message = L.TypeOf(-1) == LuaType.String
+            ? L.ToStringValue(-1)!
+            : $"error object is a {L.TypeName(-1)} value";
+
+        int errorRef = L.Ref(-1);
+        L.Pop();
+        return new LuauRaisedException(message, errorRef);
+    }
+
+    /// <summary>Pushes the original error object and returns -1 for the trampoline to raise it.</summary>
+    internal int PushError(Lua L)
+    {
+        L.GetRef(_errorRef);
+        L.Unref(_errorRef);
+        return -1;
+    }
 }

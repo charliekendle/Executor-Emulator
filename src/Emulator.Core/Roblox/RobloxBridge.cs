@@ -1,3 +1,4 @@
+using Emulator.Core.Api;
 using Emulator.Luau;
 
 namespace Emulator.Core.Roblox;
@@ -264,40 +265,123 @@ public sealed class RobloxBridge
 
     private bool _dispatching;
 
+    /// <summary>Whether a queued event could be dispatched if the caller let time pass.</summary>
+    internal bool HasDispatchableEvents
+    {
+        get
+        {
+            lock (_dirtySignals)
+            {
+                return !_dispatching && _dirtySignals.Count > 0;
+            }
+        }
+    }
+
+    /// <summary>Drops everything queued, for a run that ended before it was dispatched.</summary>
+    public void DiscardPendingEvents(Lua L)
+    {
+        lock (_dirtySignals)
+        {
+            foreach (RobloxSignal signal in _dirtySignals)
+            {
+                foreach (RobloxSignal.PendingFire fire in signal.TakePending())
+                {
+                    if (fire.Connection.Once)
+                        fire.Connection.Release(L);
+                }
+            }
+
+            _dirtySignals.Clear();
+        }
+    }
+
     private void InvokeHandler(Lua L, RobloxSignal signal, RobloxSignal.PendingFire fire)
     {
+        if (!fire.Connection.Enabled)
+            return;
+
         int baseTop = L.Top;
 
-        try
+        L.RawCheckStack(fire.Arguments.Count);
+
+        foreach (object? argument in fire.Arguments)
+            PushValue(L, argument);
+
+        CallHandler(L, signal, fire.Connection, baseTop + 1, fire.Arguments.Count);
+
+        L.Top = baseTop;
+
+        if (fire.Connection.Once)
+            fire.Connection.Release(L);
+    }
+
+    /// <summary>
+    /// Calls one connection's handler with <paramref name="count"/> arguments taken from
+    /// the stack at <paramref name="firstArgument"/>.
+    /// </summary>
+    /// <remarks>
+    /// A failure is reported rather than raised: Roblox runs each connection on a thread of
+    /// its own, so one handler erroring does not stop the others or fail the caller.
+    /// </remarks>
+    internal void CallHandler(
+        Lua L, RobloxSignal signal, RobloxSignal.Connection connection, int firstArgument, int count)
+    {
+        if (connection.Waiter is { } waiter)
         {
-            Lua thread = L.NewThread();
-
-            if (L.GetRef(fire.HandlerRef) != LuaType.Function)
-            {
-                L.Pop();
-                return;
-            }
-
-            L.XMove(thread, 1);
-
-            foreach (object? argument in fire.Arguments)
-            {
-                PushValue(L, argument);
-                L.XMove(thread, 1);
-            }
-
-            LuaStatus status = thread.Resume(L, fire.Arguments.Count);
-
-            if (status is not (LuaStatus.Ok or LuaStatus.Yield))
-            {
-                string error = thread.ToStringValue(-1) ?? "unknown error";
-                _context.Console.Error($"{signal.Name} handler failed: {error}");
-            }
+            waiter(L, firstArgument, count);
+            return;
         }
-        finally
-        {
-            L.Top = baseTop;
-        }
+
+        int baseTop = L.Top;
+
+        StartCallback(
+            L, connection.HandlerRef, connection.OnExecutorThread, firstArgument, count, $"{signal.Name} handler");
+
+        L.Top = baseTop;
+    }
+
+    /// <summary>
+    /// Runs a script function the emulated engine is calling back, on a thread of its own.
+    /// </summary>
+    /// <param name="onExecutorThread">
+    /// Whether the function came from an executor thread. The new thread would otherwise
+    /// take after whichever one happens to be pumping events, which is not the one that
+    /// supplied the function.
+    /// </param>
+    /// <returns>
+    /// The thread, left on top of the stack with any results on its own, or null if the
+    /// function has been released or raised an error, which is logged.
+    /// </returns>
+    internal Lua? StartCallback(
+        Lua L, int functionRef, bool onExecutorThread, int firstArgument, int count, string description)
+    {
+        L.RawCheckStack(2);
+
+        if (L.GetRef(functionRef) != LuaType.Function)
+            return null;
+
+        int function = L.Top;
+        Lua thread = L.NewThread();
+
+        if (onExecutorThread)
+            ThreadTagger.MarkExecutorThread(thread);
+        else
+            ThreadTagger.ClearTag(thread);
+
+        thread.RawCheckStack(count + 1);
+        L.XPush(thread, function);
+
+        for (int i = 0; i < count; i++)
+            L.XPush(thread, firstArgument + i);
+
+        LuaStatus status = thread.Resume(L, count);
+
+        if (status is LuaStatus.Ok or LuaStatus.Yield)
+            return thread;
+
+        string error = thread.ToStringValue(-1) ?? "unknown error";
+        _context.Console.Error($"{description} failed: {error}");
+        return null;
     }
 
     /// <summary>Pushes an arbitrary managed value as its closest Luau equivalent.</summary>
@@ -349,15 +433,6 @@ public sealed class RobloxBridge
     }
 
     /// <summary>
-    /// Captures the Luau value at <paramref name="idx"/> so it can be stored as a
-    /// managed property value and pushed back later unchanged.
-    /// </summary>
-    /// <remarks>
-    /// Needed because properties hold Roblox value types - a Vector3 is a Luau table
-    /// from the prelude, with no managed representation. Rather than converting it (and
-    /// losing its metatable), the reference is held and replayed.
-    /// </remarks>
-    /// <summary>
     /// Captures the value at <paramref name="idx"/> into <paramref name="target"/>,
     /// releasing the registry reference that key held before.
     /// </summary>
@@ -372,17 +447,50 @@ public sealed class RobloxBridge
     /// the same value - see <see cref="DuplicateValue"/> - so releasing this one cannot
     /// strand a clone.
     /// </para>
+    /// <para>
+    /// The comparison has to happen in here too, and before the release. The new reference
+    /// usually takes the slot the old one gave up, so comparing the two afterwards finds
+    /// the same number and reports that a changed value was not.
+    /// </para>
     /// </remarks>
-    public void StoreValue(Lua L, Dictionary<string, object?> target, string key, int idx)
+    /// <returns>True if the new value differs from the old one.</returns>
+    public bool StoreValue(Lua L, Dictionary<string, object?> target, string key, int idx)
     {
+        target.TryGetValue(key, out object? previous);
+        bool changed = !HoldsValueAt(L, previous, idx);
+
         // Released before the capture, so the freed registry slot is the one the new
         // reference takes and a loop reassigning a property stays flat rather than
         // peaking at two references per write. The incoming value is on the stack
         // throughout, so it is rooted whatever the release collects.
-        if (target.TryGetValue(key, out object? previous) && previous is LuaValueRef stale)
+        if (previous is LuaValueRef stale)
             L.Unref(stale.Reference);
 
         target[key] = CaptureValue(L, idx);
+        return changed;
+    }
+
+    /// <summary>
+    /// Whether a stored value equals the one at <paramref name="idx"/>, as <c>==</c> has
+    /// it: two Vector3s with the same components are the same value.
+    /// </summary>
+    private bool HoldsValueAt(Lua L, object? stored, int idx)
+    {
+        // By identity rather than by userdata, since cloneref makes a second userdata for
+        // the same instance.
+        if (stored is RobloxInstance instance)
+            return ReferenceEquals(instance, ToInstance(L, idx));
+
+        if (stored is null)
+            return L.IsNoneOrNil(idx);
+
+        int value = L.AbsIndex(idx);
+
+        PushValue(L, stored);
+        bool same = L.Equal(-1, value);
+        L.Pop();
+
+        return same;
     }
 
     /// <summary>
@@ -405,11 +513,20 @@ public sealed class RobloxBridge
         return new LuaValueRef(copy);
     }
 
+    /// <summary>
+    /// Captures the Luau value at <paramref name="idx"/> so it can be stored as a
+    /// managed property value and pushed back later unchanged.
+    /// </summary>
+    /// <remarks>
+    /// Needed because properties hold Roblox value types - a Vector3 is a Luau table
+    /// from the prelude, with no managed representation. Rather than converting it (and
+    /// losing its metatable), the reference is held and replayed.
+    /// </remarks>
     public object? CaptureValue(Lua L, int idx)
     {
         switch (L.TypeOf(idx))
         {
-            case LuaType.Nil:
+            case LuaType.Nil or LuaType.None:
                 return null;
             case LuaType.Boolean:
                 return L.ToBoolean(idx);
@@ -426,8 +543,7 @@ public sealed class RobloxBridge
                 goto default;
             }
             default:
-                L.PushValue(idx);
-                return new LuaValueRef(L.Ref(-1));
+                return new LuaValueRef(L.Ref(idx));
         }
     }
 

@@ -62,10 +62,11 @@ These were all live bugs. There is a comment at each site, but the short version
    unwinding, which is a C++ throw under MSVC, and crossing a managed frame is undefined.
    Host functions go through one native trampoline and signal an error by returning `-1`.
    Inside a host function that calls back into Luau, use `PCall`, not `Call`.
-2. **The interrupt disarms itself.** `lh_interrupt` clears the callback before raising so
-   the error cannot re-enter it mid-unwind, and nothing re-arms it.
-   `LuauVm.ResetControl()` must be called before every run, or the second runaway script
-   spins forever at 100% CPU with a dead Stop button.
+2. **A stop or a timeout stays in force until `LuauVm.ResetControl()`.** It raises at every
+   safepoint, so a script cannot escape it by catching the error with `pcall`. That means
+   `ResetControl` has to run after a run as well as before it, or work between runs is
+   stopped by the last one's limit. Host code that sleeps reaches no safepoint and must
+   check `LuauVm.Limit` itself.
 3. **`lua_setuserdatametatable` registers a metatable for a tag; it does not attach one to
    a value.** Use `Lua.NewUserdataWithMetatable`.
 4. **Luau cannot clone a C closure** — `lua_clonefunction` asserts `isLfunction`. For
@@ -122,7 +123,7 @@ provenance and how to refresh it.
 ## Versioning
 
 `<Version>` in `Directory.Build.props` is the single source. The About box and
-`identifyexecutor()` both read it through `BuildInfo.Version`, so don't reintroduce a
+`identifyexecutor()`, under the emulator's own name, both read it through `BuildInfo.Version`, so don't reintroduce a
 literal — the script-visible copy is the one nobody remembers to update.
 
 ## Licence

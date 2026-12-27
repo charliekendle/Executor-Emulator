@@ -27,8 +27,10 @@ are used here only to describe what this emulates.
 - [The HTTP Inspector](#the-http-inspector)
 - [Game identity](#game-identity)
 - [Emulated API reference](#emulated-api-reference)
-- [Fidelity](#fidelity) — including [obfuscated scripts](#obfuscated-scripts) and
+- [Fidelity](#fidelity) — including [obfuscated scripts](#obfuscated-scripts),
+  [undefined globals](#undefined-globals-are-reported-by-name) and
   [what is not implemented](#not-implemented)
+- [Roadmap](#roadmap) — what is planned but **not** built
 - [Security model](#security-model)
 - [Project structure](#project-structure)
 - [Testing](#testing)
@@ -58,6 +60,9 @@ are used here only to describe what this emulates.
 The editor with the output console below, the script library and run history on the
 left, and run status, emulation notes, the emulated clipboard and recent requests on the
 right.
+
+These were taken before the window was restyled, so the current one looks different.
+
 <img width="1919" height="999" alt="image" src="https://github.com/user-attachments/assets/f6219913-17bc-4a33-a55a-7af7f9e33bf3" />
 <img width="1918" height="1009" alt="image" src="https://github.com/user-attachments/assets/3e8a7b40-e7ff-4ae0-bff0-85a905fe996c" />
 
@@ -125,7 +130,7 @@ Two parts of that bridge are not simple pass-throughs, and both matter:
 
 | Shortcut | Action |
 |---|---|
-| `F5` | Execute |
+| `F5` | Run |
 | `Shift+F5` | Stop |
 | `Ctrl+O` | Open a script |
 | `Ctrl+S` | Save the script |
@@ -173,9 +178,36 @@ Scripts frequently gate on `game.PlaceId` — a hub script picks a game-specific
 refuses to run outside the place it was written for. Set the place id in the toolbar
 before running so those scripts take their real branch.
 
-**Resolve** looks the place up through Roblox's public API to fill in the universe id,
-place name and creator. It needs HTTP enabled and shows up in the inspector like any
-other request.
+Entering a place id looks it up through Roblox's public API on its own, filling in the
+universe id, place name and creator, and showing the place's icon beside the toolbar. It
+needs HTTP enabled; with HTTP off nothing is fetched, and the last place's universe id, name
+and creator are cleared rather than left describing the new id. **Resolve**
+runs the same lookup again, for retrying after a failure.
+
+Those four requests are the emulator's own rather than a script's, and they are treated
+differently in two narrow ways:
+
+- **They are not prompted for**, when the host is one of Roblox's own. Typing the id is
+  already the decision the per-host prompt would be asking for, and it used to ask four
+  times for one id. Only `Emulator`-sourced requests qualify and only on Roblox's domains,
+  matched on a dot boundary — a script calling `httpget` on the same host still prompts,
+  and `roblox.com.example.net` is not Roblox. `Allow outbound HTTP` still governs all of it.
+- **They do not write a line to the console**, so a script's own output is not buried in
+  someone else's HTTP. Failures still do.
+
+They are still recorded in full and still appear in the HTTP Inspector. Hiding these
+lookups from the inspector would make the inspector a lie, which is the
+opposite of the point.
+
+The executor name in Settings works the same way. `identifyexecutor()` returns
+`ExecutorEmulator` until another name is picked from the dropdown, which loads its names from
+ScriptBlox's public executor list the first time it is opened. That request is also the
+emulator's own: not prompted for, on `scriptblox.com` exactly. It is also the one request
+left out of the HTTP Inspector and the console, because it fills in a setting and says nothing
+about a script; a script fetching the same address is shown as usual. A failure is reported
+under the dropdown. With HTTP off the dropdown offers only the emulator's name and the current
+one. The version returned beside the name is the one ScriptBlox lists for that executor, or
+the emulator's own where it lists none.
 
 This is **identity only**. It does not connect to the place, create a session, or grant
 any authentication. Anything genuinely requiring a logged-in Roblox client still fails,
@@ -220,7 +252,7 @@ and not the other gates nothing. A missing file or a syntax error comes back as
 | `getfenv`, `setfenv` | Luau's own implementations (not overridden) |
 | `getrawmetatable`, `setrawmetatable` | Full |
 | `setreadonly`, `isreadonly`, `make_writeable`, `make_readonly` | Full |
-| `identifyexecutor`, `getexecutorname` | Full |
+| `identifyexecutor`, `getexecutorname` | Full — the name is chosen in Settings, and the version follows it |
 | `getgc` | Approximate — see below |
 | `filtergc` | Full over the same candidates `getgc` reaches — every documented filter, both overloads |
 | `setclipboard`, `toclipboard` | Full, but deliberately **not** the system clipboard — see below |
@@ -370,9 +402,15 @@ argument, as the standard here specifies — the block is self-describing.
 `game` and every service Roblox defines (as objects — see below) · `Instance.new` ·
 parenting with cycle detection ·
 `FindFirstChild(OfClass/WhichIsA)` · `FindFirstAncestor(OfClass)` · `GetChildren` ·
-`GetDescendants` · `IsA` over Roblox's own class tree · `GetFullName` · `Destroy` ·
-`Clone` · `ClearAllChildren` · attributes · `GetPropertyChangedSignal` ·
-`Changed` / `ChildAdded` / `ChildRemoved` with working `Connect`, `Once` and `Disconnect`.
+`GetDescendants` · `IsA` over Roblox's own class tree · `GetFullName` · `Destroy` (which
+locks `Parent`) · `Clone` (which honours `Archivable`) · `ClearAllChildren` · attributes ·
+`BindableEvent:Fire` · `BindableFunction:Invoke`.
+
+These signals fire, with working `Connect`, `Once`, `Wait` and `Disconnect`: `Changed` ·
+`GetPropertyChangedSignal` · `AttributeChanged` · `GetAttributeChangedSignal` ·
+`ChildAdded` · `ChildRemoved` · `DescendantAdded` · `DescendantRemoving` ·
+`AncestryChanged` · `Destroying`. Queued events keep their order within one signal, but not
+between two different ones.
 
 The class tree, the service list, the enums and property defaults all come from the
 reflection database described under [Reflection](#reflection), not from hand-written
@@ -395,15 +433,14 @@ against the database's 363 `Service`-tagged classes — 25 are built at startup 
 are created on demand — so the emulator cannot be missing a service Roblox has, and
 `game:GetService("MemoryStoreService")` returns an instance with the right `ClassName`,
 ancestry and parent. That is where it stops for most of them. Only **`HttpService`,
-`RunService`, `Players`, `TestService`, `Workspace`, `CollectionService`, `Debris` and
-`TweenService`, `UserInputService`, `ContextActionService` and `VirtualInputManager`**
-have methods and properties wired up; the rest are containers. For
+`RunService`, `Players`, `TestService`, `Workspace`, `CollectionService`, `Debris`,
+`TweenService`, `UserInputService`, `ContextActionService`, `VirtualInputManager`,
+`MarketplaceService` and `TeleportService`** have methods and properties wired up; the rest are containers. For
 several that is faithful — `ReplicatedStorage`, `StarterGui`, `CoreGui` and `Teams` are
-containers in Roblox too — but `MarketplaceService`, `TeleportService` and the like are
-**not implemented**, and say so when called:
+containers in Roblox too — but the rest are **not implemented**, and say so when called:
 
 ```
-'PromptPurchase' is not implemented: MarketplaceService is emulated as a bare service, so
+'GetTopicsAsync' is not implemented: MessagingService is emulated as a bare service, so
 that GetService and the instance tree are faithful, but none of its members are emulated.
 ```
 
@@ -411,10 +448,33 @@ So a script that *fetches* a service and inspects the tree behaves correctly; on
 drives a service's API will stop at the first call, with an error naming the reason rather
 than a nil that fails somewhere else later.
 
-Value types: `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Ray`, `Region3`,
-`NumberRange`, `NumberSequence`, `ColorSequence`, `BrickColor`, `Random`, `TweenInfo`,
-`Rect`, `Vector3int16`, `Axes`, `Faces`, `Font`, `PhysicalProperties`, `Enum`, plus
-`typeof`.
+Value types: `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`, `UDim2`,
+`Path2DControlPoint`, `Ray`, `Region3`, `NumberRange`, `NumberSequence`, `ColorSequence`,
+`BrickColor`, `Random`, `TweenInfo`, `Rect`, `Vector3int16`, `Axes`, `Faces`, `Font`,
+`PhysicalProperties`, `RaycastParams`, `OverlapParams`, `CatalogSearchParams`,
+`FloatCurveKey`, `RotationCurveKey`, `ValueCurveKey`, `SharedTable`, `InstanceHandle`,
+`SecurityCapabilities`, `Content`, `PathWaypoint`, `DockWidgetPluginGuiInfo`,
+`Vector2int16`, `Region3int16`, `DateTime`, `Enum`, plus `typeof`.
+
+Every global datatype constructor in Roblox's reference is now installed. Some limits:
+
+- **`RaycastParams` and `OverlapParams` are real; the queries that take them are not.**
+  `workspace:Raycast` and the other spatial queries refuse, because there is no geometry to
+  search and an empty result would claim nothing was hit.
+- **`DateTime`** covers years 1400 to 9999 and every documented format token. Month names,
+  day names and AM/PM work for English and `zh-cn`; the composite tokens (`LT`, `LL` and the
+  rest) for `en`, `en-us` and `zh-cn`, the locales whose forms Roblox documents. Other
+  locales format numbers and refuse the tokens that need locale data.
+- **`SharedTable`** is complete, but nothing here runs in parallel, so its atomicity is
+  never tested by anything.
+- **`User`** exists and both constructors refuse: Roblox publishes neither the range of a
+  valid domain user id nor the string format. `SecurityCapabilities.fromCurrent` refuses
+  because there is no capability sandbox to report on.
+
+None of these reports as the executor's own: `isexecutorclosure(UDim2.new)` is false,
+because Roblox defines the type and a real executor never compiled its constructor. That
+was wrong until recently — the prelude defining them was registered as executor code, so
+every constructor in it answered true.
 
 Every one of those carries `__type` on its metatable, which is what `typeof` reports, so
 it names the type rather than inferring one from the fields. Inference is left for a bare
@@ -422,7 +482,56 @@ table only — and that is the difference between `typeof(UDim2.new(...))` answe
 `UDim2` and answering `Vector2`, which it used to, both types having an `X` and a `Y`.
 
 `CFrame` implements real 3×4 matrix maths: composition, inversion, `lookAt`, `Angles`,
-`fromAxisAngle`, `fromMatrix`, point and vector space transforms, and Euler extraction.
+`fromAxisAngle`, `fromMatrix`, point and vector space transforms, Euler angles in any
+documented rotation order, and a spherical `Lerp`.
+
+`BrickColor` carries Roblox's published table of 208 colours and its 128-colour palette, and
+`Font.fromEnum` its published font table. The behaviour of these types comes from Roblox's
+documentation and has not been compared with a running client.
+
+### Monetization services
+
+`MarketplaceService` and `TeleportService` are the two services where almost nothing can
+work and the reasons differ from each other, so each member names its own.
+
+Three things are real:
+
+| Member | What it does here |
+|---|---|
+| `GetProductInfo`, `GetProductInfoAsync` | Fetches from the same public endpoints Roblox's own implementation proxies, so an asset or a pass gets the real answer, decoded key for key. |
+| `SetTeleportSetting`, `GetTeleportSetting` | A real store. These are a local store in Roblox too, so a store that lives for the session is the whole of what they do. |
+| `GetLocalPlayerTeleportData`, `GetArrivingTeleportGui` | Answer `nil` — which is what Roblox answers a player who did not arrive by teleport, and nobody arrived here. An answer, not a stub. |
+
+`GetProductInfo` covers `Enum.InfoType.Asset`, `GamePass` and `Bundle`. `Product` and
+`Subscription` refuse *before* making a request, because developer products and
+subscriptions are served only to the experience that owns them — and an asset lookup would
+answer for some developer-product ids, which would be worse than refusing. `Bundle` is
+mapped by hand from Roblox's public bundle endpoint, whose shape differs from the
+documented dictionary; the keys that endpoint does not carry are absent rather than
+guessed, and the call records an approximation saying so.
+
+A disallowed `SetTeleportSetting` value — an instance, a function, a thread, or a table
+containing one — is dropped and an error written to the console, which is what Roblox
+documents. The check walks tables, because the restriction is on what the table holds.
+
+Everything else refuses, and the refusal is on the *call* rather than the read, because in
+Roblox the member genuinely is a function and the call is what cannot happen:
+
+```
+MarketplaceService:PromptPurchase is not supported by this emulator: it opens Roblox's
+purchase flow against a signed-in account, and this emulator has no purchase UI, no
+session and no Robux. Nothing could be shown, agreed to or charged
+```
+
+```
+TeleportService:TeleportAsync is not supported by this emulator: a teleport moves the
+player to another Roblox server, and this emulator never connects to one. There is nowhere
+to go, nothing to arrive at, and no player to move
+```
+
+The ownership queries — `PlayerOwnsAsset`, `UserOwnsGamePassAsync` and the rest — refuse
+for a measured reason rather than an assumed one: Roblox's inventory API answers HTTP 403
+to an anonymous request, so the answer would have to be invented.
 
 ### Task scheduling
 
@@ -434,6 +543,11 @@ Luau thread. `defer` and `delay` are drained after the main chunk returns **and 
 slice of a `task.wait`**, along with queued events, the tween stepper and RunService's
 frame signals: a wait is this emulator's frame boundary, so work queued before one has run
 by the time it returns, as it would in Roblox. See [Frames](#frames).
+
+`spawn`, `defer` and `delay` take a function or a thread and return the thread, which
+`task.cancel` accepts. Everything a script schedules runs under the script's own timeout,
+waits included. One difference: a thread inside `task.wait` is blocked rather than
+suspended, so it counts as running, and `task.cancel` refuses it and says so.
 
 ### Tweens
 
@@ -585,7 +699,9 @@ that is a Luau internal, not a Roblox engine internal, and the distinction matte
 - **`cloneref`** hands back a distinct Luau object for the same instance. The instance
   `__eq` compares objects rather than handles, which is what makes `cloneref(x) ~= x` true
   while ordinary references stay equal.
-- **`checkcaller`** answers from a real thread tag applied to executor-created threads.
+- **`checkcaller`** answers from a real thread tag applied to executor-created threads. A
+  coroutine or scheduled function inherits it, and an event handler has the tag of the
+  thread that connected it.
 - **`getnamecallmethod`** works because the instance metatable implements `__namecall`.
 - **`getconnections`** returns connection objects carrying the real handler and the thread
   that connected it, recorded at `Connect` time because it cannot be recovered afterwards.
@@ -611,6 +727,30 @@ are not loadable — `loadstring` compiles source, and no bytecode-loading primi
 exposed. And a Lua-level interpreter is one to two orders of magnitude slower than native,
 so a heavy payload can exceed the default 30-second script timeout; raise it in Settings.
 
+### Undefined globals are reported by name
+
+Reading a global that does not exist is legal Lua: the read answers `nil` and says
+nothing, and the script dies a line later on `attempt to index nil with 'new'`. That
+message names the *member* and never the global, and in a minified chunk — which is most
+of what gets downloaded — it reports line 1 for the whole file. On the scripts this tool
+exists to read, it said nothing at all.
+
+So the emulator writes a note the first time a run reads a global it does not define:
+
+```
+[emulator] script read the global 'syn', which this emulator does not define
+```
+
+It is a **note, not an error**, because an undefined global is not one — feature detection
+(`if syn then`) reads globals that are absent on purpose and is reported the same way. The
+read still answers `nil`; nothing about the script's behaviour changes. Each name is
+reported once per run, and again on the next run, because the point is to diagnose the run
+in front of you.
+
+The mechanism is the shared environment table's `__index`, which is a host function rather
+than the globals table itself. That is the one place this deviates from a real executor's
+environment, and `getrawmetatable(getgenv()).__index` is a function here for that reason.
+
 ### Documented constraints
 
 These are properties of Luau or of the emulator's scope, not shortcuts:
@@ -620,18 +760,18 @@ These are properties of Luau or of the emulator's scope, not shortcuts:
 | A hook's replacement cannot have more upvalues than the target | A Luau closure's upvalue array is sized when it is allocated. This is the same constraint sUNC documents; wrap the replacement to reduce its captures. The error names both counts. |
 | `getgc` is reachability-based | Luau exposes no API to walk the collector. It finds objects reachable from the registry, globals and executor environment, not unreferenced ones. |
 | `Instance:WaitForChild` returns immediately | Nothing adds children asynchronously, so waiting cannot help. Without a timeout argument it raises "Infinite yield possible" rather than appearing to hang. |
-| `RBXScriptSignal:Wait()` errors | It would yield forever. `Connect` works normally. |
+| `RBXScriptSignal:Wait()` errors when nothing could fire the signal | It would yield forever. With scheduled work, a running tween, a queued event or a frame handler pending it waits, and returns the event's arguments. |
+| Tables sent through a `BindableEvent` or `BindableFunction` are shared | Roblox passes a copy. The run says so when it happens. |
 | Physics events never fire | There is no physics step. Connections are accepted so initialisation code reaches the logic worth inspecting. Input events *do* fire — see [Input](#input) — and so do RunService's frame signals, but only where the emulator lets time pass; see [Frames](#frames). |
-| `CFrame:Lerp` blends linearly, not by slerp | Position interpolation is exact; large angular differences differ. |
-| `Random` uses Luau's generator | A given seed yields a different sequence than in Roblox. |
+| `Random` is not Roblox's generator | A seed always gives the same sequence here, but not the sequence Roblox gives for it. |
 
 ### Not implemented
 
 Measured against [sUNC](https://docs.sunc.io/), which is the closest thing to a standard
-for these APIs. After the current round, **the only entry in its index that this emulator
-does not answer is the Drawing group**, which needs a renderer. Everything else below is a
-*deliberate refusal* rather than something unbuilt — each raises an error naming its reason,
-because for each of them there is no answer a script could have been handed.
+for these APIs. After the current round, **every entry in its index is answered** — most
+implemented, the rest a *deliberate refusal* rather than something unbuilt. Each refusal
+raises an error naming its reason, because for each of them there is no answer a script
+could have been handed.
 
 - **`dofile` is absent** by deliberate choice: loading and calling in one step is the thing
   the `loadstring` gate exists to make deliberate, and sUNC does not document it.
@@ -660,21 +800,146 @@ because for each of them there is no answer a script could have been handed.
 - **Most services are objects without members.** Every service Roblox defines resolves,
   with the right class, ancestry and parent, but only `HttpService`, `RunService`,
   `Players`, `TestService`, `Workspace`, `CollectionService`, `Debris`, `TweenService`,
-  `UserInputService`, `ContextActionService` and `VirtualInputManager` have members wired
-  on. `MarketplaceService` and the like raise an error saying they are not implemented. See
-  [Roblox object model](#roblox-object-model).
+  `UserInputService`, `ContextActionService`, `VirtualInputManager`, `MarketplaceService`
+  and `TeleportService` have members wired on. The rest raise an error saying they are not
+  implemented. See [Roblox object model](#roblox-object-model).
+- **Most of `MarketplaceService` and `TeleportService` refuse, each for its own reason.**
+  A purchase prompt has no UI, no session and no Robux to charge; an ownership query needs
+  the user's own credentials, which Roblox's inventory API requires (it answers HTTP 403 to
+  an anonymous request); a teleport has no server to go to; `ReserveServer` and the
+  subscription and developer-product lookups are served only to the experience that owns
+  them. `BindReceiptHandler` refuses rather than hand back a connection for a callback that
+  cannot fire. The eight `Prompt*Finished` events and the two teleport events connect and
+  never fire, like the other accepted-but-never-raised signals. See
+  [Monetization services](#monetization-services).
 - **`FireServer`, `FireClient`, `FireAllClients`, `InvokeServer` and `InvokeClient`
   refuse**, for the same reason `replicatesignal` does — there is no server, no other
   clients and no replication, so nothing would answer and nothing would receive it. Each
   resolves as a function, because in Roblox it is one; the call is what cannot happen.
   `OnServerEvent` and `OnClientEvent` are still accepted connections, like every other
   signal nothing raises.
-- **Drawing library** is absent and would need a renderer. WPF is one, so it is buildable;
-  the argument against is that there is nothing to draw over, because this never attaches
-  to Roblox.
+- **`Drawing.new` refuses**, because the library needs a renderer over a Roblox viewport
+  and this never attaches to Roblox, so there is nothing to draw over. WPF is a renderer,
+  so it is buildable; the objection is the viewport, not the drawing. A bad type string is
+  still reported as a bad type string, before the refusal, because that is the script's bug
+  either way. `getrenderproperty` and `setrenderproperty` refuse with it, since no Drawing
+  object can exist to pass them. `isrenderobj` and `cleardrawcache` *answer* instead: with
+  no Drawing object in existence, false of every value and a clear of nothing are true
+  answers rather than stand-ins. The group was previously absent altogether, which made a
+  script reaching for it die on `attempt to index nil with 'new'` — naming neither the
+  library nor the reason, and in a minified chunk naming nothing at all.
 
 Each of these raises an error naming the reason rather than returning a stub, so a
 script that reaches for one fails at that line instead of somewhere later.
+
+---
+
+## Roadmap
+
+> **Nothing in this section is implemented.** Every box below is unchecked, and will stay
+> unchecked until the thing works and has tests. It is a plan, not a feature list — read
+> [What it does](#what-it-does) and [Not implemented](#not-implemented) for what is
+> actually true today.
+
+### The GUI viewport
+
+A script that builds a `ScreenGui` currently runs to completion and displays nothing. The
+instances all exist and their properties round-trip; there is simply no renderer. This is
+the largest item here and the one that would change the app most.
+
+- [ ] **Layout pass** — resolve `UDim2` scale+offset against the parent rect, apply
+      `AnchorPoint`, sort by `ZIndex`, produce absolute rects as a tree walk.
+- [ ] **Real `AbsolutePosition` / `AbsoluteSize`** — today these fall through to the
+      reflection database's default, so a script reading them gets a plausible-looking
+      zero. That is the one stub currently in the object model, and the layout pass is
+      what removes it.
+- [ ] **WPF canvas renderer** — frames, borders, `UICorner`, background and border
+      transparency, clipping, draw order. Snapshot the instance graph on the VM thread
+      rather than binding WPF to it.
+- [ ] **Text** — `TextLabel`, `TextButton`, `TextBox`, with `TextXAlignment`,
+      `TextWrapped`, `TextScaled`, `RichText`. Roblox's own fonts are not present, so
+      metrics will be an approximation against a substitute face and should say so.
+- [ ] **`TextService:GetTextSize`** and `TextBounds`, measured by the same code that
+      draws, so the two cannot disagree.
+- [ ] **`UI*` layout and constraint objects** — `UIListLayout`, `UIGridLayout`,
+      `UIPadding`, `UIAspectRatioConstraint`, `UISizeConstraint`, `UITextSizeConstraint`,
+      and `AutomaticSize`.
+- [ ] **Hit-testing** — hover and click in the viewport feeding the *existing* pooled
+      `InputObject` path, so `MouseButton1Click`, `MouseEnter` and `InputBegan` fire for
+      real rather than through a second input system.
+- [ ] **`ScreenGui` properties** that change layout — `IgnoreGuiInset`, `DisplayOrder`,
+      `ScreenInsets`, `SafeAreaCompatibility`.
+
+### Asset and image resolution
+
+Endpoint behaviour below was measured against live Roblox, not assumed; see HANDOFF.md for
+the raw results. The summary: `rbxasset://` can be served exactly from a local install,
+`rbxassetid://` only approximately without credentials.
+
+- [ ] **`rbxasset://` from a local Roblox install** — `Versions\<version>\content\` ships
+      the full texture tree, including the stock UI art GUIs lean on. A path join, no
+      network, no credential, and the actual bitmap rather than a re-render. An optional
+      Settings field for the install path.
+- [ ] **`rbxassetid://` via the thumbnail batch API** — `POST thumbnails.roblox.com/v1/batch`
+      works unauthenticated and resolves many ids at once. Caveats to carry: the returned
+      CDN URLs are time-limited so the *bytes* get cached, the size requested is not always
+      the size returned, and the render is letterboxed inside its canvas.
+- [ ] **Disk cache** under `%LOCALAPPDATA%\ExecutorEmulator\assets\`, keyed by id and size.
+- [ ] **Asset fetches routed through the HTTP Inspector**, so resolving an image is as
+      visible as any other request the emulator makes on a script's behalf.
+- [ ] **Labelled placeholders** for assets that are private, blocked, moderated or
+      unresolvable — naming the reason, never silently drawing nothing.
+- [ ] **Optional Open Cloud API key** for original, unprocessed bitmaps. Blank and off by
+      default. A scoped API key is not a session cookie and cannot log in as the user, but
+      it is still the user's credential and stays opt-in.
+
+### Services and the object model
+
+- [x] **`MarketplaceService`** and **`TeleportService`** — done. `GetProductInfo`,
+      `GetProductInfoAsync` and the teleport-setting store are real; everything else refuses
+      with its own reason. See [Monetization services](#monetization-services).
+- [x] **The remaining absent datatype constructors** — done. All sixteen that were missing
+      are installed; `User` is a named refusal and the rest are real.
+- [ ] **`Instance.new` should refuse a class Roblox does not define**, one it tags
+      `NotCreatable`, an abstract class, and a service. All four currently succeed. The
+      database already carries what is needed; this is held back deliberately because it
+      turns silent success into a hard error.
+- [x] **The older value types** — done. An audit against Roblox's reference found 92 missing
+      members and a number of wrong answers; those are fixed, `BrickColor` property defaults
+      included.
+- [ ] **Value types are more lenient than Roblox documents.** Reading a member that does not
+      exist gives nil on `Vector3`, `Vector2`, `CFrame`, `Color3` and `UDim2`, fields
+      documented as read-only can be written, and `EnumItem.EnumType` is the enum's name
+      rather than the enum.
+- [ ] **`Part.BrickColor` and `Part.Color` are not linked** when a script sets one of them.
+
+### Smaller known gaps
+
+- [ ] **`LuauVm._loadedChunks` grows without bound** — every loadstring chunk name is
+      retained because `isexecutorclosure` answers from that set. Bounded in practice by
+      the script timeout. Capping it would make `isexecutorclosure` answer wrongly, which
+      is worse, so it needs a better idea rather than a cap.
+- [ ] **`restorefunction` cannot restore a C closure** allocated with more than one upvalue
+      slot. It refuses with a reason; host functions have exactly one, so the common case
+      works.
+- [ ] **Drawing library** — depends on the viewport above. Even with a renderer the
+      objection that there is nothing to draw over still stands, so this stays a question
+      rather than a commitment. The group now *refuses by name* rather than being absent,
+      which is a different thing from being implemented: see
+      [Not implemented](#not-implemented).
+
+### Decisions still open
+
+These are behaviour questions, not missing code. Each is cheap once decided and wrong if
+guessed.
+
+- [ ] Should `CollectionService.GetInstanceAddedSignal` also fire when an already-tagged
+      instance is parented into the DataModel? It currently fires on the tag changing, and
+      says so.
+- [ ] Should a tween accept boolean and `EnumItem` goals? Roblox lists them as tweenable
+      and snaps rather than interpolating; this currently raises at `Create`.
+- [ ] Should `getscriptfromthread` return `nil` for every thread — which is what sUNC
+      specifies for executor threads, and every thread here is one — rather than refusing?
 
 ## Security model
 
@@ -699,7 +964,10 @@ script that reaches for one fails at that line instead of somewhere later.
   resolution, so `..`, absolute paths, UNC paths and reserved device names are all
   rejected; directory links are not followed.
 - Request timeouts and response size caps, both configurable.
-- Scripts can always be stopped, including mid-loop.
+- **Follow redirects** is off by default. When on, every hop passes the same block list and
+  approval as a first request, and credentials are not forwarded to another host.
+- Scripts can always be stopped, including mid-loop, inside a wait, and when they catch the
+  error that stopping raises.
 - Filesystem writes and other sensitive calls are reported in the console.
 
 ---
@@ -721,7 +989,7 @@ ExecutorEmulator/
 │  │  ├─ Roblox/          object model, bridge, enums, Prelude.luau
 │  │  └─ Data/            settings, run history and script library on disk
 │  └─ Emulator.App/       WPF front end
-├─ tests/Emulator.Tests/  468 tests
+├─ tests/Emulator.Tests/  932 tests
 └─ build.ps1
 ```
 
@@ -739,7 +1007,7 @@ Environment Explorer can render the tree without executing any Luau.
 dotnet test .\tests\Emulator.Tests\Emulator.Tests.csproj
 ```
 
-468 tests covering the VM (compilation, Luau-specific syntax, error line numbers, timeout
+932 tests covering the VM (compilation, Luau-specific syntax, error line numbers, timeout
 and stop), the Roblox object model, value-type maths, the sandbox (including escape
 attempts), the executor APIs, the `debug` library, reflection, the file-backed store, and
 HTTP interception against a real loopback `HttpListener` — real sockets, real status lines,

@@ -14,18 +14,24 @@ namespace Emulator.Core.Api;
 ///   returns the elapsed seconds. Because a script owns its thread for the duration of
 ///   a run, a blocking sleep is observationally the same as yielding to a scheduler
 ///   that has nothing else to run.
-/// * <c>task.spawn</c> creates a Luau thread and resumes it immediately, which is what
-///   Roblox does - the body runs until its first yield before the caller continues.
-/// * <c>task.defer</c> and <c>task.delay</c> queue work that <see cref="Drain"/> runs
-///   after the main chunk returns. The queue is owned by the emulator rather than the
-///   VM, so a deferred callback cannot run while the main body is mid-statement.
+/// * <c>task.spawn</c> resumes a thread immediately, which is what Roblox does - the body
+///   runs until its first yield before the caller continues.
+/// * <c>task.defer</c> and <c>task.delay</c> queue a thread that <see cref="Drain"/>
+///   resumes when it is due: during a <c>task.wait</c>, or after the main chunk returns.
+///   The queue is owned by the emulator rather than the VM, so a deferred callback cannot
+///   run while the main body is mid-statement.
 ///
-/// What this does not reproduce: true parallelism, frame-accurate ordering, and
-/// resumption of a thread that yielded on something other than task.wait.
+/// What this does not reproduce: true parallelism, frame-accurate ordering, and a
+/// <c>task.wait</c> that hands control back. The waiting thread is blocked rather than
+/// suspended, so it is still running as far as <c>task.cancel</c> is concerned.
 /// </remarks>
 public sealed class TaskApi : IApiModule
 {
-    private sealed record ScheduledCall(int FunctionRef, double DueAt, int[] ArgumentRefs);
+    /// <param name="ArgumentRefs">
+    /// Held here rather than pushed onto the thread when it is queued, because a suspended
+    /// coroutine can be resumed by something else first and would receive them.
+    /// </param>
+    private sealed record ScheduledCall(int ThreadRef, IntPtr Thread, double DueAt, int[] ArgumentRefs);
 
     private readonly List<ScheduledCall> _queue = [];
     private LuauVm? _vm;
@@ -42,16 +48,25 @@ public sealed class TaskApi : IApiModule
     {
         _vm = context.Vm;
         context.DeferCall = (lua, functionArg, firstExtraArg) =>
-            Enqueue(lua, dueAt: 0, functionArg, firstExtraArg);
+        {
+            Schedule(lua, dueAt: 0, functionArg, firstExtraArg);
+            lua.Pop();
+        };
+
+        context.BlockUntil = (lua, finished) => PassTime(lua, context, double.PositiveInfinity, finished);
+
+        // Not while draining: the queue is not re-entered, so nothing in it can run until
+        // whoever is asking has returned.
+        context.HasRunnableTasks = () => !_draining && PendingCount > 0;
 
         L.CreateTable(0, 5);
         int taskIdx = L.AbsIndex(-1);
 
         L.SetHostFunction(taskIdx, "wait", lua => Wait(lua, context));
         L.SetHostFunction(taskIdx, "spawn", lua => Spawn(lua, context));
-        L.SetHostFunction(taskIdx, "defer", lua => Defer(lua, context, immediate: true));
-        L.SetHostFunction(taskIdx, "delay", lua => Delay(lua, context));
-        L.SetHostFunction(taskIdx, "cancel", lua => Cancel(lua, context));
+        L.SetHostFunction(taskIdx, "defer", Defer);
+        L.SetHostFunction(taskIdx, "delay", Delay);
+        L.SetHostFunction(taskIdx, "cancel", Cancel);
         L.SetHostFunction(taskIdx, "desynchronize", _ => 0);
         L.SetHostFunction(taskIdx, "synchronize", _ => 0);
 
@@ -61,23 +76,40 @@ public sealed class TaskApi : IApiModule
         // code still uses them, and they are trivially expressible in terms of the above.
         L.SetGlobalHostFunction("wait", lua => Wait(lua, context));
         L.SetGlobalHostFunction("spawn", lua => Spawn(lua, context));
-        L.SetGlobalHostFunction("delay", lua => Delay(lua, context));
+        L.SetGlobalHostFunction("delay", Delay);
     }
 
     private int Wait(Lua L, ExecutorContext context)
     {
         double requested = L.OptNumber(1, 0);
-        double seconds = Math.Max(requested, MinimumWait);
-
         double started = Lua.Clock();
 
-        // Sleep in slices so that Stop takes effect promptly. A single long sleep would
+        if (PassTime(L, context, started + Math.Max(requested, MinimumWait)) is { } interrupted)
+            return L.RaiseError(interrupted);
+
+        L.PushNumber(Lua.Clock() - started);
+        return 1;
+    }
+
+    /// <summary>
+    /// Blocks the script while the emulator's clock runs, until <paramref name="until"/>
+    /// or until <paramref name="finished"/> says so.
+    /// </summary>
+    /// <returns>
+    /// Null, or the message to raise if the run was stopped or ran out of time first. It
+    /// has to be raised rather than returned from quietly: nothing here is a VM safepoint,
+    /// so a script that waits in a loop would otherwise only find out between waits.
+    /// </returns>
+    private string? PassTime(Lua L, ExecutorContext context, double until, Func<bool>? finished = null)
+    {
+        // Slept in slices so that Stop takes effect promptly. A single long sleep would
         // keep the script thread parked past a stop request, making the Stop button feel
         // broken on a script that waits for minutes.
         const int SliceMs = 25;
-        while (true)
+
+        while (finished is null || !finished())
         {
-            double remaining = seconds - (Lua.Clock() - started);
+            double remaining = until - Lua.Clock();
             if (remaining <= 0)
                 break;
 
@@ -89,36 +121,37 @@ public sealed class TaskApi : IApiModule
             // are therefore advanced per slice rather than only after the chunk returns,
             // which is also what makes Debris:AddItem and a tween's Completed observable
             // to the script that set them up.
-            Drain(context, TimeSpan.FromSeconds(Math.Max(0, seconds - (Lua.Clock() - started))));
+            // Bounded to about a slice, so a callback that keeps deferring itself cannot
+            // hold up the frames.
+            Drain(context, Math.Min(until, Lua.Clock() + (SliceMs / 1000.0)));
             context.StepFrame?.Invoke(L);
 
-            if (context.StopRequested)
-                break;
+            RunLimit limit = context.Vm.Limit;
+            if (limit != RunLimit.None)
+                return LuauVm.DescribeLimit(limit);
         }
 
-        L.PushNumber(Lua.Clock() - started);
-        return 1;
+        return null;
     }
 
     /// <summary>
-    /// Starts <paramref name="L"/>'s first argument on a new Luau thread immediately.
+    /// Resumes <paramref name="L"/>'s first argument immediately, on a new thread if it is
+    /// a function.
     /// </summary>
     private static int Spawn(Lua L, ExecutorContext context)
     {
-        if (!L.IsFunction(1))
-            return L.RaiseError("task.spawn expects a function as its first argument");
+        CheckCallee(L, 1);
 
         int argumentCount = L.Top - 1;
+        Lua thread = PushThreadFor(L, 1);
 
-        Lua thread = L.NewThread();          // pushes the thread
-        L.PushValue(1);                       // the function
-        L.XMove(thread, 1);                   // move it to the new thread
+        if (L.CoStatus(thread) is var state and not LuaCoStatus.Suspended)
+            return L.RaiseError($"task.spawn: cannot resume a {Describe(state)} coroutine");
+
+        thread.RawCheckStack(argumentCount);
 
         for (int i = 0; i < argumentCount; i++)
-        {
-            L.PushValue(2 + i);
-            L.XMove(thread, 1);
-        }
+            L.XPush(thread, 2 + i);
 
         LuaStatus status = thread.Resume(L, argumentCount);
 
@@ -133,93 +166,117 @@ public sealed class TaskApi : IApiModule
         return 1;
     }
 
-    private int Defer(Lua L, ExecutorContext context, bool immediate)
+    private int Defer(Lua L)
     {
-        if (!L.IsFunction(1))
-            return L.RaiseError("task.defer expects a function as its first argument");
-
-        Enqueue(L, dueAt: 0, functionArg: 1, firstExtraArg: 2);
-        L.PushNil();
+        CheckCallee(L, 1);
+        Schedule(L, dueAt: 0, calleeArg: 1, firstExtraArg: 2);
         return 1;
     }
 
-    private int Delay(Lua L, ExecutorContext context)
+    private int Delay(Lua L)
     {
         // Roblox's signature is delay(duration, callback); task.delay matches it.
         double seconds = L.CheckNumber(1);
 
-        if (!L.IsFunction(2))
-            return L.RaiseError("task.delay expects a function as its second argument");
-
-        Enqueue(L, dueAt: Lua.Clock() + seconds, functionArg: 2, firstExtraArg: 3);
-        L.PushNil();
+        CheckCallee(L, 2);
+        Schedule(L, dueAt: Lua.Clock() + seconds, calleeArg: 2, firstExtraArg: 3);
         return 1;
     }
 
-    private int Cancel(Lua L, ExecutorContext context)
+    private static void CheckCallee(Lua L, int arg)
     {
-        // A queued call is identified by the function it holds, which is the only handle
-        // the emulator hands out. Cancelling a running thread is not supported.
-        if (!L.IsFunction(1) && L.TypeOf(1) != LuaType.Thread)
-            return L.RaiseError("task.cancel expects a thread or function");
+        if (L.TypeOf(arg) is not (LuaType.Function or LuaType.Thread))
+            throw new LuauArgumentException(arg, "function or thread", L.TypeName(arg));
+    }
 
-        if (L.TypeOf(1) == LuaType.Thread)
+    /// <summary>
+    /// Pushes the thread that will run the value at <paramref name="calleeArg"/>: that
+    /// value if it is a thread, or a new one with the function loaded and not yet started.
+    /// </summary>
+    private static Lua PushThreadFor(Lua L, int calleeArg)
+    {
+        if (L.TypeOf(calleeArg) == LuaType.Thread)
         {
-            context.NoteApproximated(
-                "task.cancel",
-                "cancelling a running thread is not supported; only queued task.defer/task.delay callbacks can be cancelled");
-            return 0;
+            L.PushValue(calleeArg);
+            return L.ToThread(-1);
         }
 
-        IntPtr target = L.ToPointer(1);
+        Lua thread = L.NewThread();
+        L.XPush(thread, calleeArg);
+        return thread;
+    }
+
+    private static string Describe(LuaCoStatus state) =>
+        state is LuaCoStatus.Running or LuaCoStatus.Normal ? "running" : "dead";
+
+    private int Cancel(Lua L)
+    {
+        if (L.TypeOf(1) != LuaType.Thread)
+            throw new LuauArgumentException(1, "thread", L.TypeName(1));
+
+        Lua thread = L.ToThread(1);
+        LuaCoStatus state = L.CoStatus(thread);
+
+        // Roblox raises for these too. What differs is that a thread inside task.wait is
+        // one of them here, which is worth saying because it is not one there.
+        if (state is LuaCoStatus.Running or LuaCoStatus.Normal)
+        {
+            return L.RaiseError(
+                "task.cancel: cannot cancel a running thread. A thread inside task.wait counts " +
+                "as running in this emulator, because the wait blocks instead of yielding");
+        }
 
         lock (_queue)
         {
             for (int i = _queue.Count - 1; i >= 0; i--)
             {
-                L.GetRef(_queue[i].FunctionRef);
-                bool match = L.ToPointer(-1) == target;
-                L.Pop();
+                if (_queue[i].Thread != thread.State)
+                    continue;
 
-                if (match)
-                {
-                    Release(L, _queue[i]);
-                    _queue.RemoveAt(i);
-                }
+                Release(L, _queue[i]);
+                _queue.RemoveAt(i);
             }
         }
+
+        if (state == LuaCoStatus.Suspended)
+            thread.ResetThread();
 
         return 0;
     }
 
-    private void Enqueue(Lua L, double dueAt, int functionArg, int firstExtraArg)
+    /// <summary>Queues a thread to be resumed at <paramref name="dueAt"/>, and pushes it.</summary>
+    private void Schedule(Lua L, double dueAt, int calleeArg, int firstExtraArg)
     {
         int extra = Math.Max(0, L.Top - firstExtraArg + 1);
         var argumentRefs = new int[extra];
 
         for (int i = 0; i < extra; i++)
-        {
-            L.PushValue(firstExtraArg + i);
-            argumentRefs[i] = L.Ref(-1);
-            L.Pop();
-        }
+            argumentRefs[i] = L.Ref(firstExtraArg + i);
 
-        L.PushValue(functionArg);
-        int functionRef = L.Ref(-1);
-        L.Pop();
+        Lua thread = PushThreadFor(L, calleeArg);
+        int threadRef = L.Ref(-1);
 
         lock (_queue)
         {
-            _queue.Add(new ScheduledCall(functionRef, dueAt, argumentRefs));
+            _queue.Add(new ScheduledCall(threadRef, thread.State, dueAt, argumentRefs));
         }
     }
 
     /// <summary>
-    /// Runs queued <c>task.defer</c> and <c>task.delay</c> callbacks until the queue is
-    /// empty. Called by the script host once the main chunk has returned.
+    /// Resumes the queued threads that are due, including any that those queue in turn.
     /// </summary>
-    /// <returns>The number of callbacks that ran.</returns>
-    public int Drain(ExecutorContext context, TimeSpan budget)
+    /// <param name="deadline">
+    /// When to stop taking on more, on <see cref="Lua.Clock"/>. Whatever was already due on
+    /// entry runs regardless, or the last slice of a wait, which has no time left, would
+    /// run nothing.
+    /// </param>
+    /// <remarks>
+    /// Returns as soon as nothing is due, leaving later work queued. It must not sleep
+    /// until that is due: the callers are what advance frames and tweens, and a pending
+    /// <c>task.delay</c> would hold them all still until it fired.
+    /// </remarks>
+    /// <returns>The number of threads resumed.</returns>
+    public int Drain(ExecutorContext context, double deadline)
     {
         if (_vm is null)
             return 0;
@@ -231,14 +288,20 @@ public sealed class TaskApi : IApiModule
             return 0;
 
         Lua L = _vm.Main;
-        double deadline = Lua.Clock() + budget.TotalSeconds;
+        int dueOnEntry = CountDue();
         int executed = 0;
 
         _draining = true;
 
         try
         {
-            executed = DrainUntil(L, context, deadline);
+            while (context.Vm.Limit == RunLimit.None &&
+                   (executed < dueOnEntry || Lua.Clock() <= deadline) &&
+                   TakeNextDue() is { } next)
+            {
+                RunScheduled(L, context, next);
+                executed++;
+            }
         }
         finally
         {
@@ -250,72 +313,48 @@ public sealed class TaskApi : IApiModule
 
     private bool _draining;
 
-    private int DrainUntil(Lua L, ExecutorContext context, double deadline)
+    private int CountDue()
     {
-        int executed = 0;
+        double now = Lua.Clock();
 
-        while (true)
-        {
-            if (context.StopRequested || Lua.Clock() > deadline)
-                break;
-
-            ScheduledCall? next = TakeNextDue();
-            if (next is null)
-            {
-                if (!HasPending())
-                    break;
-
-                // Only delayed work remains; wait for the soonest due time rather than
-                // spinning on the clock.
-                Thread.Sleep(5);
-                continue;
-            }
-
-            RunScheduled(L, context, next);
-            executed++;
-        }
-
-        return executed;
-    }
-
-    private bool HasPending()
-    {
         lock (_queue)
         {
-            return _queue.Count > 0;
+            return _queue.Count(call => call.DueAt <= now);
         }
     }
 
+    /// <summary>Takes the call that has been due longest, oldest first among equals.</summary>
     private ScheduledCall? TakeNextDue()
     {
         double now = Lua.Clock();
 
         lock (_queue)
         {
-            for (int i = 0; i < _queue.Count; i++)
-            {
-                if (_queue[i].DueAt <= now)
-                {
-                    ScheduledCall call = _queue[i];
-                    _queue.RemoveAt(i);
-                    return call;
-                }
-            }
-        }
+            ScheduledCall? next = _queue.Where(call => call.DueAt <= now).MinBy(call => call.DueAt);
 
-        return null;
+            if (next is not null)
+                _queue.Remove(next);
+
+            return next;
+        }
     }
 
-    private void RunScheduled(Lua L, ExecutorContext context, ScheduledCall call)
+    private static void RunScheduled(Lua L, ExecutorContext context, ScheduledCall call)
     {
         int baseTop = L.Top;
 
         try
         {
-            Lua thread = L.NewThread();
+            L.GetRef(call.ThreadRef);
+            Lua thread = L.ToThread(-1);
 
-            L.GetRef(call.FunctionRef);
-            L.XMove(thread, 1);
+            if (L.CoStatus(thread) is var state and not LuaCoStatus.Suspended)
+            {
+                context.Console.Error($"scheduled callback failed: cannot resume a {Describe(state)} coroutine");
+                return;
+            }
+
+            thread.RawCheckStack(call.ArgumentRefs.Length);
 
             foreach (int argumentRef in call.ArgumentRefs)
             {
@@ -340,7 +379,7 @@ public sealed class TaskApi : IApiModule
 
     private static void Release(Lua L, ScheduledCall call)
     {
-        L.Unref(call.FunctionRef);
+        L.Unref(call.ThreadRef);
         foreach (int argumentRef in call.ArgumentRefs)
             L.Unref(argumentRef);
     }
