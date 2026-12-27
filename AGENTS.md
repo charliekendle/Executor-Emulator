@@ -214,21 +214,22 @@ Also: keep the stack-balance assertion in `ExecutorEnvironment`. It has caught a
 ## Finishing a piece of work
 
 Every time you finish a piece of work — a feature, a fix, a round, anything you are about
-to report as done — bring all four documents into step **before** you write the report, not
+to report as done — bring these documents into step **before** you write the report, not
 after and not when asked:
 
 | File | Tracked? | What it needs |
 |---|---|---|
 | `HANDOFF.md` | no (gitignored) | A new round section at the top: a table of what changed and where, the new test count, the decisions worth not reversing, what you verified against unfixed code, and anything you got wrong and corrected. Also update the "Current state" block and the "Next work" list. |
 | `NEW_PROMPT.md` | no (gitignored) | Rewritten for whoever picks the project up next: current state, test count, what the last round did so they do not redo it, the task list re-prioritised, and anything newly ruled out. It is a prompt, so it is addressed to them, not a changelog. |
-| `README.md` | **yes** | The user-facing description. New APIs get a row or a section; the test count and the "Not implemented" list get corrected; any claim this round made false gets fixed. |
+| `docs/` | **yes** | The detail. New APIs get a row or a section in `api.md`; "Not implemented" and the limits are in `fidelity.md`; `security.md` and `roadmap.md` cover the rest. Any claim this round made false gets fixed. |
+| `README.md` | **yes** | The short front page. Change it only when something on it becomes false or a headline feature lands. **Do not add API detail or a test count to it**: it had grown to 1,074 lines that way and was cut back on purpose. |
 | `AGENTS.md` | **yes** | This file. A new landmine if the work found one, and the house rules if the work changed how to work here. |
 
 Why it is a rule: **every one of these files has been wrong at some point** — the README
 has claimed the wrong test count twice, listed `filtergc` as missing a round after it
 landed, and said input events never fire when they had started to. A stale doc costs the
 next session more than the work itself did, because it is believed. If the work changed
-what is true, say so in all four or the change is not finished.
+what is true, say so in all of them or the change is not finished.
 
 Two specifics that are easy to get wrong:
 

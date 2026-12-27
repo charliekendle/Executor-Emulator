@@ -27,7 +27,7 @@ namespace Emulator.Core.Roblox;
 /// pass, which is the same place tweens advance: inside <c>task.wait</c>, and in the pump
 /// after the chunk while there is still work. A script that connects <c>Heartbeat</c> and
 /// then busy-loops without waiting sees no frames, because nothing hands control back -
-/// exactly as the README already says of tweens. A script that connects and waits sees
+/// exactly as docs/api.md already says of tweens. A script that connects and waits sees
 /// about sixty frames a second of waiting.</para>
 ///
 /// <para>What this deliberately does <em>not</em> do is keep the pump alive because a frame

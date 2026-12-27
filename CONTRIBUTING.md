@@ -19,6 +19,34 @@ Measure against the published documentation rather than against any particular v
 implementation, and **don't bring in code from someone else's closed product.** Where
 observed behaviour and the docs disagree, prefer the docs and write down the reasoning.
 
+## Project structure
+
+```
+ExecutorEmulator/
+├─ native/
+│  ├─ LuauHost/           C ABI bridge over the Luau VM (lh_* exports)
+│  ├─ luau/               Fetched on first build; not committed
+│  └─ build-native.ps1
+├─ src/
+│  ├─ Emulator.Luau/      P/Invoke bindings, Lua stack wrapper, VM lifetime
+│  ├─ Emulator.Core/      Executor APIs, sandbox, HTTP interception, Roblox model
+│  │  ├─ Api/             base, task, http, filesystem, environment, hooks,
+│  │                   encoding, loadstring
+│  │  ├─ Http/            interceptor and exchange records
+│  │  ├─ Roblox/          object model, bridge, enums, Prelude.luau
+│  │  └─ Data/            settings, run history and script library on disk
+│  └─ Emulator.App/       WPF front end
+├─ docs/                  API reference, fidelity, security, roadmap
+├─ tests/Emulator.Tests/  the test suite
+└─ build.ps1
+```
+
+The Roblox value types are implemented in `Roblox/Prelude.luau` rather than C#. They are
+pure value types with no host state, so expressing them in Luau is a fraction of the code
+of the equivalent C API calls, and they are compiled by the real Luau compiler at startup.
+`Instance` and the services are backed by a managed object graph instead, so the
+Environment Explorer can render the tree without executing any Luau.
+
 ## Building
 
 Needs MSVC with the C++ workload, CMake 3.20+, Ninja, Git, and the .NET 10 SDK or newer.
@@ -53,6 +81,10 @@ strict about implementations that merely exist, and so is this repository. Concr
   `task.wait` is one, because `task.wait` sleeps the thread rather than yielding.
 - Assertions on Roblox values use Roblox's real numbers, read from the reflection
   database, so a refreshed database reports a change instead of passing silently.
+- Prefer an exact expectation: `lz4decompress(lz4compress(x))` must equal `x` at every length
+  where the format changes shape, and `base64` must round-trip all 256 byte values.
+- Count what can leak. Reassigning a property fifty times must leave the Luau registry the
+  size it was, read through `getreg`.
 
 ## Things that will bite you
 

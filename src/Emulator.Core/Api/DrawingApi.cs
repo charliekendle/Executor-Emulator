@@ -10,7 +10,7 @@ namespace Emulator.Core.Api;
 /// <remarks>
 /// None of it draws. The library needs a renderer over a Roblox viewport and this
 /// emulator never attaches to Roblox, so there is nothing to draw on - the objection in
-/// README's roadmap, unchanged.
+/// docs/roadmap.md, unchanged.
 ///
 /// What changed is the failure. Leaving <c>Drawing</c> absent made a script that reached
 /// for it die on "attempt to index nil with 'new'", which names neither the library nor

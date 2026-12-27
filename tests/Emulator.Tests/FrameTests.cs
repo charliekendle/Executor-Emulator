@@ -174,7 +174,7 @@ public sealed class FrameTests(EmulatorFixture fixture) : IClassFixture<Emulator
     {
         // The documented limit, pinned rather than left to be rediscovered: a frame happens
         // where the emulator lets time pass, and a script that busy-loops hands nothing
-        // back. The same sentence the README already applies to tweens.
+        // back. The same sentence docs/api.md already applies to tweens.
         Assert.Equal("0", Run("""
             local frames = 0
             listen(run.Heartbeat, function() frames = frames + 1 end)
