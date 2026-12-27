@@ -63,8 +63,9 @@ right.
 
 These were taken before the window was restyled, so the current one looks different.
 
-<img width="1919" height="999" alt="image" src="https://github.com/user-attachments/assets/f6219913-17bc-4a33-a55a-7af7f9e33bf3" />
-<img width="1918" height="1009" alt="image" src="https://github.com/user-attachments/assets/3e8a7b40-e7ff-4ae0-bff0-85a905fe996c" />
+<img width="1917" height="1009" alt="image" src="https://github.com/user-attachments/assets/ecaa9b88-a338-4eea-a414-9cc5c4ce27ba" />
+
+<img width="1917" height="1003" alt="image" src="https://github.com/user-attachments/assets/a2c70234-7daf-4c21-99ad-d57f9f45480b" />
 
 ---
 
