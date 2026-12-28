@@ -20,15 +20,21 @@ namespace Emulator.Core.Api;
 ///   it replaces. The instruction that reads a slot assumes the type: a string constant
 ///   reached by NAMECALL or GETTABLEKS, turned into a number, is read as a TString
 ///   regardless.
-/// * every function here refuses a C closure, as sUNC specifies. A C closure has no
-///   prototype, so there is nothing to read; its upvalues could be read, but sUNC
-///   excludes that and this follows it.
+/// * every function that reads a prototype refuses a C closure, as sUNC specifies. A C
+///   closure has no prototype, so there is nothing to read; its upvalues could be read,
+///   but sUNC excludes that and this follows it. <c>getinfo</c> is the exception and is
+///   not a contradiction: it reads the call info, which a C closure has, and UNC's page
+///   defines what it answers for one.
 ///
 /// The second of those means <c>debug.getupvalues</c> cannot be used to count a
 /// <c>newcclosure</c> wrapper's upvalues, which is what <c>NewCClosureHasNoUpvalues</c>
 /// does from managed code. That test stays where it is.
 /// </remarks>
-public sealed class DebugApi : IApiModule
+/// <para>
+/// The <em>engine</em> half - the profiler markers and the memory categories, which a
+/// real client has and an executor does not add - is in <c>DebugApi.Engine.cs</c>.
+/// </para>
+public sealed partial class DebugApi : IApiModule
 {
     public string Name => "debug";
 
@@ -44,6 +50,8 @@ public sealed class DebugApi : IApiModule
 
         int debugIdx = L.AbsIndex(-1);
 
+        context.Vm.HostFunctionScope = "debug";
+
         L.SetHostFunction(debugIdx, "getconstant", GetConstant);
         L.SetHostFunction(debugIdx, "getconstants", GetConstants);
         L.SetHostFunction(debugIdx, "setconstant", SetConstant);
@@ -55,7 +63,25 @@ public sealed class DebugApi : IApiModule
         L.SetHostFunction(debugIdx, "getupvalues", GetUpvalues);
         L.SetHostFunction(debugIdx, "setupvalue", SetUpvalue);
 
+        L.SetHostFunction(debugIdx, "getinfo", GetInfo);
+        L.SetHostFunction(debugIdx, "getregistry", GetRegistry);
+        L.SetHostFunction(debugIdx, "getmetatable", GetMetatable);
+        L.SetHostFunction(debugIdx, "setmetatable", SetMetatable);
+
+        // Two names for one predicate because scripts in the wild probe both - the
+        // commonest line is `debug.isvalidlevel or debug.validlevel`, which only makes
+        // sense if executors disagree about the name. Registered twice rather than
+        // assigned twice, so they are two closures: an alias that is literally the same
+        // object is detectable, which is the house rule the prelude's aliases follow.
+        L.SetHostFunction(debugIdx, "isvalidlevel", IsValidLevel);
+        L.SetHostFunction(debugIdx, "validlevel", IsValidLevel);
+
+        InstallEngineHalf(L, context, debugIdx);
+
+        context.Vm.HostFunctionScope = null;
+
         L.SetGlobal("debug");
+
     }
 
     /// <summary>
@@ -443,5 +469,165 @@ public sealed class DebugApi : IApiModule
         }
 
         return 0;
+    }
+
+    // ------------------------------------------------- the rest of the library
+
+    /// <summary><c>debug.getinfo(f | level)</c>.</summary>
+    /// <remarks>
+    /// The nine keys are UNC's, which is the only source that defines them: sUNC does not
+    /// document <c>getinfo</c> at all, and Roblox's own <c>debug.info</c> returns a tuple
+    /// rather than a table. <c>is_vararg</c> is a number there, 1 or 0, not a boolean.
+    ///
+    /// This is the one function in the file that describes a C closure instead of refusing
+    /// one: UNC's page says <c>what</c> is "C" for a C function and that
+    /// <c>numparams</c> is always 0 for one, so refusing would contradict the contract. It
+    /// can afford to, because it reads the call info rather than a prototype.
+    ///
+    /// A level and a function are not the same question. For a level the VM has a call
+    /// frame, so <c>currentline</c> is the line executing in it; for a function there is
+    /// none, and Luau answers with the line the function is defined on. Both are passed
+    /// straight through rather than normalised, because that is what Roblox's
+    /// <c>debug.info</c> does with the same two argument forms.
+    ///
+    /// <c>nups</c> for one of this emulator's own host functions is one higher than a
+    /// script would expect: every host function is the same native trampoline and carries
+    /// the managed function's id as its first Luau upvalue (landmine 24). Nothing can be
+    /// done about that without hiding an upvalue the VM really has.
+    /// </remarks>
+    private static int GetInfo(Lua L)
+    {
+        int level;
+        int funcIdx;
+
+        if (L.IsFunction(1))
+        {
+            // A negative level is a stack index holding a function. Index 1 sits at the
+            // frame's base, so its level is its distance below the top.
+            funcIdx = 1;
+            level = 1 - 1 - L.Top;
+        }
+        else if (L.IsNumber(1))
+        {
+            if (!TryWholeNumber(L, 1, out level) || level < 0)
+                return L.RaiseError($"debug.getinfo: '{L.CheckNumber(1)}' is not a usable stack level");
+
+            if (!L.PushFunctionAtLevel(level))
+                return L.RaiseError($"debug.getinfo: there is no function at stack level {level}");
+
+            funcIdx = L.Top;
+        }
+        else
+        {
+            return L.RaiseError("debug.getinfo expects a function or a stack level as its first argument");
+        }
+
+        if (!L.GetInfoEx(level, out LuaFunctionInfo info))
+            return L.RaiseError("debug.getinfo: there is no function or call frame to describe");
+
+        L.CreateTable(0, 9);
+        int tableIdx = L.AbsIndex(-1);
+
+        L.PushString(info.Source);
+        L.RawSetField(tableIdx, "source");
+
+        L.PushString(info.ShortSource);
+        L.RawSetField(tableIdx, "short_src");
+
+        L.PushString(info.Name);
+        L.RawSetField(tableIdx, "name");
+
+        L.PushString(info.What);
+        L.RawSetField(tableIdx, "what");
+
+        L.PushInteger(info.CurrentLine);
+        L.RawSetField(tableIdx, "currentline");
+
+        L.PushInteger(info.Upvalues);
+        L.RawSetField(tableIdx, "nups");
+
+        L.PushInteger(info.Parameters);
+        L.RawSetField(tableIdx, "numparams");
+
+        L.PushInteger(info.IsVararg ? 1 : 0);
+        L.RawSetField(tableIdx, "is_vararg");
+
+        L.PushValue(funcIdx);
+        L.RawSetField(tableIdx, "func");
+
+        return 1;
+    }
+
+    /// <summary><c>debug.getregistry()</c>, the same table the global <c>getreg</c> answers.</summary>
+    private static int GetRegistry(Lua L)
+    {
+        L.PushValue(Lua.RegistryIndex);
+        return 1;
+    }
+
+    /// <summary><c>debug.getmetatable(value)</c>: the raw metatable, <c>__metatable</c> ignored.</summary>
+    /// <remarks>
+    /// No documentation names this one, which is why it was first installed on reasoning:
+    /// <c>debug.setmetatable</c> is documented, the two come from the same Lua 5.1 surface,
+    /// and an absent global is an unnamed refusal. It has since been corroborated - Luraph's
+    /// anti-tamper module, written against real executors, expects <c>getmetatable</c> among
+    /// the 27 keys it requires a real <c>debug</c> table to yield. <c>docs/fidelity.md</c>
+    /// records that measurement and the correction.
+
+    /// </remarks>
+    private static int GetMetatable(Lua L)
+    {
+        if (!L.GetMetatable(1))
+            L.PushNil();
+
+        return 1;
+    }
+
+    /// <summary><c>debug.setmetatable(t, metatable)</c>. Answers with the table.</summary>
+    /// <remarks>
+    /// Only a table or a userdata, which is narrower than Lua 5.1's version of this
+    /// function and deliberately so. <c>lua_setmetatable</c> on anything else writes the
+    /// *type's* shared metatable, so <c>debug.setmetatable(5, mt)</c> would quietly change
+    /// every number in the VM - and with no argument at all it would do that to the nil
+    /// type, since a release build checks nothing (landmine 14). Fluxus, the only executor
+    /// that documents the function, types the first argument as a table.
+    /// </remarks>
+    private static int SetMetatable(Lua L)
+    {
+        if (L.TypeOf(1) is not (LuaType.Table or LuaType.Userdata))
+        {
+            return L.RaiseError(
+                $"debug.setmetatable expects a table or a userdata, got {L.TypeName(1)}. Setting the " +
+                "metatable of any other value sets it for that whole type in the VM, which is a " +
+                "change to every value of it rather than to the one passed.");
+        }
+
+        L.CheckTable(2);
+        L.PushValue(2);
+        L.SetMetatable(1);
+        L.PushValue(1);
+        return 1;
+    }
+
+    /// <summary><c>debug.isvalidlevel(level)</c>, also reachable as <c>validlevel</c>.</summary>
+    /// <remarks>
+    /// A predicate, so a level that is simply out of range answers false rather than
+    /// raising - including a negative one, which would otherwise reach
+    /// <c>lua_getinfo</c>'s stack-index form and describe a value on the stack. A level
+    /// that is not a number at all is a mistake in the caller and raises.
+    ///
+    /// Level numbering is the rest of the library's: 1 is the function that called in.
+    /// </remarks>
+    private static int IsValidLevel(Lua L)
+    {
+        if (!TryWholeNumber(L, 1, out int level))
+        {
+            return L.RaiseError(
+                "debug.isvalidlevel: the level must be a whole number");
+        }
+
+        // Reads the call info and pushes nothing, so there is no stack to unwind here.
+        L.PushBoolean(level >= 0 && L.GetInfo(level, out _, out _, out _));
+        return 1;
     }
 }

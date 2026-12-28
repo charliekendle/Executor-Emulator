@@ -23,51 +23,70 @@ public sealed class MonetizationTests(EmulatorFixture fixture) : IClassFixture<E
 {
     // ------------------------------------------------------------- refusals
 
-    [Theory]
-    [InlineData("PromptPurchase", "game:GetService('MarketplaceService'):PromptPurchase(game.Players.LocalPlayer, 1818)")]
-    [InlineData("PromptGamePassPurchase", "game:GetService('MarketplaceService'):PromptGamePassPurchase(game.Players.LocalPlayer, 1)")]
-    [InlineData("PromptProductPurchase", "game:GetService('MarketplaceService'):PromptProductPurchase(game.Players.LocalPlayer, 1)")]
-    [InlineData("PromptVIPServerPurchase", "game:GetService('MarketplaceService'):PromptVIPServerPurchase(game.Players.LocalPlayer)")]
-    [InlineData("OpenShop", "game:GetService('MarketplaceService'):OpenShop(game.Players.LocalPlayer)")]
-    public void EveryPurchasePromptRefusesAndSaysThereIsNothingToCharge(string member, string call)
+    [Fact]
+    public void EveryPurchasePromptRefusesAndSaysThereIsNothingToCharge()
     {
-        string error = fixture.Error(call);
+        (string Member, string Arguments)[] calls =
+        [
+            ("PromptPurchase", "(game.Players.LocalPlayer, 1818)"),
+            ("PromptGamePassPurchase", "(game.Players.LocalPlayer, 1)"),
+            ("PromptProductPurchase", "(game.Players.LocalPlayer, 1)"),
+            ("PromptVIPServerPurchase", "(game.Players.LocalPlayer)"),
+            ("OpenShop", "(game.Players.LocalPlayer)"),
+        ];
 
-        Assert.Contains(member, error);
-        Assert.Contains("no purchase UI", error);
-        Assert.Contains("charged", error);
+        foreach ((string member, string arguments) in calls)
+        {
+            string error = fixture.Error($"game:GetService('MarketplaceService'):{member}{arguments}");
+
+            Assert.Contains(member, error);
+            Assert.Contains("no purchase UI", error);
+            Assert.Contains("charged", error);
+        }
     }
 
-    [Theory]
-    [InlineData("PlayerOwnsAsset", "game:GetService('MarketplaceService'):PlayerOwnsAsset(game.Players.LocalPlayer, 1818)")]
-    [InlineData("UserOwnsGamePassAsync", "game:GetService('MarketplaceService'):UserOwnsGamePassAsync(1, 1)")]
-    [InlineData("PlayerOwnsBundleAsync", "game:GetService('MarketplaceService'):PlayerOwnsBundleAsync(game.Players.LocalPlayer, 192)")]
-    public void OwnershipQueriesRefuseBecauseTheInventoryApiNeedsCredentials(string member, string call)
+    [Fact]
+    public void OwnershipQueriesRefuseBecauseTheInventoryApiNeedsCredentials()
     {
-        // The reason is measured, not assumed: an anonymous request to the inventory API
-        // answers 403, which is why this cannot be implemented the way GetProductInfo was.
-        string error = fixture.Error(call);
+        (string Member, string Arguments)[] calls =
+        [
+            ("PlayerOwnsAsset", "(game.Players.LocalPlayer, 1818)"),
+            ("UserOwnsGamePassAsync", "(1, 1)"),
+            ("PlayerOwnsBundleAsync", "(game.Players.LocalPlayer, 192)"),
+        ];
 
-        Assert.Contains(member, error);
-        Assert.Contains("403", error);
-        Assert.Contains("invented", error);
+        foreach ((string member, string arguments) in calls)
+        {
+            string error = fixture.Error($"game:GetService('MarketplaceService'):{member}{arguments}");
+
+            Assert.Contains(member, error);
+            Assert.Contains("403", error);
+            Assert.Contains("invented", error);
+        }
     }
 
-    [Theory]
-    [InlineData("Teleport", "game:GetService('TeleportService'):Teleport(1818)")]
-    [InlineData("TeleportAsync", "game:GetService('TeleportService'):TeleportAsync(1818, {})")]
-    [InlineData("TeleportToPlaceInstance", "game:GetService('TeleportService'):TeleportToPlaceInstance(1818, 'x')")]
-    [InlineData("TeleportToPrivateServer", "game:GetService('TeleportService'):TeleportToPrivateServer(1818, 'x', {})")]
-    [InlineData("TeleportToSpawnByName", "game:GetService('TeleportService'):TeleportToSpawnByName(1818, 'Spawn')")]
-    public void EveryTeleportRefusesAndSaysThereIsNowhereToGo(string member, string call)
+    [Fact]
+    public void EveryTeleportRefusesAndSaysThereIsNowhereToGo()
     {
-        string error = fixture.Error(call);
+        (string Member, string Arguments)[] calls =
+        [
+            ("Teleport", "(1818)"),
+            ("TeleportAsync", "(1818, {})"),
+            ("TeleportToPlaceInstance", "(1818, 'x')"),
+            ("TeleportToPrivateServer", "(1818, 'x', {})"),
+            ("TeleportToSpawnByName", "(1818, 'Spawn')"),
+        ];
 
-        Assert.Contains(member, error);
-        Assert.Contains("nowhere to go", error);
+        foreach ((string member, string arguments) in calls)
+        {
+            string error = fixture.Error($"game:GetService('TeleportService'):{member}{arguments}");
 
-        // Not the purchase reason. Telling them apart is the point of naming one at all.
-        Assert.DoesNotContain("Robux", error);
+            Assert.Contains(member, error);
+            Assert.Contains("nowhere to go", error);
+
+            // Not the purchase reason. Telling them apart is the point of naming one at all.
+            Assert.DoesNotContain("Robux", error);
+        }
     }
 
     [Fact]
@@ -142,14 +161,6 @@ public sealed class MonetizationTests(EmulatorFixture fixture) : IClassFixture<E
     }
 
     [Fact]
-    public void AnUnsetTeleportSettingIsNil()
-    {
-        Assert.Equal("nil", fixture.Single("""
-            print(tostring(game:GetService("TeleportService"):GetTeleportSetting("never-set")))
-            """));
-    }
-
-    [Fact]
     public void SettingATeleportSettingTwiceOverwritesIt()
     {
         Assert.Equal("second", fixture.Single("""
@@ -207,20 +218,22 @@ public sealed class MonetizationTests(EmulatorFixture fixture) : IClassFixture<E
 
     // ------------------------------------------------------------ the events
 
-    [Theory]
-    [InlineData("MarketplaceService", "PromptPurchaseFinished")]
-    [InlineData("MarketplaceService", "PromptGamePassPurchaseFinished")]
-    [InlineData("MarketplaceService", "PromptProductPurchaseFinished")]
-    [InlineData("MarketplaceService", "PromptPremiumPurchaseFinished")]
-    [InlineData("TeleportService", "TeleportInitFailed")]
-    [InlineData("TeleportService", "LocalPlayerArrivedFromTeleport")]
-    public void TheEventsConnectEvenThoughNoneCanFire(string service, string signal)
+    [Fact]
+    public void TheEventsConnectEvenThoughNoneCanFire()
     {
         // A script connects these during setup. Refusing the connection would stop it
         // before the logic worth reading, which is the same call the input signals made.
-        Assert.Equal("RBXScriptConnection", fixture.Single($"""
-            local c = game:GetService("{service}").{signal}:Connect(function() end)
-            print(typeof(c))
+        Assert.Equal("6", fixture.Single("""
+            local market, teleport = game:GetService("MarketplaceService"), game:GetService("TeleportService")
+            local connected = 0
+            for _, signal in {
+                market.PromptPurchaseFinished, market.PromptGamePassPurchaseFinished,
+                market.PromptProductPurchaseFinished, market.PromptPremiumPurchaseFinished,
+                teleport.TeleportInitFailed, teleport.LocalPlayerArrivedFromTeleport,
+            } do
+                if typeof(signal:Connect(function() end)) == "RBXScriptConnection" then connected += 1 end
+            end
+            print(connected)
             """));
     }
 

@@ -15,16 +15,6 @@ public sealed class UndefinedGlobalTests(EmulatorFixture fixture) : IClassFixtur
         fixture.Diagnostics.Any(e => e.Text.Contains($"'{name}'"));
 
     [Fact]
-    public void ReadingAnUndefinedGlobalReportsItByName()
-    {
-        fixture.Run("""local _ = SomeGlobalThatDoesNotExist""");
-
-        Assert.True(Reported(fixture, "SomeGlobalThatDoesNotExist"),
-            "the undefined global was not reported: " +
-            string.Join(" | ", fixture.Diagnostics.Select(e => e.Text)));
-    }
-
-    [Fact]
     public void TheReportNamesTheGlobalTheIndexErrorDoesNot()
     {
         // The exact shape that sent this round off: the error names 'new' and the
@@ -33,6 +23,24 @@ public sealed class UndefinedGlobalTests(EmulatorFixture fixture) : IClassFixtur
 
         Assert.Contains("attempt to index nil", error);
         Assert.True(Reported(fixture, "NotARealLibrary"));
+    }
+
+    [Fact]
+    public void TheReportNamesWhereTheReadHappened()
+    {
+        // A name with no place is what made 'scratch' unreadable in a 731 KB chunk. The
+        // read is on line 3, and the line is what tells a reader where to look.
+        fixture.Run("""
+            local a = 1
+            local b = 2
+            local c = NotARealLibrary
+            """);
+
+        string note = fixture.Diagnostics.Last(e => e.Text.Contains("NotARealLibrary")).Text;
+
+        Assert.Equal(
+            "script read the global 'NotARealLibrary' at Test:3, which this emulator does not define",
+            note);
     }
 
     [Fact]

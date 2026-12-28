@@ -348,6 +348,14 @@ internal static unsafe partial class LuauNative
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial IntPtr NewUserdataTaggedWithMetatable(IntPtr L, nuint sz, int tag);
 
+    [LibraryImport(Library, EntryPoint = "lh_newbuffer")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial byte* NewBuffer(IntPtr L, nuint sz);
+
+    [LibraryImport(Library, EntryPoint = "lh_tobuffer")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial byte* ToBuffer(IntPtr L, int idx, out nuint len);
+
     // ------------------------------------------------------- hooking / namecall
 
     [LibraryImport(Library, EntryPoint = "lh_hookfunction")]
@@ -574,6 +582,10 @@ internal static unsafe partial class LuauNative
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int ProtoNUps(IntPtr L, int idx);
 
+    [LibraryImport(Library, EntryPoint = "lh_enclosingluaclosure")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial IntPtr EnclosingLuaClosure(IntPtr L, int level);
+
     [LibraryImport(Library, EntryPoint = "lh_stack_size")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int StackSize(IntPtr L, int level);
@@ -602,4 +614,22 @@ internal static unsafe partial class LuauNative
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int GetInfo(
         IntPtr L, int level, byte* what, byte* source, int sourceLen, byte* name, int nameLen, out int currentline);
+
+    [LibraryImport(Library, EntryPoint = "lh_getinfoex")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int GetInfoEx(
+        IntPtr L,
+        int level,
+        byte* source,
+        int sourceLen,
+        byte* shortSrc,
+        int shortSrcLen,
+        byte* name,
+        int nameLen,
+        byte* what,
+        int whatLen,
+        out int currentline,
+        out int nupvals,
+        out int nparams,
+        out int isvararg);
 }

@@ -250,26 +250,4 @@ public sealed class InstanceFireTests(EmulatorFixture fixture) : IClassFixture<E
         Assert.Contains("replicatesignal is not supported by this emulator", error);
         Assert.Contains("no server", error);
     }
-
-    [Fact]
-    public void GetCustomAssetRefusesAndSaysWhy()
-    {
-        string error = fixture.Error("""
-            writefile("asset_probe.txt", "not really an asset")
-            getcustomasset("asset_probe.txt")
-            """);
-
-        Assert.Contains("getcustomasset is not supported by this emulator", error);
-        Assert.Contains("content", error);
-    }
-
-    [Fact]
-    public void TheRefusalsAreCallableRatherThanAbsent()
-    {
-        // The whole point of installing a refusal instead of leaving the name unbound:
-        // "attempt to call a nil value" tells the reader nothing about why.
-        Assert.Equal("function function function", fixture.Single("""
-            print(type(getcallbackvalue), type(replicatesignal), type(getcustomasset))
-            """));
-    }
 }

@@ -78,6 +78,13 @@ public sealed partial class EnvironmentApi : IApiModule
             return 1;
         });
 
+        L.SetGlobalHostFunction("gethwid", lua =>
+        {
+            context.NoteSensitive("gethwid: the script read the emulated hardware id");
+            lua.PushString(context.Settings.Hwid);
+            return 1;
+        });
+
         // These are exact: Luau exposes raw metatable and read-only access directly.
         L.SetGlobalHostFunction("getrawmetatable", lua =>
         {

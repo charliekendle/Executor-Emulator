@@ -176,6 +176,16 @@ public sealed class SandboxTests(EmulatorFixture fixture) : IClassFixture<Emulat
             """);
 
         Assert.Contains("require is disabled", moduleError);
+
+        // And once more for the same reason, with the call left to the caller: a closure
+        // over a module's compiled Source is the same act one step earlier.
+        string loadModuleError = fixture.Error("""
+            local module = Instance.new("ModuleScript")
+            module.Source = "return 1"
+            debug.loadmodule(module)
+            """);
+
+        Assert.Contains("debug.loadmodule is disabled", loadModuleError);
     }
 
     [Fact]

@@ -29,56 +29,27 @@ public sealed class PlaceIconTests
                 """));
     }
 
-    [Theory]
-    [InlineData("Pending")]
-    [InlineData("Blocked")]
-    [InlineData("Error")]
-    public void AnyStateButCompletedIsRefused(string state)
-    {
-        // Each of these still carries an imageUrl, and it points at Roblox's placeholder.
-        // Taking it would put a grey square in the toolbar and call it the place's icon.
-        Assert.Null(Read($$"""
-            {"data":[{"targetId":1,"state":"{{state}}","imageUrl":"https://tr.rbxcdn.com/placeholder"}]}
-            """));
-    }
-
     [Fact]
-    public void AnEmptyDataArrayIsNotAnIcon()
-    {
-        Assert.Null(Read("""{"data":[]}"""));
-    }
-
-    [Fact]
-    public void AResponseWithoutDataIsNotAnIcon()
-    {
-        Assert.Null(Read("""{"errors":[{"code":0,"message":""}]}"""));
-    }
-
-    [Fact]
-    public void AnEntryWithoutAnImageUrlIsNotAnIcon()
-    {
-        Assert.Null(Read("""{"data":[{"targetId":1,"state":"Completed"}]}"""));
-    }
-
-    [Fact]
-    public void AnEntryWithoutAStateIsNotAnIcon()
-    {
-        // Absent is not Completed. A response shape this code does not recognise must not
-        // be read optimistically.
-        Assert.Null(Read("""{"data":[{"targetId":1,"imageUrl":"https://tr.rbxcdn.com/x"}]}"""));
-    }
-
-    [Fact]
-    public void MalformedJsonIsNotAnIcon()
+    public void AnythingElseIsNoIconRatherThanAFailure()
     {
         // The icon is decoration on an identity that already resolved, so a broken
         // response answers "no icon" rather than failing the lookup.
-        Assert.Null(Read("not json at all"));
-    }
+        string[] responses =
+        [
+            // Each of these still carries an imageUrl, and it points at Roblox's placeholder.
+            // Taking it would put a grey square in the toolbar and call it the place's icon.
+            """{"data":[{"targetId":1,"state":"Pending","imageUrl":"https://tr.rbxcdn.com/placeholder"}]}""",
+            """{"data":[{"targetId":1,"state":"Blocked","imageUrl":"https://tr.rbxcdn.com/placeholder"}]}""",
+            """{"data":[{"targetId":1,"state":"Error","imageUrl":"https://tr.rbxcdn.com/placeholder"}]}""",
+            // Absent is not Completed.
+            """{"data":[{"targetId":1,"imageUrl":"https://tr.rbxcdn.com/x"}]}""",
+            """{"data":[{"targetId":1,"state":"Completed"}]}""",
+            """{"data":[]}""",
+            """{"errors":[{"code":0,"message":""}]}""",
+            "not json at all",
+            "",
+        ];
 
-    [Fact]
-    public void AnEmptyBodyIsNotAnIcon()
-    {
-        Assert.Null(PlaceLookup.ReadIconUrl([]));
+        Assert.All(responses, response => Assert.Null(Read(response)));
     }
 }

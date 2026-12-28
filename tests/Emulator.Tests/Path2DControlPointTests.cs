@@ -11,29 +11,11 @@ namespace Emulator.Tests;
 public sealed class Path2DControlPointTests(EmulatorFixture fixture) : IClassFixture<EmulatorFixture>
 {
     [Fact]
-    public void ItExistsAndIsNotReportedAsUndefined()
-    {
-        Assert.Equal("table function", fixture.Single("""
-            print(type(Path2DControlPoint), type(Path2DControlPoint.new))
-            """));
-
-        Assert.DoesNotContain(fixture.Diagnostics, e => e.Text.Contains("Path2DControlPoint"));
-    }
-
-    [Fact]
-    public void TypeofNamesIt()
-    {
-        Assert.Equal("Path2DControlPoint", fixture.Single("""
-            print(typeof(Path2DControlPoint.new()))
-            """));
-    }
-
-    [Fact]
     public void TheNoArgumentFormGivesThreeZeroUDim2s()
     {
         // Not nil: Roblox's no-argument overload has to produce a usable point, and a
         // nil tangent fails later and somewhere unrelated.
-        Assert.Equal("UDim2 UDim2 UDim2 0, 0, 0, 0", fixture.Single("""
+        Assert.Equal("UDim2 UDim2 UDim2 {0, 0}, {0, 0}", fixture.Single("""
             local p = Path2DControlPoint.new()
             print(typeof(p.Position), typeof(p.LeftTangent), typeof(p.RightTangent), tostring(p.Position))
             """));
@@ -42,7 +24,7 @@ public sealed class Path2DControlPointTests(EmulatorFixture fixture) : IClassFix
     [Fact]
     public void ThePositionOnlyFormLeavesTheTangentsZero()
     {
-        Assert.Equal("0.5, 10, 0.25, 4 | 0, 0, 0, 0 | 0, 0, 0, 0", fixture.Single("""
+        Assert.Equal("{0.5, 10}, {0.25, 4} | {0, 0}, {0, 0} | {0, 0}, {0, 0}", fixture.Single("""
             local p = Path2DControlPoint.new(UDim2.new(0.5, 10, 0.25, 4))
             print(tostring(p.Position) .. " | " .. tostring(p.LeftTangent) .. " | " .. tostring(p.RightTangent))
             """));
@@ -51,7 +33,7 @@ public sealed class Path2DControlPointTests(EmulatorFixture fixture) : IClassFix
     [Fact]
     public void TheThreeArgumentFormKeepsAllThree()
     {
-        Assert.Equal("1, 0, 1, 0 | 0, -5, 0, 0 | 0, 5, 0, 0", fixture.Single("""
+        Assert.Equal("{1, 0}, {1, 0} | {0, -5}, {0, 0} | {0, 5}, {0, 0}", fixture.Single("""
             local p = Path2DControlPoint.new(
                 UDim2.new(1, 0, 1, 0),
                 UDim2.new(0, -5, 0, 0),

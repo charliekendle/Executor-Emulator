@@ -27,7 +27,17 @@ public delegate int HostFunction(Lua L);
 /// </remarks>
 internal static unsafe class HostFunctionRegistry
 {
-    private sealed record Entry(IntPtr Owner, string Name, HostFunction Function, bool IsExecutorApi);
+    /// <param name="Name">
+    /// The name the function is registered and pushed under, which is also its Luau debug
+    /// name - bare, as a real client's is: <c>Instance.new</c> answers "new".
+    /// </param>
+    /// <param name="LogName">
+    /// How the environment log writes it, qualified by the table it lives in. The two
+    /// differ because the log's script view has to produce a line that would run, and
+    /// <c>new("Part")</c> would not.
+    /// </param>
+    private sealed record Entry(
+        IntPtr Owner, string Name, string LogName, HostFunction Function, bool IsExecutorApi);
 
     private static readonly ConcurrentDictionary<int, Entry> Entries = new();
 
@@ -41,8 +51,49 @@ internal static unsafe class HostFunctionRegistry
     /// </remarks>
     private static readonly ConcurrentDictionary<IntPtr, bool> Origins = new();
 
+    /// <summary>
+    /// The table the functions a state is currently registering live in, if any. Per
+    /// state for the same reason <see cref="Origins"/> is.
+    /// </summary>
+    private static readonly ConcurrentDictionary<IntPtr, string> Scopes = new();
+
+    /// <summary>
+    /// The tracer watching each state, for the states that have one.
+    /// </summary>
+    /// <remarks>
+    /// Per state for the same reason <see cref="Origins"/> is, and absent rather than
+    /// disabled when nothing is watching: <see cref="Dispatch"/> runs on every call a
+    /// script makes, and an empty dictionary costs it one check.
+    /// </remarks>
+    private static readonly ConcurrentDictionary<IntPtr, IEnvironmentTracer> Tracers = new();
+
     private static int _nextId;
     private static int _dispatchInstalled;
+
+    /// <summary>
+    /// How many host frames deep this thread is, so a tracer can show that one call
+    /// happened inside another.
+    /// </summary>
+    /// <remarks>
+    /// Per thread, not per state: each VM has its own thread, and a coroutine runs on the
+    /// same one. Maintained whether or not anything is watching, which costs an increment
+    /// on a field already in cache - cheaper than branching on the tracer twice.
+    /// </remarks>
+    [ThreadStatic]
+    private static int _depth;
+
+    internal static void SetTracer(IntPtr state, IEnvironmentTracer? tracer)
+    {
+        IntPtr owner = OwnerOf(state);
+
+        if (tracer is null)
+            Tracers.TryRemove(owner, out _);
+        else
+            Tracers[owner] = tracer;
+    }
+
+    internal static IEnvironmentTracer? TracerFor(IntPtr state) =>
+        Tracers.IsEmpty ? null : Tracers.GetValueOrDefault(OwnerOf(state));
 
     /// <summary>
     /// Declares whether the host functions registered next are the executor's own or the
@@ -51,14 +102,34 @@ internal static unsafe class HostFunctionRegistry
     internal static void SetOrigin(IntPtr state, bool isExecutorApi) =>
         Origins[OwnerOf(state)] = isExecutorApi;
 
+    /// <summary>
+    /// Declares the table the host functions registered next live in, so the environment
+    /// log can write <c>Instance.new(…)</c> where the function itself is called "new".
+    /// Null for the globals.
+    /// </summary>
+    internal static void SetScope(IntPtr state, string? scope)
+    {
+        IntPtr owner = OwnerOf(state);
+
+        if (scope is null)
+            Scopes.TryRemove(owner, out _);
+        else
+            Scopes[owner] = scope;
+    }
+
     internal static int Register(IntPtr state, string name, HostFunction function)
     {
         EnsureDispatchInstalled();
 
         IntPtr owner = OwnerOf(state);
 
+        string logName = Scopes.TryGetValue(owner, out string? scope) ? $"{scope}.{name}" : name;
+
         int id = Interlocked.Increment(ref _nextId);
-        Entries[id] = new Entry(owner, name, function, Origins.GetValueOrDefault(owner, true));
+
+        Entries[id] = new Entry(
+            owner, name, logName, function, Origins.GetValueOrDefault(owner, true));
+
         return id;
     }
 
@@ -89,6 +160,7 @@ internal static unsafe class HostFunctionRegistry
         }
 
         Origins.TryRemove(owner, out _);
+        Tracers.TryRemove(owner, out _);
     }
 
     internal static int Count => Entries.Count;
@@ -116,24 +188,142 @@ internal static unsafe class HostFunctionRegistry
         if (!Entries.TryGetValue(id, out Entry? entry))
             return L.RaiseError($"host function #{id} is no longer registered");
 
+        IEnvironmentTracer? tracer = TracerFor(state);
+        int depth = _depth++;
+
         try
         {
-            return entry.Function(L);
+            if (tracer is not null)
+                TraceCall(tracer, L, entry, depth);
+
+            int results = entry.Function(L);
+
+            if (tracer is not null)
+            {
+                // -1 is the error return: the error object is on the stack in place of
+                // results, and this frame is about to raise it natively rather than
+                // throw. It is the path most of the emulated APIs take for an expected
+                // failure (landmine 8), so a tracer that only watched the catch blocks
+                // below would miss nearly every error a script actually sees.
+                if (results < 0)
+                    TraceRaise(tracer, L, entry, depth);
+                else
+                    TraceReturn(tracer, L, entry, results, depth);
+            }
+
+            return results;
         }
         catch (LuauArgumentException ex)
         {
-            return L.RaiseError($"invalid argument #{ex.Argument} to '{entry.Name}' ({ex.Expected} expected, got {ex.Actual})");
+            string message = $"invalid argument #{ex.Argument} to '{entry.Name}' ({ex.Expected} expected, got {ex.Actual})";
+            TraceError(tracer, entry, message, depth);
+            return L.RaiseError(message);
         }
         catch (LuauRaisedException ex)
         {
+            TraceError(tracer, entry, ex.Message, depth);
             return ex.PushError(L);
         }
         catch (Exception ex)
         {
             // A managed bug in an emulated API must surface as a script-visible error
             // rather than tearing down the process.
-            return L.RaiseError($"{entry.Name}: {ex.GetType().Name}: {ex.Message}");
+            string message = $"{entry.Name}: {ex.GetType().Name}: {ex.Message}";
+            TraceError(tracer, entry, message, depth);
+            return L.RaiseError(message);
         }
+        finally
+        {
+            _depth = depth;
+        }
+    }
+
+    // --------------------------------------------------------------- tracing
+
+    /// <summary>
+    /// Reports a call to the tracer, leaving the script unaffected by anything the
+    /// tracer gets wrong.
+    /// </summary>
+    /// <remarks>
+    /// The two guards here are not defensive habit. A tracer that threw would be turned
+    /// into a Luau error by the catch blocks above and so would break the script it is
+    /// watching, and a tracer that left a value on the stack would shift the arguments
+    /// the host function is about to read - or, worse, the results it has already
+    /// counted. Both are reported through <see cref="IEnvironmentTracer.Failed"/>, which
+    /// is loud, rather than passed on to the script, which would be wrong.
+    /// </remarks>
+    private static void TraceCall(IEnvironmentTracer tracer, Lua L, Entry entry, int depth)
+    {
+        int top = L.Top;
+
+        try
+        {
+            tracer.HostCall(L, entry.LogName, entry.IsExecutorApi, depth);
+        }
+        catch (Exception ex)
+        {
+            tracer.Failed(entry.LogName, $"{ex.GetType().Name}: {ex.Message}");
+        }
+
+
+        CheckBalance(tracer, L, entry, top);
+    }
+
+    private static void TraceReturn(IEnvironmentTracer tracer, Lua L, Entry entry, int results, int depth)
+    {
+        int top = L.Top;
+
+        try
+        {
+            tracer.HostReturn(L, entry.LogName, results, depth);
+        }
+        catch (Exception ex)
+        {
+            tracer.Failed(entry.LogName, $"{ex.GetType().Name}: {ex.Message}");
+        }
+
+        CheckBalance(tracer, L, entry, top);
+    }
+
+    /// <summary>
+    /// Reports the error object a host function left on the stack for this frame to
+    /// raise.
+    /// </summary>
+    /// <remarks>
+    /// Read raw: a script can raise any value, and <c>lua_tolstring</c> coerces a number
+    /// in place, which would rewrite the error object on its way out.
+    /// </remarks>
+    private static void TraceRaise(IEnvironmentTracer tracer, Lua L, Entry entry, int depth)
+    {
+        string message = L.TypeOf(-1) == LuaType.String
+            ? L.ToStringValue(-1) ?? ""
+            : $"error object is a {L.TypeName(-1)} value";
+
+        TraceError(tracer, entry, message, depth);
+    }
+
+    private static void TraceError(IEnvironmentTracer? tracer, Entry entry, string message, int depth)
+    {
+        if (tracer is null)
+            return;
+
+        try
+        {
+            tracer.HostError(entry.LogName, message, depth);
+        }
+        catch (Exception ex)
+        {
+            tracer.Failed(entry.LogName, $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void CheckBalance(IEnvironmentTracer tracer, Lua L, Entry entry, int expected)
+    {
+        if (L.Top == expected)
+            return;
+
+        tracer.Failed(entry.LogName, $"the tracer left the stack at {L.Top} where it was {expected}");
+        L.Top = expected;
     }
 }
 

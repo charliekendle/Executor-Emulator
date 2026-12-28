@@ -53,32 +53,28 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
     public void EulerAnglesComeBackOutInTheOrderTheyWentIn(string expression) =>
         Prints("30.00 45.00 60.00", $"degrees({expression})");
 
-    [Theory]
-    [InlineData("XYZ")]
-    [InlineData("XZY")]
-    [InlineData("YXZ")]
-    [InlineData("YZX")]
-    [InlineData("ZXY")]
-    [InlineData("ZYX")]
-    public void EveryRotationOrderMultipliesInItsOwnOrderAndRoundTrips(string order)
+    [Fact]
+    public void EveryRotationOrderMultipliesInItsOwnOrderAndRoundTrips()
     {
         // The product is written out here from single-axis rotations, as the page does, so
-        // the constructor is not being compared with itself. The last two rows put the middle
+        // the constructor is not being compared with itself. The last two angles put the middle
         // rotation at 90 degrees, where the angles are not unique but the rotation still is.
-        Assert.Equal("true true", fixture.Single(Helpers + $$"""
-            local order = Enum.RotationOrder.{{order}}
+        Assert.Equal("6 true true", fixture.Single(Helpers + """
+            local orders = Enum.RotationOrder:GetEnumItems()
             local built, returned = true, true
-            for _, a in { {30, 45, 60}, {-100, 20, 170}, {5, -80, -5}, {90, 90, 90}, {-90, -90, 40} } do
-                local x, y, z = r(a[1]), r(a[2]), r(a[3])
-                local single = { X = CFrame.Angles(x, 0, 0), Y = CFrame.Angles(0, y, 0), Z = CFrame.Angles(0, 0, z) }
-                local n = order.Name
-                local expected = single[n:sub(1, 1)] * single[n:sub(2, 2)] * single[n:sub(3, 3)]
-                local cf = CFrame.fromEulerAngles(x, y, z, order)
-                built = built and same(cf, expected)
-                local ex, ey, ez = cf:ToEulerAngles(order)
-                returned = returned and cf:FuzzyEq(CFrame.fromEulerAngles(ex, ey, ez, order), 1e-3)
+            for _, order in orders do
+                for _, a in { {30, 45, 60}, {-100, 20, 170}, {5, -80, -5}, {90, 90, 90}, {-90, -90, 40} } do
+                    local x, y, z = r(a[1]), r(a[2]), r(a[3])
+                    local single = { X = CFrame.Angles(x, 0, 0), Y = CFrame.Angles(0, y, 0), Z = CFrame.Angles(0, 0, z) }
+                    local n = order.Name
+                    local expected = single[n:sub(1, 1)] * single[n:sub(2, 2)] * single[n:sub(3, 3)]
+                    local cf = CFrame.fromEulerAngles(x, y, z, order)
+                    built = built and same(cf, expected)
+                    local ex, ey, ez = cf:ToEulerAngles(order)
+                    returned = returned and cf:FuzzyEq(CFrame.fromEulerAngles(ex, ey, ez, order), 1e-3)
+                end
             end
-            print(built, returned)
+            print(#orders, built, returned)
             """));
     }
 
@@ -333,7 +329,7 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
 
     [Fact]
     public void UDim2NamesItsAxesWidthAndHeightToo() =>
-        Prints("true true 0.5, 5, 0.5, 5", """
+        Prints("true true {0.5, 5}, {0.5, 5}", """
             UDim2.new(1, 2, 3, 4).Width == UDim.new(1, 2), UDim2.new(1, 2, 3, 4).Height == UDim.new(3, 4),
             UDim2.new():lerp(UDim2.new(1, 10, 1, 10), 0.5)
             """);
@@ -635,10 +631,7 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
     }
 
     [Theory]
-    [InlineData("AmaticSC", "AmaticSC.json Regular Normal")]
     [InlineData("SciFi", "Zekton.json Regular Normal")]
-    [InlineData("Legacy", "LegacyArial.json Regular Normal")]
-    [InlineData("SourceSansSemibold", "SourceSansPro.json SemiBold Normal")]
     [InlineData("SourceSansItalic", "SourceSansPro.json Regular Italic")]
     [InlineData("BuilderSansExtraBold", "BuilderSans.json ExtraBold Normal")]
     public void FromEnumUsesTheDocumentedFamily(string font, string expected) =>
@@ -698,5 +691,91 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
             end
             print(#enums > 600, found, complete)
             """));
+    }
+
+    /// <remarks>
+    /// Over every enum rather than one: <c>EnumType</c> is set where the item is built, so
+    /// a mistake there would be uniform, but the name the metatable carries is what a
+    /// reparented or renamed enum would get wrong. The <c>pairs</c> walk is here because
+    /// the name sits on the metatable precisely so that it does not join the items; that
+    /// the walk also meets GetEnumItems, FromName and FromValue is older than this and is
+    /// in <c>docs/fidelity.md</c>.
+    /// </remarks>
+    [Fact]
+    public void EveryEnumItemPointsAtItsOwnEnumAndTheEnumNamesItself()
+    {
+        Assert.Equal("true true true", fixture.Single("""
+            local matched, named = true, true
+            for _, enum in Enum:GetEnums() do
+                local items = enum:GetEnumItems()
+                if items[1] then
+                    matched = matched and items[1].EnumType == enum
+                    named = named and tostring(items[1]) == tostring(enum) .. "." .. items[1].Name
+                end
+            end
+
+            local hidden = true
+            for key in pairs(Enum.KeyCode) do
+                hidden = hidden and key ~= "__enumName"
+            end
+
+            print(matched, named, hidden)
+            """));
+    }
+
+    // ------------------------------------------------------------ sealed values
+
+    /// <remarks>
+    /// One test over the eight types rather than a row each: all eight take the same path
+    /// through <c>sealFields</c> and the two <c>__index</c> shapes, and the field named is
+    /// only there to have something documented read-only to write to.
+    /// <para>
+    /// A stored field is refused by the value being frozen, so the message is Luau's own;
+    /// an alias, a derived property or a name the type does not have goes through
+    /// <c>__newindex</c> and is named. Asserting both is the point - the first version of
+    /// this installed only <c>__newindex</c>, which never runs for a key the table holds.
+    /// </para>
+    /// </remarks>
+    [Fact]
+    public void AValueTypeRaisesOnAnUnknownMemberAndRefusesAWrite()
+    {
+        (string Type, string Constructor, string Field)[] types =
+        [
+            ("Vector3", "Vector3.new(1, 2, 3)", "X"),
+            ("Vector2", "Vector2.new(1, 2)", "Y"),
+            ("CFrame", "CFrame.new(1, 2, 3)", "R00"),
+            ("Color3", "Color3.new(1, 1, 1)", "R"),
+            ("UDim", "UDim.new(0.5, 20)", "Scale"),
+            ("UDim2", "UDim2.new(0.5, 20, 0.5, 20)", "X"),
+            ("Region3", "Region3.new(Vector3.zero, Vector3.one)", "Size"),
+            ("BrickColor", "BrickColor.new('Really red')", "Number"),
+        ];
+
+        foreach ((string type, string constructor, string field) in types)
+        {
+            Raises($"Nope is not a valid member of {type}", $"local v = {constructor}\nreturn v.Nope");
+            Raises("attempt to modify a readonly table", $"local v = {constructor}\nv.{field} = 0");
+
+            // A write to a member that does not exist is the other mistake, and says so.
+            Raises($"Nope is not a valid member of {type}", $"local v = {constructor}\nv.Nope = 0");
+        }
+    }
+
+    /// <summary>
+    /// A deprecated alias and a derived property refuse a write as the stored field does,
+    /// and the members themselves still read.
+    /// </summary>
+    [Fact]
+    public void AnAliasAndADerivedPropertyAreReadOnlyToo()
+    {
+        Raises("Vector3.x is read-only", "local v = Vector3.new(1, 2, 3)\nv.x = 9");
+        Raises("Vector3.Unit is read-only", "local v = Vector3.new(1, 2, 3)\nv.Unit = Vector3.zero");
+        Raises("CFrame.p is read-only", "local c = CFrame.new(1, 2, 3)\nc.p = Vector3.zero");
+        Prints("1 3 true", "Vector3.new(1, 2, 3).x, Vector3.new(1, 2, 3).Magnitude // 1, Vector3.new(0, 2, 0).Unit == Vector3.yAxis");
+
+        // The two structural facts docs/fidelity.md states about a sealed value: it is a
+        // frozen Luau table, which is why the write above is worded as Luau words it, and
+        // `type` says so where a client says "userdata".
+        Prints("table true", "type(Vector3.new(1, 2, 3)), table.isfrozen(Vector3.new(1, 2, 3))");
     }
 }

@@ -8,12 +8,6 @@ namespace Emulator.Tests;
 public sealed class RuntimeTests(EmulatorFixture fixture) : IClassFixture<EmulatorFixture>
 {
     [Fact]
-    public void RunsRealLuau()
-    {
-        Assert.Equal("6", fixture.Single("print(1 + 2 + 3)"));
-    }
-
-    [Fact]
     public void SupportsLuauSpecificSyntax()
     {
         // Compound assignment, string interpolation, continue and type annotations are

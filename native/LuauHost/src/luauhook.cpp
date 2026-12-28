@@ -890,3 +890,44 @@ LH_API int32_t LH_CALL lh_proto_nups(lua_State* L, int32_t idx)
     Proto* p = lh_proto_at(L, idx, &status);
     return p ? p->nups : status;
 }
+
+// ---------------------------------------------------------------------------
+// call attribution, for the environment log's script view
+//
+// The log reconstructs a script as Luau, which means a call has to be filed under the
+// function that made it rather than under the order it arrived in. That needs the
+// identity of the Lua closure running when the call came in, and it needs it without
+// pushing anything: the tracer runs inside host frames, where a pushed value shifts the
+// results the host function has already counted (landmine 22).
+//
+// So this returns the closure as an opaque pointer rather than on the stack. It runs no
+// script code and allocates nothing, which is the same bar lh_getinfo clears.
+// ---------------------------------------------------------------------------
+
+/// The innermost **Lua** closure at or above `level`, as an opaque identity, or NULL if
+/// there is none (the whole stack is C functions, or the level is past the stack).
+///
+/// `level` follows lua_getinfo: 0 is the running function, which inside a host function
+/// is the trampoline itself, so the caller passes 1 to mean "whoever called in".
+LH_API const void* LH_CALL lh_enclosingluaclosure(lua_State* L, int32_t level)
+{
+    if (level < 0)
+        return NULL;
+
+    int32_t depth = (int32_t)(L->ci - L->base_ci);
+
+    for (int32_t i = level; i < depth; i++)
+    {
+        CallInfo* ci = L->ci - i;
+
+        if (!ttisfunction(ci->func))
+            continue;
+
+        Closure* cl = clvalue(ci->func);
+
+        if (!cl->isC)
+            return cl;
+    }
+
+    return NULL;
+}

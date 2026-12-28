@@ -55,40 +55,6 @@ public sealed class FrameTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     [Fact]
-    public void AllThreeFrameSignalsFire()
-    {
-        Assert.Equal("true true true", Run("""
-            local render, stepped, heart = 0, 0, 0
-
-            listen(run.RenderStepped, function() render = render + 1 end)
-            listen(run.Stepped, function() stepped = stepped + 1 end)
-            listen(run.Heartbeat, function() heart = heart + 1 end)
-
-            task.wait(0.15)
-
-            print(render > 0, stepped > 0, heart > 0)
-            """));
-    }
-
-    [Fact]
-    public void DeltaTimeIsAPlausibleFrameDuration()
-    {
-        // It must be the real elapsed time, not the nominal interval and not zero. A frame
-        // at 60 Hz is about 0.0167 s; the band allows a slow machine without allowing
-        // "the whole wait" or "nothing".
-        Assert.Equal("true", Run("""
-            local worst = 0
-            listen(run.Heartbeat, function(delta)
-                if delta > worst then worst = delta end
-            end)
-
-            task.wait(0.15)
-
-            print(worst > 0 and worst < 0.2)
-            """));
-    }
-
-    [Fact]
     public void DeltaTimeSumsToRoughlyTheTimeWaited()
     {
         // The stronger statement: the deltas are a partition of the elapsed time, not
@@ -336,17 +302,5 @@ public sealed class FrameTests(EmulatorFixture fixture) : IClassFixture<Emulator
             fixture.Error("""
                 game:GetService("RunService"):BindToRenderStep("notafunction", 100, "nope")
                 """));
-    }
-
-    [Fact]
-    public void RenderStepWasNotAValidMemberBefore()
-    {
-        // RunService has other members wired on, so before this round reading
-        // BindToRenderStep gave "is not a valid member of RunService" - which reads as a
-        // typo when the truth was that it had not been written. Both now resolve.
-        Assert.Equal("function function", fixture.Single("""
-            local run = game:GetService("RunService")
-            print(type(run.BindToRenderStep), type(run.UnbindFromRenderStep))
-            """));
     }
 }

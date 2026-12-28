@@ -16,6 +16,18 @@ namespace Emulator.Core.Roblox;
 /// </remarks>
 public sealed class RobloxInstance
 {
+    private static long _shapeVersion;
+
+    /// <summary>
+    /// Moves whenever any instance is renamed or reparented, which is what tells the GUI
+    /// layout that a tree it has measured may have changed.
+    /// </summary>
+    /// <remarks>
+    /// One counter for the process rather than one per tree: an instance does not know which
+    /// tree it is in, and a second environment only costs the first an unneeded relayout.
+    /// </remarks>
+    internal static long ShapeVersion => Interlocked.Read(ref _shapeVersion);
+
     private readonly List<RobloxInstance> _children = [];
     private RobloxInstance? _parent;
     private string _name;
@@ -23,7 +35,7 @@ public sealed class RobloxInstance
     public RobloxInstance(string className, string? name = null)
     {
         ClassName = className;
-        _name = name ?? className;
+        _name = name ?? DefaultInstanceNames.For(className);
     }
 
     public string ClassName { get; }
@@ -37,6 +49,7 @@ public sealed class RobloxInstance
                 return;
 
             _name = value;
+            Interlocked.Increment(ref _shapeVersion);
             RaiseChanged("Name");
         }
     }
@@ -70,6 +83,31 @@ public sealed class RobloxInstance
     /// </remarks>
     public HashSet<string> Tags { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Called on the root of a tree when a subtree enters it (true) or leaves it (false),
+    /// so CollectionService can fire its tag signals for what moved.
+    /// </summary>
+    /// <remarks>
+    /// Set on the DataModel and nowhere else, which is the whole point: a move between two
+    /// detached trees notifies nobody, and the roots are compared before either is called,
+    /// so a move within the DataModel is silent as it is in Roblox.
+    /// </remarks>
+    internal Action<RobloxInstance, bool>? SubtreeChanged { get; set; }
+
+    /// <summary>The top of this instance's tree, which is itself when it has no parent.</summary>
+    internal RobloxInstance Root
+    {
+        get
+        {
+            RobloxInstance root = this;
+
+            while (root._parent is not null)
+                root = root._parent;
+
+            return root;
+        }
+    }
+
     public RobloxInstance? Parent
     {
         get => _parent;
@@ -102,6 +140,7 @@ public sealed class RobloxInstance
 
             _parent = value;
             value?._children.Add(this);
+            Interlocked.Increment(ref _shapeVersion);
 
             QueueDescendantEvent("DescendantRemoving", previous, value);
             previous?.Signals.GetValueOrDefault("ChildRemoved")?.Queue(this);
@@ -112,6 +151,19 @@ public sealed class RobloxInstance
 
             foreach (RobloxInstance descendant in GetDescendants())
                 descendant.Signals.GetValueOrDefault("AncestryChanged")?.Queue(this, value);
+
+            // CollectionService's tag signals fire when a tagged instance enters or leaves
+            // the DataModel, not only when its tag changes. Only the roots that differ are
+            // told, so the common case - a move from one parent to another inside the
+            // DataModel - reaches neither.
+            RobloxInstance? leftRoot = previous?.Root;
+            RobloxInstance? joinedRoot = value?.Root;
+
+            if (!ReferenceEquals(leftRoot, joinedRoot))
+            {
+                leftRoot?.SubtreeChanged?.Invoke(this, false);
+                joinedRoot?.SubtreeChanged?.Invoke(this, true);
+            }
 
             RaiseChanged("Parent");
         }

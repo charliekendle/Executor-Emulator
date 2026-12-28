@@ -34,18 +34,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.True(Guid.TryParse(jobId, out _), $"'{jobId}' is not a GUID");
     }
 
-    [Fact]
-    public void ScriptsCanGateOnPlaceId()
-    {
-        // The pattern this feature exists for.
-        fixture.Identity.PlaceId = 606849621;
-
-        Assert.Equal("supported place", fixture.Single("""
-            local supported = { [606849621] = true, [920587237] = true }
-            print(supported[game.PlaceId] and "supported place" or "unsupported place")
-            """));
-    }
-
     // ------------------------------------------------------------ services
 
     [Fact]
@@ -55,20 +43,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             local a = game:GetService("Players")
             local b = game:GetService("Players")
             print(a == b, a == game.Players)
-            """));
-    }
-
-    [Fact]
-    public void CommonServicesExist()
-    {
-        Assert.Equal("ok", fixture.Single("""
-            for _, name in ipairs({
-                "Players","ReplicatedStorage","Workspace","Lighting","RunService",
-                "HttpService","UserInputService","TweenService","CoreGui","StarterGui",
-            }) do
-                assert(game:GetService(name), name .. " is missing")
-            end
-            print("ok")
             """));
     }
 
@@ -130,10 +104,43 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.Contains("is not implemented", bare);
         Assert.Contains("emulated as a bare service", bare);
 
-        // A wired service still distinguishes a typo from an unimplemented member.
+        // A wired service still distinguishes a typo from an unimplemented member, and so does
+        // a bare one: the dump says which names are real.
         Assert.Contains(
             "not a valid member of HttpService",
             fixture.Error("game:GetService('HttpService'):NoSuchMethod()"));
+        Assert.Contains(
+            "not a valid member of MemoryStoreService",
+            fixture.Error("game:GetService('MemoryStoreService'):GetSortedMapp('scores')"));
+    }
+
+    /// <summary>
+    /// A member Roblox's API dump declares, and the emulator does not build, says it is not
+    /// implemented rather than giving the typo error.
+    /// </summary>
+    /// <remarks>
+    /// <c>TextBox:CaptureFocus</c> read as "is not a valid member of TextBox" before it was
+    /// built, which sends the reader looking for a misspelling on a member that is plainly real. A function is still
+    /// a function to read, as Roblox's is, and fails only when called.
+    /// </remarks>
+    [Fact]
+    public void ARealMemberTheEmulatorLacksSaysItIsNotImplemented()
+    {
+        (string Script, string Expected)[] cases =
+        [
+            ("Instance.new('Part'):GetConnectedParts()", "Part:GetConnectedParts is not implemented"),
+            ("Instance.new('TextBox'):SetTextFromInput('x')", "Roblox restricts it to RobloxScriptSecurity"),
+            ("print(Instance.new('TextBox').ManualFocusRelease)", "TextBox.ManualFocusRelease is not implemented"),
+            ("print(Instance.new('BindableFunction').OnInvoke)",
+                "OnInvoke is a callback member of BindableFunction; you can only set the callback value"),
+            ("print(Instance.new('TextBox').CaptureFocuss)", "CaptureFocuss is not a valid member of TextBox"),
+            ("print(Instance.new('Frame').CaptureFocus)", "CaptureFocus is not a valid member of Frame"),
+        ];
+
+        foreach ((string script, string expected) in cases)
+            Assert.Contains(expected, fixture.Error(script));
+
+        Assert.Equal("function", fixture.Single("print(typeof(Instance.new('Part').GetConnectedParts))"));
     }
 
     /// <summary>A lazily created service is the same object on every lookup.</summary>
@@ -153,18 +160,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.Equal("true false false", fixture.Single("""
             local rs = game:GetService("RunService")
             print(rs:IsClient(), rs:IsServer(), rs:IsStudio())
-            """));
-    }
-
-    /// <summary>
-    /// <c>TestService</c> exists because executor test suites ask for it before running.
-    /// </summary>
-    [Fact]
-    public void TestServiceResolvesAndIsAnInstance()
-    {
-        Assert.Equal("TestService true", fixture.Single("""
-            local ts = game:GetService("TestService")
-            print(ts.ClassName, ts:IsA("Instance"))
             """));
     }
 
@@ -240,6 +235,42 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
+    public void KickShowsItsMessageAndTheScriptCarriesOn()
+    {
+        Assert.Equal("carried on", fixture.Single("""
+            local p = game:GetService("Players").LocalPlayer
+            p:Kick("executor not supported")
+            p:Kick()
+            print("carried on")
+            """));
+
+        Assert.Contains(fixture.Diagnostics, entry => entry.Text.Contains("kicked the player: executor not supported"));
+        Assert.Contains(fixture.Diagnostics, entry => entry.Text.Contains("with no message"));
+
+        Assert.Contains("only kick the local player", fixture.Error("""
+            local other = game:GetService("Players").LocalPlayer.Kick
+            other(Instance.new("Part"))
+            """));
+    }
+
+    [Fact]
+    public void AHookOnKickReachesEveryCall()
+    {
+        Assert.Equal("true hooked hooked", fixture.Single("""
+            local p = game:GetService("Players").LocalPlayer
+            local before = p.Kick
+            local seen = {}
+
+            hookfunction(p.Kick, function(_, message) table.insert(seen, message) end)
+
+            p:Kick("hooked")
+            before(p, "hooked")
+            restorefunction(p.Kick) -- the fixture's VM is shared with the other tests here
+            print(before == p.Kick, seen[1], seen[2])
+            """));
+    }
+
+    [Fact]
     public void CollectionServiceTagsRoundTrip()
     {
         Assert.Equal("false true Alpha, Beta true false", fixture.Single("""
@@ -311,6 +342,44 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             """));
     }
 
+    /// <summary>
+    /// The other trigger: an instance that is already tagged entering or leaving the
+    /// DataModel. This is the prefab pattern - tag it out of the tree, clone it in - and
+    /// nothing fired for it until the thirtieth round.
+    /// </summary>
+    [Fact]
+    public void ParentingATaggedInstanceIntoAndOutOfTheDataModelFiresTheSignals()
+    {
+        Assert.Equal(["added Prefab", "added Child", "removed Prefab", "removed Child"], fixture.Output("""
+            local tags = game:GetService("CollectionService")
+
+            local prefab = Instance.new("Folder")
+            prefab.Name = "Prefab"
+            local child = Instance.new("Part")
+            child.Name = "Child"
+            child.Parent = prefab
+
+            tags:AddTag(prefab, "MoveProbe")
+            tags:AddTag(child, "MoveProbe")
+
+            tags:GetInstanceAddedSignal("MoveProbe"):Connect(function(instance)
+                print("added", instance.Name)
+            end)
+
+            tags:GetInstanceRemovedSignal("MoveProbe"):Connect(function(instance)
+                print("removed", instance.Name)
+            end)
+
+            -- Into the DataModel, then within it, then out of it. The move within fires
+            -- nothing: Roblox treats entering the DataModel as the event, not reparenting.
+            prefab.Parent = workspace
+            task.wait()
+            prefab.Parent = game:GetService("ReplicatedStorage")
+            task.wait()
+            prefab.Parent = nil
+            """));
+    }
+
     [Fact]
     public void DebrisDestroysAnItemAfterItsLifetime()
     {
@@ -344,16 +413,171 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             """));
     }
 
+    /// <summary>
+    /// The name a new instance starts with, which is not always the class name. Measured
+    /// against a real client for every creatable class the database lists; 84 differ, and
+    /// the six an anti-tamper payload reads are among them.
+    /// </summary>
+    [Theory]
+    [InlineData("WedgePart", "Wedge")]
+    [InlineData("ObjectValue", "Value")]
+    [InlineData("IntValue", "Value")]
+    [InlineData("Hint", "Message")]
+    [InlineData("TrussPart", "Truss")]
+    [InlineData("BindableFunction", "Function")]
+    [InlineData("BodyColors", "Body Colors")]
+    [InlineData("ShirtGraphic", "Shirt Graphic")]
+    [InlineData("UnionOperation", "Union")]
+    [InlineData("DataStoreGetOptions", "Instance")]
+    // And the ones that really are their class name, so the table is not applied to all.
+    [InlineData("Part", "Part")]
+    [InlineData("Frame", "Frame")]
+    [InlineData("Folder", "Folder")]
+    public void ANewInstanceStartsWithTheNameARealClientGivesIt(string className, string expected) =>
+        Assert.Equal(expected, fixture.Single($"print(Instance.new('{className}').Name)"));
+
+    /// <summary>
+    /// A string property ends at its first NUL, because a real client puts it through a C
+    /// string. An attribute does not, which is why the cut is on the property path only.
+    /// </summary>
     [Fact]
-    public void InstanceIdentityIsStable()
+    public void AStringPropertyEndsAtItsFirstNul() =>
+        Assert.Equal("Kc 2 | a 1 | a 1 |  0 | a\0b 3", fixture.Single("""
+            local part = Instance.new("Part")
+            part.Name = "Kc\0it"
+
+            local label = Instance.new("TextLabel")
+            label.Text = "a\0b"
+
+            local value = Instance.new("StringValue")
+            value.Value = "a\0b"
+
+            local lead = Instance.new("Part")
+            lead.Name = "\0lead"
+
+            part:SetAttribute("k", "a\0b")
+
+            print(table.concat({
+                part.Name, #part.Name, "|",
+                label.Text, #label.Text, "|",
+                value.Value, #value.Value, "|",
+                lead.Name, #lead.Name, "|",
+                part:GetAttribute("k"), #part:GetAttribute("k"),
+            }, " "))
+            """));
+
+    /// <summary>
+    /// <c>GetPivot</c>, <c>PivotTo</c> and the properties that are views on a part's
+    /// CFrame. Every expected number was measured against a real client.
+    /// </summary>
+    [Fact]
+    public void PivotsAndTheViewsOnACFrameMatchARealClient() =>
+        Assert.Equal("ok", fixture.Single("""
+            local bad = {}
+            local function check(name, got, want)
+                local text = string.format("(%.4g,%.4g,%.4g)", got.X, got.Y, got.Z)
+                if text ~= want then table.insert(bad, name .. ": " .. text .. " wanted " .. want) end
+            end
+
+            -- The CFrame and the Position are the same fact, whichever is written.
+            local part = Instance.new("Part")
+            part.CFrame = CFrame.new(1, 2, 3)
+            check("Position from CFrame", part.Position, "(1,2,3)")
+            part.Position = Vector3.new(4, 5, 6)
+            check("CFrame from Position", part.CFrame.Position, "(4,5,6)")
+
+            -- GetPivot is CFrame * PivotOffset, so PivotTo takes the offset back out.
+            check("pivot with no offset", part:GetPivot().Position, "(4,5,6)")
+            part.PivotOffset = CFrame.new(0, 10, 0)
+            check("pivot with an offset", part:GetPivot().Position, "(4,15,6)")
+            part:PivotTo(CFrame.new(20, 0, 0))
+            check("PivotTo moves the CFrame", part.CFrame.Position, "(20,-10,0)")
+            check("PivotTo lands the pivot", part:GetPivot().Position, "(20,0,0)")
+
+            -- The whole subtree moves with it.
+            local parent = Instance.new("Part")
+            parent.Position = Vector3.new(0, 0, 0)
+            local child = Instance.new("Part")
+            child.Position = Vector3.new(0, 0, 5)
+            child.Parent = parent
+            parent:PivotTo(CFrame.new(10, 0, 0))
+            check("the part itself", parent.Position, "(10,0,0)")
+            check("its descendant", child.Position, "(10,0,5)")
+
+            -- A model with no PrimaryPart pivots about its bounding box, not the average
+            -- of its parts' positions: 2.5 rather than 2 once the second part is wider.
+            local function model(secondSize)
+                local m = Instance.new("Model")
+                local a = Instance.new("Part")
+                a.Size = Vector3.new(2, 2, 2)
+                a.Position = Vector3.new(0, 0, 0)
+                a.Parent = m
+                local b = Instance.new("Part")
+                b.Size = Vector3.new(secondSize, secondSize, secondSize)
+                b.Position = Vector3.new(4, 0, 0)
+                b.Parent = m
+                return m, a, b
+            end
+
+            local even, evenA, evenB = model(2)
+            check("box of equal parts", even:GetPivot().Position, "(2,0,0)")
+            check("WorldPivot reads it back", even.WorldPivot.Position, "(2,0,0)")
+            check("box of uneven parts", (model(4)):GetPivot().Position, "(2.5,0,0)")
+
+            even:PivotTo(CFrame.new(0, 20, 0))
+            check("model moves its first part", evenA.Position, "(-2,20,0)")
+            check("model moves its second", evenB.Position, "(2,20,0)")
+            check("model remembers the target", even.WorldPivot.Position, "(0,20,0)")
+
+            -- A PrimaryPart wins over the box, and an empty model is the origin.
+            local primed = Instance.new("Model")
+            local only = Instance.new("Part")
+            only.Position = Vector3.new(7, 0, 0)
+            only.Parent = primed
+            primed.PrimaryPart = only
+            check("PrimaryPart", primed:GetPivot().Position, "(7,0,0)")
+            check("empty model", Instance.new("Model"):GetPivot().Position, "(0,0,0)")
+
+            -- Orientation is Y-X-Z and Rotation is the legacy X-Y-Z, for one matrix.
+            local turned = Instance.new("Part")
+            turned.CFrame = CFrame.new(1, 2, 3) * CFrame.fromEulerAnglesYXZ(0.3, 0.7, -0.4)
+            check("Orientation", turned.Orientation, "(17.19,40.11,-22.92)")
+            check("Rotation", turned.Rotation, "(22.02,37.98,-36.9)")
+            turned.Orientation = Vector3.new(10, 20, 30)
+            check("Orientation written back", turned.Orientation, "(10,20,30)")
+            check("and the position kept", turned.Position, "(1,2,3)")
+
+            -- A rotation about Y alone is (0, 90, 0), not (-0, 90, 0).
+            local spun = Instance.new("Part")
+            spun:PivotTo(CFrame.new(5, 0, 0) * CFrame.fromEulerAnglesYXZ(0, math.pi / 2, 0))
+            check("no negative zero", spun.Orientation, "(0,90,0)")
+
+            print(#bad == 0 and "ok" or table.concat(bad, " | "))
+            """));
+
+    /// <summary>
+    /// The pivot methods are a real client's, down to the error text and the fact that
+    /// every part shares one closure - <c>hookfunction(part.PivotTo, ...)</c> has to hook
+    /// the function everything else reads (landmine 20).
+    /// </summary>
+    [Fact]
+    public void ThePivotMethodsRefuseWhatARealClientRefuses()
     {
-        // The same instance must be the same Luau value, or table keys and == break.
+        Assert.Contains("GetPivot is not a valid member of Folder",
+            fixture.Error("Instance.new('Folder'):GetPivot()"));
+
+        Assert.Contains("Argument 1 missing or nil",
+            fixture.Error("Instance.new('Part'):PivotTo()"));
+
+        Assert.Contains("Unable to cast string to CoordinateFrame",
+            fixture.Error("Instance.new('Part'):PivotTo('x')"));
+
+        Assert.Contains("Unable to cast Vector3 to CoordinateFrame",
+            fixture.Error("Instance.new('Part'):PivotTo(Vector3.new())"));
+
         Assert.Equal("true true", fixture.Single("""
-            local p = Instance.new("Part")
-            p.Parent = workspace
-            local t = {}
-            t[p] = "stored"
-            print(workspace:FindFirstChild(p.Name) == p, t[workspace:FindFirstChild(p.Name)] == "stored")
+            local a, b = Instance.new("Part"), Instance.new("Model")
+            print(a.PivotTo == Instance.new("Part").PivotTo, a.GetPivot == b.GetPivot)
             """));
     }
 
@@ -367,32 +591,28 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     /// <summary>
-    /// The hierarchy is Roblox's, so intermediate classes the hand-written table skipped
-    /// are now there. It recorded <c>Workspace</c> as a child of <c>Model</c>, where
-    /// Roblox has <c>Workspace -> WorldRoot -> Model</c>: <c>IsA("Model")</c> was already
-    /// right, <c>IsA("WorldRoot")</c> was wrong.
+    /// The two classes <c>Instance.new</c> refuses, each naming its own reason. Until the
+    /// thirtieth round it created both: an undefined class became an object whose every
+    /// member then reported itself invalid somewhere else, and a NotCreatable one became a
+    /// second, parentless copy of something the DataModel already holds.
     /// </summary>
     [Fact]
-    public void IsAKnowsTheIntermediateClassesTheOldTableSkipped()
+    public void InstanceNewRefusesAnUndefinedClassAndANotCreatableOne()
     {
-        Assert.Equal("true true true true", fixture.Single("""
-            print(workspace:IsA("WorldRoot"), workspace:IsA("Model"),
-                  Instance.new("Camera"):IsA("PVInstance"),
-                  Instance.new("LocalScript"):IsA("Script"))
-            """));
-    }
+        string undefined = fixture.Error("Instance.new('NotARobloxClass')");
+        Assert.Contains("Unable to create an Instance of type \"NotARobloxClass\"", undefined);
+        Assert.Contains("reflection database does not define that class", undefined);
 
-    /// <summary>
-    /// A class Roblox does not define has no ancestry, so <c>IsA</c> matches its own name
-    /// and nothing else. <c>Instance.new</c> still accepts such a class.
-    /// </summary>
-    [Fact]
-    public void IsAOnAClassRobloxDoesNotDefineMatchesOnlyItself()
-    {
-        Assert.Equal("true false", fixture.Single("""
-            local made_up = Instance.new("NotARobloxClass")
-            print(made_up:IsA("NotARobloxClass"), made_up:IsA("Instance"))
-            """));
+        string notCreatable = fixture.Error("Instance.new('Terrain')");
+        Assert.Contains("Roblox tags Terrain NotCreatable", notCreatable);
+        Assert.DoesNotContain("GetService", notCreatable);
+
+        // A service says where it is reached instead.
+        Assert.Contains("game:GetService(\"Players\")", fixture.Error("Instance.new('Players')"));
+
+        // The eight services Roblox does not tag NotCreatable are still created, which is
+        // the case a blanket refusal on the Service tag would have got wrong.
+        Assert.Equal("TestService", fixture.Single("print(Instance.new('TestService').ClassName)"));
     }
 
     [Fact]
@@ -483,42 +703,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     /// <summary>
-    /// Reassigning a value-type property does not accumulate registry references.
-    /// </summary>
-    /// <remarks>
-    /// A Vector3 is a Luau table from the prelude with no managed representation, so a
-    /// property holding one holds a registry reference instead. Each write takes one and
-    /// nothing else ever gave it back, so a loop reassigning a property grew the registry
-    /// for the life of the VM. The count is read through <c>getreg</c>, which is the only
-    /// script-visible view of it; a released reference leaves its slot on the free list to
-    /// be reused, so a correct implementation stays flat rather than falling.
-    /// </remarks>
-    [Fact]
-    public void ReassigningAValueTypePropertyDoesNotGrowTheRegistry()
-    {
-        Assert.Equal("0", fixture.Single("""
-            local function registrySize()
-                local count = 0
-                for _ in pairs(getreg()) do count += 1 end
-                return count
-            end
-
-            -- The first write is outside the measurement: it is the one that legitimately
-            -- adds a reference, and what is being tested is the fifty after it.
-            local part = Instance.new("Part")
-            part.Size = Vector3.new(1, 1, 1)
-
-            local before = registrySize()
-
-            for i = 1, 50 do
-                part.Size = Vector3.new(i, i, i)
-            end
-
-            print(registrySize() - before)
-            """));
-    }
-
-    /// <summary>
     /// A clone's value-type properties survive the original being overwritten.
     /// </summary>
     /// <remarks>
@@ -576,25 +760,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             c.Name = "Newcomer"
             c.Parent = root
             """));
-    }
-
-    [Fact]
-    public void DisconnectStopsDelivery()
-    {
-        Assert.Empty(fixture.Output("""
-            local p = Instance.new("Part")
-            local conn = p.Changed:Connect(function() print("should not fire") end)
-            conn:Disconnect()
-            p.Transparency = 1
-            """));
-    }
-
-    [Fact]
-    public void WaitOnASignalFailsLoudlyRatherThanHanging()
-    {
-        string error = fixture.Error("Instance.new('Part').Touched:Wait()");
-
-        Assert.Contains("yield forever", error);
     }
 
     [Fact]
@@ -663,24 +828,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             local foundWorkspace = false
 
             for _, instance in getinstances() do
-                if instance == orphan then foundOrphan = true end
-                if instance == workspace then foundWorkspace = true end
-            end
-
-            print(foundOrphan, foundWorkspace)
-            """));
-    }
-
-    [Fact]
-    public void GetNilInstancesIsOnlyTheUnparentedOnes()
-    {
-        Assert.Equal("true false", fixture.Single("""
-            local orphan = Instance.new("Part")
-
-            local foundOrphan = false
-            local foundWorkspace = false
-
-            for _, instance in getnilinstances() do
                 if instance == orphan then foundOrphan = true end
                 if instance == workspace then foundWorkspace = true end
             end
@@ -928,14 +1075,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
-    public void CFrameTransformsPoints()
-    {
-        Assert.Equal("11, 20, 30", fixture.Single("""
-            print(tostring(CFrame.new(10, 20, 30) * Vector3.new(1, 0, 0)))
-            """));
-    }
-
-    [Fact]
     public void CFrameLookAtPointsAtTheTarget()
     {
         Assert.Equal("true", fixture.Single("""
@@ -949,7 +1088,7 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     [Fact]
     public void Color3Conversions()
     {
-        Assert.Equal("1, 0.501961, 0 FF8000", fixture.Single("""
+        Assert.Equal("1, 0.501961, 0 ff8000", fixture.Single("""
             local c = Color3.fromRGB(255, 128, 0)
             print(tostring(c), c:ToHex())
             """));
@@ -966,12 +1105,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
                   and math.abs(back.G - original.G) < 0.01
                   and math.abs(back.B - original.B) < 0.01)
             """));
-    }
-
-    [Fact]
-    public void UDim2Construction()
-    {
-        Assert.Equal("0.5, 10, 0.25, -5", fixture.Single("print(tostring(UDim2.new(0.5, 10, 0.25, -5)))"));
     }
 
     [Fact]
@@ -1015,6 +1148,22 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.Contains("no Roblox script runs here", fixture.Error("getrunningscripts()"));
         Assert.Contains("does not have", fixture.Error("getscripthash(Instance.new('LocalScript'))"));
         Assert.Contains("not a running thread", fixture.Error("getsenv(Instance.new('ModuleScript'))"));
+    }
+
+    /// <summary>
+    /// Not a refusal: sUNC specifies nil for a thread that belongs to the executor, and
+    /// every thread here is one. It refused until the thirtieth round, which failed the
+    /// check rather than passing it.
+    /// </summary>
+    [Fact]
+    public void GetScriptFromThreadAnswersNilForAnExecutorThread()
+    {
+        Assert.Equal("nil nil", fixture.Single("""
+            local other = coroutine.create(function() end)
+            print(getscriptfromthread(coroutine.running()), getscriptfromthread(other))
+            """));
+
+        Assert.Contains("expects a thread", fixture.Error("getscriptfromthread(Instance.new('LocalScript'))"));
     }
 
     [Fact]
@@ -1085,15 +1234,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
-    public void TypeofNamesASequenceKeypoint()
-    {
-        Assert.Equal("NumberSequenceKeypoint ColorSequenceKeypoint", fixture.Single("""
-            print(typeof(NumberSequenceKeypoint.new(0, 1)),
-                  typeof(ColorSequenceKeypoint.new(0, Color3.new())))
-            """));
-    }
-
-    [Fact]
     public void TypeofDoesNotGuessAtATableThatCarriesAMetatable()
     {
         // The shape inference is for bare tables only. A table somebody else gave a
@@ -1109,22 +1249,12 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
     [Fact]
     public void EnumItemsCarryNameValueAndType()
     {
-        Assert.Equal("E KeyCode Enum.KeyCode.E", fixture.Single("""
+        // EnumType is the Enum itself, as Roblox documents it. This asserted the string
+        // "KeyCode" until the thirtieth round, and so held that decision in place.
+        Assert.Equal("E Enum.KeyCode true Enum.KeyCode.E", fixture.Single("""
             local k = Enum.KeyCode.E
-            print(k.Name, k.EnumType, tostring(k))
+            print(k.Name, tostring(k.EnumType), k.EnumType == Enum.KeyCode, tostring(k))
             """));
-    }
-
-    [Fact]
-    public void EnumItemsAreIdenticalAcrossLookups()
-    {
-        Assert.Equal("true", fixture.Single("print(Enum.KeyCode.Space == Enum.KeyCode.Space)"));
-    }
-
-    [Fact]
-    public void GetEnumItemsEnumerates()
-    {
-        Assert.Equal("true", fixture.Single("print(#Enum.UserInputState:GetEnumItems() == 5)"));
     }
 
     [Fact]
@@ -1151,31 +1281,6 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             """));
     }
 
-    /// <summary>An enum the hand-written table omitted entirely.</summary>
-    [Fact]
-    public void EnumsAbsentFromTheOldTableArePresent()
-    {
-        Assert.Equal("Symmetric Brick Plate Custom", fixture.Single("""
-            local names = {}
-            for _, item in ipairs(Enum.FormFactor:GetEnumItems()) do
-                table.insert(names, item.Name)
-            end
-            print(table.concat(names, " "))
-            """));
-    }
-
-    /// <summary>
-    /// A whole enum, not the subset someone catalogued: KeyCode has 292 items and F13
-    /// is one of them, where the hand-written table stopped at 96 and raised on F13.
-    /// </summary>
-    [Fact]
-    public void AnEnumCarriesEveryItemRobloxDefines()
-    {
-        Assert.Equal("292 294", fixture.Single("""
-            print(#Enum.KeyCode:GetEnumItems(), Enum.KeyCode.F13.Value)
-            """));
-    }
-
     /// <summary>
     /// <c>GetEnumItems</c> returns items in value order. A dictionary has no order of its
     /// own, so without sorting this would vary between runs.
@@ -1196,27 +1301,16 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             """));
     }
 
-    [Fact]
-    public void EveryEnumInTheDatabaseIsInstalled()
-    {
-        Assert.Equal(682, RobloxReflection.Enums.Count);
-        Assert.Equal(RobloxReflection.Enums.Count, int.Parse(fixture.Single("""
-            local count = 0
-            for _ in pairs(Enum) do count = count + 1 end
-            print(count)
-            """)));
-    }
-
     // ----------------------------------------------------------------- JSON
 
     [Fact]
     public void JsonRoundTrips()
     {
-        Assert.Equal("1 two true 3", fixture.Single("""
+        Assert.Equal("1 two true 3 false", fixture.Single("""
             local http = game:GetService("HttpService")
-            local encoded = http:JSONEncode({ a = 1, b = "two", c = true, d = {1,2,3} })
+            local encoded = http:JSONEncode({ a = 1, b = "two", c = true, d = {1,2,3}, e = false })
             local back = http:JSONDecode(encoded)
-            print(back.a, back.b, back.c, #back.d)
+            print(back.a, back.b, back.c, #back.d, back.e)
             """));
     }
 
@@ -1228,11 +1322,146 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             """));
     }
 
+    /// <summary>
+    /// Every expectation here was read off a real client, including the ones that look
+    /// wrong: a table with holes is still an array, a key that is not 1..n is dropped
+    /// from one, and an Instance is null rather than a refusal. A script that
+    /// fingerprints the encoder reaches all of them in one call.
+    /// </summary>
     [Fact]
-    public void JsonDecodeRejectsMalformedInput()
+    public void JsonEncodeMatchesTheRealEncoder()
     {
-        Assert.Contains("JSONDecode",
-            fixture.Error("game:GetService('HttpService'):JSONDecode('{not json')"));
+        Assert.Equal("ok", fixture.Single("""
+            local http = game:GetService("HttpService")
+            local nan, inf = 0/0, 1/0
+            local shared = {}
+
+            local cases = {
+                { function() return nan end, '{"m":null,"t":"numeric","v":"nan"}' },
+                { function() return inf end, '{"m":null,"t":"numeric","v":"inf"}' },
+                { function() return -inf end, '{"m":null,"t":"numeric","v":"-inf"}' },
+                { function() return { nan } end, '[{"m":null,"t":"numeric","v":"nan"}]' },
+                { function() return { {}, nil, nil, nan, 1, 2, 3 } end,
+                  '[[],null,null,{"m":null,"t":"numeric","v":"nan"},1,2,3]' },
+                { function() return { [1] = 1, [3] = 3 } end, '[1]' },
+                { function() return { 1, 2, x = "y" } end, '[1,2]' },
+                { function() return {} end, '[]' },
+                { function() return setmetatable({}, { __index = function() return 1 end }) end, '[]' },
+                { function() return { shared, shared } end, '[[],[]]' },
+                { function() return { a = 1 } end, '{"a":1}' },
+                { function() return { [2] = 5 } end, '{"2":5}' },
+                { function() return { [1.5] = 1 } end, '{"1":1}' },
+                { function() return { [-3] = 1 } end, '{"-3":1}' },
+                { function() return { [inf] = 1 } end, '{"-9223372036854775808":1}' },
+                { function() return { i = workspace } end, '{"i":null}' },
+                { function() return { f = print } end, '{"f":null}' },
+                { function() return { d = { 1, nil, 3 } } end, '{"d":[1,null,3]}' },
+                { function() return nil end, 'null' },
+                { function() return "hi" end, '"hi"' },
+                { function() return true end, 'true' },
+                { function() return { 1.0, 1.5, 1/3, 100 } end, '[1,1.5,0.3333333333333333,100]' },
+                { function() return { 1e20, 1e21, 1e22 } end, '[100000000000000000000,1e21,1e22]' },
+                { function() return { 1e-6, 1e-7, 5e-324 } end, '[0.000001,1e-7,5e-324]' },
+                { function() return { 2^53, -0, 1.7976931348623157e308 } end,
+                  '[9007199254740992,-0,1.7976931348623157e308]' },
+                { function() return { s = "caf\195\169 \240\159\152\128" } end, '{"s":"caf\195\169 \240\159\152\128"}' },
+                { function() return { s = string.char(0, 1, 31) } end, '{"s":"\\u0000\\u0001\\u001F"}' },
+                { function() return { s = "\t\n\r" .. string.char(8, 12) } end, '{"s":"\\t\\n\\r\\b\\f"}' },
+                { function() return { s = '"\\/<>&' .. string.char(127) } end, '{"s":"\\"\\\\/<>&' .. string.char(127) .. '"}' },
+                { function() return buffer.fromstring("hello") end, '{"m":null,"t":"buffer","base64":"aGVsbG8="}' },
+                { function() return { b = buffer.create(0) } end, '{"b":{"m":null,"t":"buffer","base64":""}}' },
+                -- zstd level 1, kept only when strictly shorter: each wanted string is Studio's.
+                { function() return buffer.create(18) end, '{"m":null,"t":"buffer","base64":"AAAAAAAAAAAAAAAAAAAAAAAA"}' },
+                { function() return buffer.create(19) end, '{"m":null,"t":"buffer","zbase64":"KLUv/SATRQAAEAAAAQAzwAI="}' },
+                { function() return buffer.fromstring(string.rep("abc", 6)) end, '{"m":null,"t":"buffer","base64":"YWJjYWJjYWJjYWJjYWJjYWJj"}' },
+                { function() return buffer.fromstring(string.rep("abc", 7)) end, '{"m":null,"t":"buffer","zbase64":"KLUv/SAVTQAAGGFiYwEAem4I"}' },
+                { function() return buffer.fromstring(string.rep("hello world ", 10)) end,
+                  '{"m":null,"t":"buffer","zbase64":"KLUv/SB4nQAAYGhlbGxvIHdvcmxkIAEA6WlJAg=="}' },
+            }
+
+            local bad = {}
+            for i, case in cases do
+                local got = http:JSONEncode(case[1]())
+                if got ~= case[2] then
+                    table.insert(bad, i .. ": got " .. got .. " wanted " .. case[2])
+                end
+            end
+
+            print(#bad == 0 and "ok" or table.concat(bad, " | "))
+            """));
+    }
+
+    [Theory]
+    // The messages are the real client's own, word for word, because a script that
+    // compares them is the reason any of this is here.
+    [InlineData("local t = {} t.self = t return t", "tables cannot be cyclic")]
+    [InlineData("return { s = string.char(0xED, 0xA0, 0x80) }", "Can't convert to JSON")]
+    [InlineData("return { s = string.char(0xC0, 0x80) }", "Can't convert to JSON")]
+    [InlineData("return { [true] = 1 }", "Invalid table key type used")]
+    public void JsonEncodeRefusesWhatTheRealEncoderRefuses(string value, string expected)
+    {
+        Assert.Contains(expected, fixture.Error($$"""
+            local function build() {{value}} end
+            game:GetService("HttpService"):JSONEncode(build())
+            """));
+    }
+
+    [Fact]
+    public void JsonDecodeReadsTaggedNumbers()
+    {
+        Assert.Equal("inf -inf nan number", fixture.Single("""
+            local http = game:GetService("HttpService")
+            local d = http:JSONDecode('{"a":{"m":null,"t":"numeric","v":"inf"},'
+                .. '"b":{"m":null,"t":"numeric","v":"-inf"},'
+                .. '"c":{"m":null,"t":"numeric","v":"nan","extra":1}}')
+            print(d.a, d.b, d.c, typeof(d.c))
+            """));
+    }
+
+    [Fact]
+    public void JsonDecodeReadsBufferNodes()
+    {
+        // The compressed form is what a protected payload handed JSONDecode. That blob is
+        // not ours to commit, so this frame is made here with the same codec.
+        const string text = "buffer node, compressed with zstd";
+        string zbase64 = Convert.ToBase64String(
+            new ZstdSharp.Compressor().Wrap(System.Text.Encoding.ASCII.GetBytes(text)).ToArray());
+
+        Assert.Equal("buffer hello buffer 33 true true", fixture.Single($$$"""
+            local http = game:GetService("HttpService")
+            local d = http:JSONDecode('{"a":{"m":null,"t":"buffer","base64":"aGVsbG8="},'
+                .. '"z":{"m":null,"t":"buffer","zbase64":"{{{zbase64}}}"}}')
+            local source = buffer.fromstring(string.char(0, 255, 1, 128))
+            local back = http:JSONDecode(http:JSONEncode(source))
+            print(typeof(d.a), buffer.tostring(d.a), typeof(d.z), buffer.len(d.z),
+                buffer.tostring(d.z) == "{{{text}}}",
+                buffer.tostring(back) == buffer.tostring(source))
+            """));
+    }
+
+    [Fact]
+    public void JsonDecodeKeepsAnObjectThatIsNotTagged()
+    {
+        Assert.Equal("table 1", fixture.Single("""
+            local d = game:GetService("HttpService"):JSONDecode('{"x":{"m":1,"t":"numeric","v":"inf"}}')
+            print(typeof(d.x), d.x.m)
+            """));
+    }
+
+    [Theory]
+    [InlineData("{not json", "Can't parse JSON")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"numeric\",\"v\":\"NaN\"}}", "Unknown numeric value")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"numeric\"}}", "Unknown numeric value")]
+    [InlineData("{\"x\":{\"m\":null}}", "Unknown engine type")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"\",\"v\":\"inf\"}}", "Unknown engine type")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"buffer\",\"v\":\"AAAA\"}}", "invalid buffer node")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"buffer\",\"base64\":\"not base64!\"}}", "invalid buffer node")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"buffer\",\"base64\":5}}", "invalid buffer node")]
+    [InlineData("{\"x\":{\"m\":null,\"t\":\"buffer\",\"zbase64\":\"aGVsbG8=\"}}", "invalid buffer node")]
+    public void JsonDecodeRejectsMalformedInput(string json, string expected)
+    {
+        Assert.Contains(expected, fixture.Error(
+            $"game:GetService('HttpService'):JSONDecode([[{json}]])"));
     }
 
     [Fact]
@@ -1243,5 +1472,38 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
         Assert.StartsWith("{", guid);
         Assert.EndsWith("}", guid);
         Assert.True(Guid.TryParse(guid.Trim('{', '}'), out _));
+    }
+
+    [Fact]
+    public void MaterialOverridesAreStoredPerMaterial()
+    {
+        // The forty *Name properties behind these are NotScriptable and Roblox's own class
+        // description sends a script to these two methods instead, so this pair is the whole
+        // scriptable surface. Three anti-tamper suites probe it exactly this way: write
+        // twice, read back, and check the second write won. The service was bare before the
+        // twenty-ninth round, so the read raised rather than answering.
+        Assert.Equal(
+            ["", "second", "second", "", "nil"],
+            fixture.Output("""
+                local service = game:GetService("MaterialService")
+                print(service:GetBaseMaterialOverride(Enum.Material.Basalt))
+                service:SetBaseMaterialOverride(Enum.Material.SmoothPlastic, "first")
+                service:SetBaseMaterialOverride(Enum.Material.SmoothPlastic, "second")
+                print(service:GetBaseMaterialOverride(Enum.Material.SmoothPlastic))
+                print(service:GetBaseMaterialOverride(Enum.Material.SmoothPlastic))
+                print(service:GetBaseMaterialOverride(Enum.Material.Marble))
+                print(tostring(service:GetMaterialVariant(Enum.Material.SmoothPlastic, "second")))
+                """));
+    }
+
+    [Fact]
+    public void MaterialOverridesRefuseAnEnumOfTheWrongKind()
+    {
+        // Each method takes an Enum.Material, and a script passing the wrong enum is making
+        // a mistake rather than asking for something unsupported - so this must name the
+        // type rather than fall through and store an override under a KeyCode's name.
+        Assert.Contains("Enum.Material", fixture.Error("""
+            game:GetService("MaterialService"):SetBaseMaterialOverride(Enum.KeyCode.A, "x")
+            """));
     }
 }

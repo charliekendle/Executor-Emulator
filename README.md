@@ -26,12 +26,16 @@ run `ExecutorEmulator.exe`.
   and the value types.
 - **Records every HTTP request a script makes** — headers, status and the full body, which
   can be saved as a `.lua` file.
+- **Writes a script's whole environment use back out as Luau** — the globals it installed,
+  with bodies, the instances it built, the requests it signed. Off by default; turn it on
+  in the Environment Log tab.
+
 - **Stops runaway scripts** with a timeout and a Stop button that a script cannot escape.
 - **Refuses honestly** — anything unsupported raises an error saying why, rather than
   returning a fake value.
 
-There is no renderer, so a script's GUI runs but is not drawn, and most Roblox services exist
-without working members.
+A script's GUI is drawn in the Viewport tab, images included, and responds to the mouse.
+There is no 3D world, and most Roblox services exist without working members.
 
 | More detail | |
 |---|---|
@@ -151,8 +155,10 @@ pinned upstream commit, the SHA-256 of the original, the full MIT notice and the
 procedure are in
 [`ReflectionDatabase.md`](src/Emulator.Core/Roblox/ReflectionDatabase.md).
 
-The only other runtime dependency is AvalonEdit (MIT), the script editor; the test project
-additionally uses xUnit and Microsoft.NET.Test.Sdk.
+The other runtime dependencies are AvalonEdit (MIT), the script editor, and Microsoft's
+System.Security.Cryptography.ProtectedData (MIT), which encrypts a saved Open Cloud key, and
+ZstdSharp.Port (MIT), which `HttpService:JSONDecode` uses to read a compressed buffer. The
+test project additionally uses xUnit and Microsoft.NET.Test.Sdk.
 
 **[ScriptBlox](https://scriptblox.com)** — the executor names and versions in Settings.
 

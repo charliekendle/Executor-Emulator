@@ -68,6 +68,7 @@ public sealed partial class RobloxApi : IApiModule
         // Let modules outside this one resolve Instances (saveinstance needs it).
         context.ResolveInstance = (lua, idx) => _bridge.ToInstance(lua, idx);
         context.ReadRobloxValue = (lua, reference) => _bridge.ReadValue(lua, reference);
+        context.AddCustomAsset = AddCustomAsset;
 
         // Tweens are the only thing here that advances with the clock, and nothing in
         // this emulator ticks on its own: the pump and task.wait call this. Events queued
@@ -75,12 +76,22 @@ public sealed partial class RobloxApi : IApiModule
         // finishes mid-wait has run by the time the wait returns.
         context.StepFrame = lua =>
         {
-            bool running = StepTweens(lua);
+            // Before the frame, as in Roblox. Counted as work, so that what a handler did is
+            // laid out and shown before the pump ends.
+            bool running = DeliverPointer(lua);
+            running |= StepTweens(lua);
+            running |= StepWheelScrolls(lua);
+            running |= StepPages(lua);
 
             // After the tweens, because RunService's frame signals are what a script uses
             // to observe a frame's results and the tween step is part of the frame's work.
             // Paced by the clock rather than by this call - see RobloxApi.Frame.cs.
             StepFrameSignals(lua);
+
+            // Reported as work, so that the pump comes round again: a handler told about a
+            // new size usually sets another one, and that has to be laid out in turn.
+            running |= UpdateLayout(lua);
+            StepScene(lua);
 
             _bridge.DispatchPendingEvents(lua);
             return running;
@@ -93,6 +104,10 @@ public sealed partial class RobloxApi : IApiModule
         InstallInstanceMetatable(L);
         InstallSignalMetatable(L);
         InstallBindableMethods(L);
+        InstallPivotMethods(L);
+        InstallPlayerMethods(L);
+        InstallTextBoxMethods(L);
+        InstallPageMethods(L);
         InstallEnums(L);
         InstallGlobals(L);
     }
@@ -187,6 +202,31 @@ public sealed partial class RobloxApi : IApiModule
             lua.PushNumber(millis - TimeZoneInfo.Local.GetUtcOffset(local).TotalMilliseconds);
             return 1;
         });
+
+        // A second object running the same code, for the prelude's method aliases. Roblox
+        // registers every alias separately, so no two names there answer with one function,
+        // and anti-tamper code compares the pair.
+        //
+        // A Luau forwarder was written first and was wrong: it shifts the error level of
+        // everything it forwards to, so Vector3.fromNormalId("x") blamed the prelude where
+        // Vector3.FromNormalId("x") blamed the caller. Luau has no proper tail calls - the
+        // first version of this comment claimed it did, and the measurement above
+        // disproved it. A clone shares the prototype, so it is the same code at the same
+        // depth and only the identity differs.
+        L.SetHostFunction(-1, "cloneFunction", lua =>
+        {
+            if (!lua.IsFunction(1))
+                return lua.RaiseError("cloneFunction expects a function");
+
+            lua.PushValue(1);
+
+            if (!lua.CloneAnyFunction(-1))
+                return lua.RaiseError("cloneFunction could not clone that function");
+
+            // CloneAnyFunction pushes the copy beside the original it read.
+            lua.Remove(-2);
+            return 1;
+        });
     }
 
     private static string ReadEmbeddedPrelude()
@@ -210,6 +250,7 @@ public sealed partial class RobloxApi : IApiModule
     private void BuildDataModel()
     {
         DataModel = new RobloxInstance("DataModel", _identity.PlaceName) { IsService = true };
+        DataModel.SubtreeChanged = FireTagSignalsForSubtree;
         _bridge.DataModel = DataModel;
 
         RobloxInstance workspace = AddService("Workspace");
@@ -230,6 +271,7 @@ public sealed partial class RobloxApi : IApiModule
         RobloxInstance marketplaceService = AddService("MarketplaceService");
         RobloxInstance teleportService = AddService("TeleportService");
         AddService("CoreGui");
+        RobloxInstance guiService = AddService("GuiService");
 
         RobloxInstance collectionService = AddService("CollectionService");
         RobloxInstance debris = AddService("Debris");
@@ -254,6 +296,10 @@ public sealed partial class RobloxApi : IApiModule
         ConfigureDebris(debris);
         ConfigureInputServices(userInputService, contextActionService);
         ConfigureMonetizationServices(marketplaceService, teleportService);
+        ConfigureGuiService(guiService);
+        ConfigureTextService(AddService("TextService"));
+        ConfigureMaterialService(AddService("MaterialService"));
+        ConfigureContentProvider(AddService("ContentProvider"));
         ConfigureDataModelMembers();
     }
 
@@ -286,6 +332,19 @@ public sealed partial class RobloxApi : IApiModule
         DynamicProperty(workspace, "CurrentCamera", lua =>
         {
             _bridge.PushInstance(lua, camera);
+            return 1;
+        });
+
+        // Roblox's Workspace has one, and since the thirtieth round it is the only way to
+        // reach a Terrain: Instance.new refuses it as NotCreatable, which it is, and
+        // closing that route without opening this one would have made the class
+        // unreachable rather than honest about itself.
+        var terrain = new RobloxInstance("Terrain", "Terrain");
+        terrain.Parent = workspace;
+
+        DynamicProperty(workspace, "Terrain", lua =>
+        {
+            _bridge.PushInstance(lua, terrain);
             return 1;
         });
 
@@ -363,6 +422,46 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
+        // Measured: an rbxthumb address and true at once, whatever the id - a negative one
+        // included - with the type renamed and the size taken from the enum's name. A name
+        // as a string is accepted as the item.
+        CustomMethod(players, "GetUserThumbnailAsync", lua =>
+        {
+            for (int argument = 2; argument <= 4; argument++)
+            {
+                if (lua.IsNoneOrNil(argument))
+                    return lua.RaiseError($"Argument {argument - 1} missing or nil");
+            }
+
+            double userId = lua.CheckNumber(2);
+
+            string? Item(int index, string enumType) => lua.TypeOf(index) == LuaType.String
+                ? lua.ToStringValue(index)
+                : ResolveEnumArgument(lua, index, enumType);
+
+            if (Item(3, "ThumbnailType") is not { } type || Item(4, "ThumbnailSize") is not { } size)
+                return -1;
+
+            string? kind = type switch
+            {
+                "HeadShot" => "AvatarHeadShot",
+                "AvatarBust" => "AvatarBust",
+                "AvatarThumbnail" => "Avatar",
+                _ => null,
+            };
+
+            System.Text.RegularExpressions.Match pixels =
+                System.Text.RegularExpressions.Regex.Match(size, @"^Size(\d{1,4})x(\d{1,4})$");
+
+            if (kind is null || !pixels.Success)
+                return lua.RaiseError($"'{(kind is null ? type : size)}' is not a valid Enum.{(kind is null ? "ThumbnailType" : "ThumbnailSize")} item");
+
+            lua.PushString(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"rbxthumb://type={kind}&id={userId}&w={pixels.Groups[1].Value}&h={pixels.Groups[2].Value}"));
+            lua.PushBoolean(true);
+            return 2;
+        });
+
         CustomMethod(players, "GetPlayerFromCharacter", lua =>
         {
             RobloxInstance? character = _bridge.ToInstance(lua, 2);
@@ -372,19 +471,19 @@ public sealed partial class RobloxApi : IApiModule
 
         // One for the life of the player, as in Roblox: a script that connects to
         // GetMouse().Move in one place and compares GetMouse() in another has the same one.
-        var mouse = new RobloxInstance("Mouse", "Mouse");
-        mouse.Properties["X"] = 0;
-        mouse.Properties["Y"] = 0;
-        mouse.Properties["Hit"] = null;
-        mouse.Properties["Target"] = null;
+        _mouse.Properties["X"] = 0;
+        _mouse.Properties["Y"] = 0;
+        _mouse.Properties["Hit"] = null;
+        _mouse.Properties["Target"] = null;
 
         CustomMethod(player, "GetMouse", lua =>
         {
             _context.NoteApproximated(
                 "Player:GetMouse",
-                "returns an inert Mouse object; there is no render surface or input device behind it");
+                "X, Y, Move, the button events and the wheel follow the mouse; Hit and Target are nil, " +
+                "because there is no 3D world to point at");
 
-            _bridge.PushInstance(lua, mouse);
+            _bridge.PushInstance(lua, _mouse);
             return 1;
         });
 
@@ -696,19 +795,35 @@ public sealed partial class RobloxApi : IApiModule
             PushTagSignal(lua, _tagRemovedSignals, "InstanceRemoved"));
     }
 
+    /// <summary>
+    /// Fires the tag signals for a subtree that has just entered or left the DataModel.
+    /// </summary>
     /// <remarks>
-    /// Roblox also fires these when a tagged instance is parented into or out of the data
-    /// model, which this does not: the tags are the trigger here. Said out loud at the
-    /// point of use rather than left for a script to discover.
+    /// The other half of these signals: the tag changing is handled where AddTag and
+    /// RemoveTag are. Roblox fires on both, and until the thirtieth round this fired only
+    /// on the tag, so the common pattern of tagging a prefab in ReplicatedStorage and
+    /// cloning it into Workspace was heard by nobody.
     /// </remarks>
+    private void FireTagSignalsForSubtree(RobloxInstance moved, bool entered)
+    {
+        Dictionary<string, RobloxSignal> signals = entered ? _tagAddedSignals : _tagRemovedSignals;
+
+        if (signals.Count == 0)
+            return;
+
+        foreach (RobloxInstance member in moved.GetDescendants().Prepend(moved))
+        {
+            foreach (string tag in member.Tags)
+            {
+                if (signals.TryGetValue(tag, out RobloxSignal? signal))
+                    signal.Queue(member);
+            }
+        }
+    }
+
     private int PushTagSignal(Lua L, Dictionary<string, RobloxSignal> signals, string kind)
     {
         string tag = L.CheckString(2);
-
-        _context.NoteApproximated(
-            $"CollectionService:Get{kind}Signal",
-            "fires when the tag is added or removed, not when a tagged instance enters or " +
-            "leaves the DataModel");
 
         if (!signals.TryGetValue(tag, out RobloxSignal? signal))
         {
@@ -1395,6 +1510,38 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
+        if (IsPivotMethod(self, key))
+        {
+            L.GetRef(_pivotMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
+        if (IsPageMethod(self, key))
+        {
+            L.GetRef(_pageMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
+        if (IsTextBoxMethod(self, key))
+        {
+            L.GetRef(_textBoxMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
+        if (IsPlayerMethod(self, key))
+        {
+            L.GetRef(_playerMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
         L.GetRef(_methodsTableRef);
         if (L.GetField(-1, key) != LuaType.Nil)
         {
@@ -1403,6 +1550,9 @@ public sealed partial class RobloxApi : IApiModule
         }
 
         L.Pop(2);
+
+        if (PushLayoutProperty(L, self, key))
+            return 1;
 
         if (self.Properties.TryGetValue(key, out object? value))
         {
@@ -1416,7 +1566,11 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
-        if (IsKnownSignalName(key))
+        // Every event Roblox defines on the class, from its API dump. Most of them never fire
+        // here, but a script connects them during setup, and refusing the connection would
+        // stop it before the logic worth reading. It is per class: Touched is a BasePart's
+        // event, and reading it on a Frame is the typo Roblox reports it as.
+        if (RobloxReflection.HasEvent(self.ClassName, key))
         {
             _bridge.PushSignal(L, self.GetOrCreateSignal(key));
             return 1;
@@ -1429,14 +1583,20 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
+        if (PushTextBoxProperty(L, self, key) || PushGuiState(L, self, key) || PushPageProperty(L, self, key))
+            return 1;
+
         if (DatabaseDefault(L, self, key) is { } fromDatabase)
             return fromDatabase;
 
+        ApiMember? real = RobloxReflection.Member(self.ClassName, key);
+
         // A service the emulator has wired nothing onto is a container with a correct name
-        // and ancestry and no behaviour. Saying "not a valid member" of one reads as a
-        // typo, when the truth is that nothing on it is implemented - which is the kind of
-        // plausible-looking stub this emulator is supposed not to hand back silently.
-        if (self.IsService
+        // and ancestry and no behaviour. Saying "not a valid member" of one of its real
+        // members reads as a typo, when the truth is that nothing on it is implemented. A
+        // name Roblox does not define on it is still the typo, as it is on any instance.
+        if (real is not null
+            && self.IsService
             && !_customMethods.ContainsKey(self)
             && !_dynamicProperties.ContainsKey(self))
         {
@@ -1466,7 +1626,50 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
+        if (real is { } member)
+            return UnimplementedMember(L, self, key, member);
+
         return L.RaiseError($"{key} is not a valid member of {self.ClassName} \"{self.GetFullName()}\"");
+    }
+
+    /// <summary>
+    /// Answers for a member Roblox's API dump declares on the class and the emulator does not
+    /// build: "is not implemented", never the typo error, which would send a reader hunting
+    /// for a misspelling on a member that is plainly real.
+    /// </summary>
+    private int UnimplementedMember(Lua L, RobloxInstance self, string key, ApiMember member)
+    {
+        string api = $"{self.ClassName}.{key}";
+        string restricted = member.Security == "None"
+            ? ""
+            : $" Roblox restricts it to {member.Security}.";
+
+        switch (member.Kind)
+        {
+            case ApiMemberKind.Function:
+                api = $"{self.ClassName}:{key}";
+
+                // A function, as with UnreachableMemberReason: reading a method is legal and
+                // a script often stores or hooks one long before it calls it.
+                L.PushHostFunction(key, lua =>
+                {
+                    _context.NoteApproximated(api, "not implemented");
+                    return lua.RaiseError(
+                        $"{api} is not implemented: it is a real member of {self.ClassName} in " +
+                        $"Roblox's API dump, and this emulator does not build it.{restricted}");
+                });
+                return 1;
+
+            case ApiMemberKind.Callback:
+                return L.RaiseError(
+                    $"{key} is a callback member of {self.ClassName}; you can only set the callback value, get is not available");
+
+            default:
+                _context.NoteApproximated(api, "not implemented");
+                return L.RaiseError(
+                    $"{api} is not implemented: it is a real property of {self.ClassName} in " +
+                    $"Roblox's API dump, and this emulator has no value for it.{restricted}");
+        }
     }
 
     /// <summary>
@@ -1519,6 +1722,12 @@ public sealed partial class RobloxApi : IApiModule
                 "not known";
         }
 
+        if (self.ClassName == "GuiService" && GuiServiceMethods.Contains(key))
+            return "it reads or drives Roblox's own interface, and this emulator has none";
+
+        if (self.ClassName == "TextService" && TextServiceRefusals.TryGetValue(key, out string? text))
+            return text;
+
         // The monetization services. Their reasons are not the network boundary - there is
         // no UI to prompt with, no account to charge, nowhere to teleport to - and keeping
         // them apart is the whole point of naming a reason at all.
@@ -1528,50 +1737,11 @@ public sealed partial class RobloxApi : IApiModule
         if (self.ClassName == "TeleportService" && TeleportRefusals.TryGetValue(key, out string? teleport))
             return teleport;
 
+        if (self.ClassName == "ContentProvider" && ContentProviderRefusals.TryGetValue(key, out string? content))
+            return content;
+
         return null;
     }
-
-    /// <summary>
-    /// Events the emulator can create on demand.
-    /// </summary>
-    /// <remarks>
-    /// Connecting to one of these succeeds and the connection is real. Several now
-    /// genuinely fire: the tree and change events, the input events, RunService's three
-    /// frame signals, a BindableEvent's Event, and the ClickDetector and ProximityPrompt
-    /// ones the <c>fire*</c> functions raise. The rest still never do, because there is no physics or replication to
-    /// raise them - and for those the connection being accepted is what matters, since
-    /// scripts set them up during initialisation and would otherwise fail before reaching
-    /// the logic worth looking at.
-    ///
-    /// This list cannot be driven from the reflection database: rbx-dom catalogues
-    /// properties that serialise and records no events or methods at all, so a class there
-    /// carries only DefaultProperties, Name, Properties, Superclass and Tags. Hand-written
-    /// is the only option here, which is why it is the one table this project keeps.
-    /// </remarks>
-    private static bool IsKnownSignalName(string name) => name is
-        "Changed" or "ChildAdded" or "ChildRemoved" or "DescendantAdded" or "DescendantRemoving" or
-        "AncestryChanged" or "Destroying" or "AttributeChanged" or
-        "Touched" or "TouchEnded" or "Died" or "HealthChanged" or "StateChanged" or
-        "CharacterAdded" or "CharacterRemoving" or "PlayerAdded" or "PlayerRemoving" or
-        "MouseButton1Click" or "MouseButton1Down" or "MouseButton1Up" or "MouseButton2Click" or
-        "MouseEnter" or "MouseLeave" or "Activated" or "Deactivated" or "Equipped" or "Unequipped" or
-        // ClickDetector and ProximityPrompt, which fireclickdetector and
-        // fireproximityprompt raise. These do fire, unlike most of the list.
-        "MouseClick" or "RightMouseClick" or "MouseHoverEnter" or "MouseHoverLeave" or
-        "Triggered" or "TriggerEnded" or "PromptButtonHoldBegan" or "PromptButtonHoldEnded" or
-        "PromptShown" or "PromptHidden" or
-        "InputBegan" or "InputEnded" or "InputChanged" or
-        // MarketplaceService and TeleportService. None of these can fire - no purchase can
-        // complete and no teleport can be attempted - but a script connects them during
-        // setup, and refusing the connection would stop it before the logic worth reading.
-        "PromptBulkPurchaseFinished" or "PromptBundlePurchaseFinished" or
-        "PromptGamePassPurchaseFinished" or "PromptPremiumPurchaseFinished" or
-        "PromptProductPurchaseFinished" or "PromptPurchaseFinished" or
-        "PromptRobloxSubscriptionPurchaseFinished" or "PromptSubscriptionPurchaseFinished" or
-        "LocalPlayerArrivedFromTeleport" or "TeleportInitFailed" or
-        "OnClientEvent" or "OnServerEvent" or "Event" or
-        "ServerCollectResult" or "ServerCollectConditionalResult" or
-        "Heartbeat" or "Stepped" or "RenderStepped";
 
     /// <summary>
     /// Handles <c>instance:Method(...)</c>.
@@ -1629,7 +1799,7 @@ public sealed partial class RobloxApi : IApiModule
         switch (key)
         {
             case "Name":
-                self.Name = L.CheckString(3);
+                self.Name = PropertyText(L, 3);
                 return 0;
 
             case "Parent":
@@ -1659,6 +1829,23 @@ public sealed partial class RobloxApi : IApiModule
                 break;
         }
 
+        // Position, Orientation, Rotation and WorldPivot are views on the CFrame, so a
+        // write to one of them is a write to that.
+        if (IsDerivedFromCFrame(self, key))
+            return WriteDerivedFromCFrame(L, self, key, 3);
+
+        // And a CFrame written straight moves the part, so the views change with it.
+        if (key == "CFrame" && self.IsA("BasePart"))
+        {
+            if (WriteProperty(L, self, key, 3))
+                RaiseMoved(self);
+
+            return 0;
+        }
+
+        if (IsComputedByLayout(self, key))
+            return L.RaiseError($"{key} is a read-only property");
+
         WriteProperty(L, self, key, 3);
         return 0;
     }
@@ -1672,10 +1859,75 @@ public sealed partial class RobloxApi : IApiModule
     /// behalf: a script watching a property has no way to tell who wrote it, and in
     /// Roblox a tween fires these too.
     /// </remarks>
-    private void WriteProperty(Lua L, RobloxInstance self, string key, int idx)
+    private bool WriteProperty(Lua L, RobloxInstance self, string key, int idx)
     {
-        if (_bridge.StoreValue(L, self.Properties, key, idx))
-            self.RaiseChanged(key);
+        int value = L.AbsIndex(idx);
+        int before = L.Top;
+
+        if (TruncateAtNul(L, value))
+            value = L.Top;
+
+        try
+        {
+            if (!_bridge.StoreValue(L, self.Properties, key, value))
+                return false;
+        }
+        finally
+        {
+            if (L.Top > before)
+                L.Pop(L.Top - before);
+        }
+
+        InvalidateLayout(self, key);
+        InvalidateScene(self);
+        self.RaiseChanged(key);
+
+        if (key == "Interactable")
+            RefreshGuiStates([self]);
+
+        return true;
+    }
+
+    /// <summary>
+    /// A string on its way into a property, cut at its first NUL as a real client cuts it.
+    /// </summary>
+    /// <remarks>
+    /// Measured: <c>part.Name = "Kc\0it"</c> reads back as "Kc", and the same holds for
+    /// <c>Text</c>, a value object's <c>Value</c> and <c>Decal.Texture</c> - every string
+    /// property goes through a C string in a real client. **Attributes do not**:
+    /// <c>SetAttribute("k", "a\0b")</c> keeps all three bytes, so this must not move into
+    /// the bridge's capture, which attributes share. An anti-tamper payload sets a Name
+    /// holding a NUL and reads it back, so the length is the measurement.
+    /// </remarks>
+    private static string PropertyText(Lua L, int idx)
+    {
+        string text = L.CheckString(idx);
+        int nul = text.IndexOf('\0');
+
+        return nul < 0 ? text : text[..nul];
+    }
+
+    /// <summary>
+    /// Pushes the string at <paramref name="idx"/> cut at its first NUL and returns true,
+    /// or leaves the stack alone and returns false when there is nothing to cut.
+    /// </summary>
+    /// <remarks>
+    /// Works on the bytes rather than on a managed string, so a property holding
+    /// something that is not UTF-8 is stored as it arrived rather than re-encoded.
+    /// </remarks>
+    private static bool TruncateAtNul(Lua L, int idx)
+    {
+        if (L.TypeOf(idx) != LuaType.String)
+            return false;
+
+        byte[] bytes = L.ToBytes(idx) ?? [];
+        int nul = Array.IndexOf(bytes, (byte)0);
+
+        if (nul < 0)
+            return false;
+
+        L.PushBytes(bytes.AsSpan(0, nul));
+        return true;
     }
 
     // ---------------------------------------------------- signal metatable
@@ -1864,6 +2116,12 @@ public sealed partial class RobloxApi : IApiModule
     private int _enumTableRef = -1;
     private int _enumItemMetatableRef = -1;
 
+    /// <summary>
+    /// Where an enum's metatable keeps the enum's own name, for managed code that needs the
+    /// string rather than the table <c>EnumItem.EnumType</c> now holds.
+    /// </summary>
+    private const string EnumNameKey = "__enumName";
+
     private void InstallEnums(Lua L)
     {
         BuildEnumItemMetatable(L);
@@ -1902,7 +2160,7 @@ public sealed partial class RobloxApi : IApiModule
             int enumIdx = L.AbsIndex(-1);
 
             foreach (RobloxEnumItem item in items)
-                PushNewEnumItem(L, enumIdx, enumName, item.Name, item.Value);
+                PushNewEnumItem(L, enumIdx, item.Name, item.Value);
 
             // GetEnumItems is stored as a raw field so the __index below, which exists
             // only to reject unknown members, never sees it.
@@ -1930,12 +2188,31 @@ public sealed partial class RobloxApi : IApiModule
 
             // Reading an undefined member of a defined enum is a typo; say so at the
             // point of use rather than yielding nil and failing later.
-            L.CreateTable(0, 1);
+            L.CreateTable(0, 3);
             L.SetHostFunction(-1, "__index", lua =>
             {
                 string missing = lua.CheckString(2);
                 return lua.RaiseError($"{missing} is not a valid member of Enum.{enumName}");
             });
+
+            // "Enum.KeyCode", which a client gives and this did not. A function, not the
+            // string: luaL_tolstring calls __tostring through luaL_callmeta, so a string
+            // there is called and fails.
+            string display = $"Enum.{enumName}";
+            L.SetHostFunction(-1, "__tostring", lua =>
+            {
+                lua.PushString(display);
+                return 1;
+            });
+
+            // The name in a form managed code can read with the raw getters, so nothing
+            // that needs the string has to run a __tostring to get it - the layout and the
+            // scene must not run a script's code at all (landmines 16 and 17), and a table
+            // a script passed in place of an Enum could carry anything. It is a key no
+            // client has; the alternative was a field on the enum table itself, which
+            // `pairs(Enum.KeyCode)` would then visit as if it were an item.
+            L.PushString(enumName);
+            L.SetField(-2, EnumNameKey);
 
             L.SetMetatable(enumIdx);
 
@@ -1954,8 +2231,9 @@ public sealed partial class RobloxApi : IApiModule
     /// </summary>
     /// <remarks>
     /// Shared rather than per-item: there are over a thousand items across the defined
-    /// enums, and <c>__tostring</c> can derive "Enum.Type.Name" from the item's own
-    /// fields, so none of them need a closure of their own.
+    /// enums, and <c>__tostring</c> can derive "Enum.Type.Name" from the item's own Name
+    /// and the name its Enum's metatable carries, so none of them need a closure of their
+    /// own.
     /// </remarks>
     private void BuildEnumItemMetatable(Lua L)
     {
@@ -1963,9 +2241,7 @@ public sealed partial class RobloxApi : IApiModule
 
         L.SetHostFunction(-1, "__tostring", lua =>
         {
-            lua.GetField(1, "EnumType");
-            string enumType = lua.ToStringValue(-1) ?? "?";
-            lua.Pop();
+            string enumType = ReadEnumName(lua, 1) ?? "?";
 
             lua.GetField(1, "Name");
             string name = lua.ToStringValue(-1) ?? "?";
@@ -1983,7 +2259,14 @@ public sealed partial class RobloxApi : IApiModule
         L.Pop(2);
     }
 
-    private void PushNewEnumItem(Lua L, int enumIdx, string enumName, string itemName, int value)
+    /// <remarks>
+    /// <c>EnumType</c> is a reference to the Enum itself, as Roblox documents it, not the
+    /// enum's name - which is worth stating because it was a string here for twenty-nine
+    /// rounds and reads naturally as one. The reference is the enum's own table, so an item
+    /// and its enum point at each other; a cycle the collector handles, and the same one a
+    /// client has. The enum's metatable carries the name for whatever needs the string.
+    /// </remarks>
+    private void PushNewEnumItem(Lua L, int enumIdx, string itemName, int value)
     {
         L.CreateTable(0, 3);
 
@@ -1993,13 +2276,44 @@ public sealed partial class RobloxApi : IApiModule
         L.PushInteger(value);
         L.SetField(-2, "Value");
 
-        L.PushString(enumName);
+        L.PushValue(enumIdx);
         L.SetField(-2, "EnumType");
 
         L.GetRef(_enumItemMetatableRef);
         L.SetMetatable(-2);
 
         L.SetField(enumIdx, itemName);
+    }
+
+    /// <summary>
+    /// The name of the enum an EnumItem belongs to, or null if the value at
+    /// <paramref name="itemIdx"/> is not one of ours.
+    /// </summary>
+    /// <remarks>
+    /// Raw throughout, and deliberately: the value may be a table a script built to look
+    /// like an EnumItem, and an <c>__index</c> or <c>__tostring</c> of its own would
+    /// otherwise run here - from the layout and the scene as well, where no script code may
+    /// run at all.
+    /// </remarks>
+    internal static string? ReadEnumName(Lua L, int itemIdx)
+    {
+        int absolute = L.AbsIndex(itemIdx);
+
+        if (L.RawGetField(absolute, "EnumType") != LuaType.Table)
+        {
+            L.Pop();
+            return null;
+        }
+
+        if (!L.GetMetatable(-1))
+        {
+            L.Pop();
+            return null;
+        }
+
+        string? name = L.RawGetField(-1, EnumNameKey) == LuaType.String ? L.ToStringValue(-1) : null;
+        L.Pop(3);
+        return name;
     }
 
     private int PushMatchingEnumItem(
@@ -2193,9 +2507,19 @@ public sealed partial class RobloxApi : IApiModule
             "it hashes a script's bytecode, which an emulated script does not have. " +
             "Hashing the Source instead would answer a different question under the same name");
 
-        UnsupportedApi.Install(
-            L, _context, "getscriptfromthread",
-            "nothing here associates a thread with a script: every thread is the executor's");
+        // nil, not a refusal, and not a stub either: sUNC specifies nil for a thread that
+        // belongs to the executor, and every thread here is one - there is no LocalScript
+        // or ModuleScript behind any of them to hand back. The refusal that stood here gave
+        // the same reason in a form that failed the check rather than passing it, which is
+        // the shape of mistake AGENTS.md calls a refusal propping nothing up.
+        L.SetGlobalHostFunction("getscriptfromthread", lua =>
+        {
+            if (lua.TypeOf(1) != LuaType.Thread)
+                return lua.RaiseError("getscriptfromthread expects a thread");
+
+            lua.PushNil();
+            return 1;
+        });
     }
 
     /// <summary>
@@ -2441,18 +2765,36 @@ public sealed partial class RobloxApi : IApiModule
     {
         L.CreateTable(0, 2);
 
+        // So the environment log writes Instance.new("Part") rather than new("Part"),
+        // which would not run. The pushed name stays "new", as a real client's is.
+        _context.Vm.HostFunctionScope = "Instance";
+
         L.SetHostFunction(-1, "new", lua =>
+
         {
             string className = lua.CheckString(1);
 
-            if (!RobloxClassHierarchy.IsKnownClass(className))
+            // Refused rather than approximated, which is what this did while the class
+            // table was a hand-written subset of Roblox's API: the reflection database is
+            // Roblox's own, so a name missing from it is a name the engine does not have,
+            // and creating one anyway handed back an object whose every member then
+            // reported itself invalid somewhere else entirely.
+            //
+            // The two refusals are separate because they send a reader to different
+            // places. Both lead with the engine's own wording.
+            if (RobloxReflection.Class(className) is not { } descriptor)
             {
-                // Create it anyway - the hierarchy table is a subset of Roblox's API, and
-                // refusing an unknown class would break scripts using a class the
-                // emulator simply has not catalogued. IsA on it falls back to exact match.
-                _context.NoteApproximated(
-                    "Instance.new",
-                    $"'{className}' is not in the emulator's class table; it was created, but IsA only matches its own name");
+                return lua.RaiseError(
+                    $"Unable to create an Instance of type \"{className}\" - " +
+                    "Roblox's reflection database does not define that class");
+            }
+
+            if (descriptor.Tags.Contains("NotCreatable"))
+            {
+                return lua.RaiseError(
+                    $"Unable to create an Instance of type \"{className}\" - " +
+                    $"Roblox tags {className} NotCreatable, so a client cannot create one either" +
+                    (descriptor.IsService ? $"; it is reached as game:GetService(\"{className}\")" : ""));
             }
 
             var instance = new RobloxInstance(className);
@@ -2477,12 +2819,15 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
+        _context.Vm.HostFunctionScope = null;
+
         L.SetGlobal("Instance");
     }
 
     /// <summary>
     /// Implements <c>typeof</c>, which differs from <c>type</c> on Roblox values.
     /// </summary>
+
     private int TypeOf(Lua L)
     {
         if (L.Top < 1)

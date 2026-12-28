@@ -13,6 +13,10 @@ namespace Emulator.Core.Roblox;
 /// reached through <c>VirtualInputManager</c>, and the reasoning is the same one that put
 /// <c>setclipboard</c> behind a pane instead of the system clipboard.</para>
 ///
+/// <para>The Viewport tab is the one part of the window that adds to it, and only with the
+/// mouse: clicking a picture of the emulated screen is done to that screen and nothing else.
+/// See RobloxApi.Pointer.cs. The rest of this is why the keyboard does not.</para>
+///
 /// <para>The window is the wrong source because it conflates two different people. The
 /// person typing into this app is operating a tool for reading untrusted scripts; the
 /// player whose input a script wants is a fiction inside the emulated client. Wiring the
@@ -32,9 +36,8 @@ namespace Emulator.Core.Roblox;
 /// <see cref="InputState"/> is real: a key sent down is down until it is sent up, and
 /// <c>IsKeyDown</c> reads it. The events are real and carry a real InputObject. What is not
 /// emulated is everything that needs a window or a renderer - <c>MouseBehavior</c> is
-/// recorded rather than enforced, there is nothing to lock a pointer to, and
-/// <c>gameProcessedEvent</c> is always false because no emulated UI consumes input ahead of
-/// a script. Each of those says so once rather than being inferred from silence.</para>
+/// recorded rather than enforced, as there is nothing to lock a pointer to. It says so once
+/// rather than being inferred from silence.</para>
 /// </remarks>
 public sealed partial class RobloxApi
 {
@@ -157,8 +160,8 @@ public sealed partial class RobloxApi
         // SendMouseButtonEvent(x, y, mouseButton, isDown, pluginGui, isRepeatedKey)
         CustomMethod(manager, "SendMouseButtonEvent", lua =>
         {
-            _input.MouseX = lua.CheckNumber(2);
-            _input.MouseY = lua.CheckNumber(3);
+            double x = lua.CheckNumber(2);
+            double y = lua.CheckNumber(3);
 
             // The button arrives as 0/1/2 rather than an enum item, which is the one place
             // VirtualInputManager does not take an Enum.
@@ -177,61 +180,21 @@ public sealed partial class RobloxApi
                     $"SendMouseButtonEvent's mouseButton must be 0, 1 or 2, got {button}");
             }
 
-            bool down = lua.ToBoolean(5);
-
-            if (down ? !_input.PressedButtons.Add(inputType) : !_input.PressedButtons.Remove(inputType))
-                return 0;
-
-            _input.LastInputType = inputType;
-
-            RaiseInput(
-                lua,
-                userInputType: inputType,
-                userInputState: down ? "Begin" : "End",
-                keyCode: NoKeyCode);
-
+            PressPointer(lua, x, y, inputType, down: lua.ToBoolean(5));
             return 0;
         });
 
         // SendMouseMoveEvent(x, y, pluginGui)
         CustomMethod(manager, "SendMouseMoveEvent", lua =>
         {
-            double x = lua.CheckNumber(2);
-            double y = lua.CheckNumber(3);
-
-            _input.MouseDeltaX = x - _input.MouseX;
-            _input.MouseDeltaY = y - _input.MouseY;
-            _input.MouseX = x;
-            _input.MouseY = y;
-            _input.LastInputType = "MouseMovement";
-
-            // Movement is a Change, not a Begin: it reaches InputChanged.
-            RaiseInput(
-                lua,
-                userInputType: "MouseMovement",
-                userInputState: "Change",
-                keyCode: NoKeyCode);
-
+            MovePointer(lua, lua.CheckNumber(2), lua.CheckNumber(3));
             return 0;
         });
 
         // SendMouseWheelEvent(x, y, isForwardScroll, pluginGui)
         CustomMethod(manager, "SendMouseWheelEvent", lua =>
         {
-            _input.MouseX = lua.CheckNumber(2);
-            _input.MouseY = lua.CheckNumber(3);
-            bool forward = lua.ToBoolean(4);
-            _input.LastInputType = "MouseWheel";
-
-            // Roblox reports the wheel in Position.Z, not in the delta, which is easy to
-            // get wrong because every other axis of Position is a screen coordinate.
-            RaiseInput(
-                lua,
-                userInputType: "MouseWheel",
-                userInputState: "Change",
-                keyCode: NoKeyCode,
-                positionZ: forward ? 1 : -1);
-
+            TurnWheel(lua, lua.CheckNumber(2), lua.CheckNumber(3), forward: lua.ToBoolean(4));
             return 0;
         });
     }
@@ -315,10 +278,7 @@ public sealed partial class RobloxApi
 
         CustomMethod(service, "GetFocusedTextBox", lua =>
         {
-            // Genuinely nothing is focused: there is no emulated UI to focus. nil is the
-            // value Roblox gives for "no text box has focus", so this is the rare case
-            // where nil is the answer rather than a missing one.
-            lua.PushNil();
+            _bridge.PushInstance(lua, HasTextFocus ? _focusedBox : null);
             return 1;
         });
 
@@ -603,9 +563,17 @@ public sealed partial class RobloxApi
         string userInputType,
         string userInputState,
         string keyCode,
-        double positionZ = 0)
+        double positionZ = 0,
+        bool processed = false,
+        bool toActions = true)
     {
         RobloxInstance inputObject = BuildInputObject(userInputType, userInputState, keyCode, positionZ);
+
+        // The usual drag script ends on the InputObject's own Changed, not on InputEnded.
+        if (userInputState == "End")
+            Fire(L, inputObject, "Changed", "UserInputState");
+        else if (userInputType == "MouseMovement")
+            Fire(L, inputObject, "Changed", "Position");
 
         string signalName = userInputState switch
         {
@@ -618,15 +586,34 @@ public sealed partial class RobloxApi
 
         _bridge.PushInstance(L, inputObject);
 
-        // gameProcessedEvent, always false: it means "an emulated UI consumed this before
-        // your script saw it", and there is no emulated UI to consume anything.
-        L.PushBoolean(false);
+        // gameProcessedEvent: whether a GUI object kept this from what is behind it.
+        L.PushBoolean(processed);
 
         FireInline(L, service.GetOrCreateSignal(signalName), L.Top - 1, 2);
 
         L.Pop(2);
 
-        DispatchBoundActions(L, userInputType, userInputState, keyCode, inputObject);
+        if (toActions)
+            DispatchBoundActions(L, userInputType, userInputState, keyCode, inputObject);
+
+        if (userInputState == "End")
+            DisconnectInput(L, inputObject);
+    }
+
+    /// <summary>
+    /// Drops what was connected to an InputObject whose input is over. Roblox makes a new one
+    /// for the next press, so on this pooled one those connections would hear it, and pile up.
+    /// </summary>
+    private static void DisconnectInput(Lua L, RobloxInstance inputObject)
+    {
+        foreach (RobloxSignal signal in inputObject.Signals.Values)
+        {
+            foreach (RobloxSignal.Connection connection in signal.Snapshot())
+            {
+                signal.Disconnect(connection);
+                connection.Release(L);
+            }
+        }
     }
 
     /// <summary>Runs the bound actions matching this input, highest priority first.</summary>
@@ -767,8 +754,9 @@ public sealed partial class RobloxApi
 
         input.Properties["UserInputState"] = new RobloxEnumValue("UserInputState", userInputState);
 
+        // Documented as allowing for the inset, so that it compares with AbsolutePosition.
         input.Properties["Position"] =
-            new RobloxConstructedValue("Vector3", "new", [_input.MouseX, _input.MouseY, positionZ]);
+            new RobloxConstructedValue("Vector3", "new", [_input.MouseX, _input.MouseY - TopBarHeight, positionZ]);
 
         input.Properties["Delta"] =
             new RobloxConstructedValue("Vector3", "new", [_input.MouseDeltaX, _input.MouseDeltaY, 0]);
@@ -831,14 +819,11 @@ public sealed partial class RobloxApi
 
         int absolute = L.AbsIndex(index);
 
-        // EnumType is the enum's *name* as a string, not a reference to its table - which
-        // is worth stating because every other Roblox-shaped API here would suggest
-        // otherwise, and reading it as a table silently rejects every enum item there is.
-        string? enumName = L.RawGetField(absolute, "EnumType") == LuaType.String
-            ? L.ToStringValue(-1)
-            : null;
-
-        L.Pop();
+        // EnumType is a reference to the Enum, as Roblox documents it, so the name comes
+        // off that table's metatable rather than out of the item. It was the name itself
+        // here until the thirtieth round, which is worth stating because a string is what
+        // the field reads like and reading the table as one rejects every item there is.
+        string? enumName = ReadEnumName(L, absolute);
 
         string? itemName = L.RawGetField(absolute, "Name") == LuaType.String
             ? L.ToStringValue(-1)

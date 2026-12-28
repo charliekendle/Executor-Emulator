@@ -72,6 +72,30 @@ public sealed class LuauVm : IDisposable
     /// managed call per *miss* only - a hit never reaches it, because the key is found
     /// in this table or the metamethod resolves it on the first lookup.
     /// </remarks>
+    /// <summary>
+    /// The names the shared environment's own metamethods are registered under.
+    /// </summary>
+    /// <remarks>
+    /// Named rather than called <c>__index</c> so that a reader of an error message, or of
+    /// the environment log, can tell these apart from the identically named metamethods on
+    /// an instance - and so that a tracer can recognise the two calls it is already told
+    /// about through <see cref="IEnvironmentTracer.GlobalRead"/> and
+    /// <see cref="IEnvironmentTracer.GlobalWrite"/> and not report them twice.
+    /// </remarks>
+    public const string GlobalEnvIndex = "globalenv.__index";
+
+    /// <inheritdoc cref="GlobalEnvIndex"/>
+    public const string GlobalEnvNewIndex = "globalenv.__newindex";
+
+    /// <summary>
+    /// Watches calls into the emulated environment, or null for the default of watching
+    /// nothing. See <see cref="IEnvironmentTracer"/> for what an implementation may do.
+    /// </summary>
+    public IEnvironmentTracer? Tracer
+    {
+        set => HostFunctionRegistry.SetTracer(_state, value);
+    }
+
     private void CreateGlobalEnv()
     {
         Lua L = Main;
@@ -80,7 +104,7 @@ public sealed class LuauVm : IDisposable
 
         L.CreateTable(0, 1);
 
-        L.PushHostFunction("__index", lua =>
+        L.PushHostFunction(GlobalEnvIndex, lua =>
         {
             // Never raises. A metamethod that raised would unwind a Luau error through
             // this managed frame on every undefined global, which is landmine 1 at its
@@ -92,17 +116,45 @@ public sealed class LuauVm : IDisposable
             }
 
             string key = lua.ToStringValue(2) ?? string.Empty;
+            bool defined = lua.GetGlobal(key) != LuaType.Nil;
 
-            if (lua.GetGlobal(key) != LuaType.Nil)
-                return 1;
+            // The place costs a native call, so work it out once for whoever needs it.
+            IEnvironmentTracer? tracer = HostFunctionRegistry.TracerFor(lua.State);
+            bool report = !defined && _reportedUndefinedGlobals.Add(key);
 
-            if (_reportedUndefinedGlobals.Add(key))
-                UndefinedGlobalRead?.Invoke(key);
+            string? where = tracer is not null || report ? DescribeReader(lua) : null;
+
+            tracer?.GlobalRead(lua, key, defined, where);
+
+            if (report)
+                UndefinedGlobalRead?.Invoke(key, where);
 
             return 1;
         });
 
         L.SetField(-2, "__index");
+
+        // Writes land in the table exactly as they did when there was no __newindex at
+        // all: this rawsets and reports, and Lua's own rule means a key that is already
+        // present never reaches it, so the cost is one managed call per *new* global.
+        // Which is also what makes it worth having - the first write of a name is the
+        // event worth seeing, and seeing what a script installs into the shared
+        // environment is half of what the environment log is for.
+        L.PushHostFunction(GlobalEnvNewIndex, lua =>
+        {
+            if (lua.TypeOf(2) == LuaType.String
+                && HostFunctionRegistry.TracerFor(lua.State) is { } tracer)
+            {
+                tracer.GlobalWrite(lua, lua.ToStringValue(2) ?? string.Empty, DescribeReader(lua));
+            }
+
+            lua.PushValue(2);
+            lua.PushValue(3);
+            lua.RawSet(1);
+            return 0;
+        });
+
+        L.SetField(-2, "__newindex");
         L.SetMetatable(-2);
 
         _globalEnvRef = L.Ref(-1);
@@ -123,7 +175,44 @@ public sealed class LuauVm : IDisposable
     /// (<c>if syn then</c>) does, and is reported, which is noise rather than error -
     /// hence a note rather than a warning at the far end.
     /// </remarks>
-    public Action<string>? UndefinedGlobalRead { get; set; }
+    public Action<string, string?>? UndefinedGlobalRead { get; set; }
+
+    /// <summary>
+    /// Where a global was read from: the nearest Luau frame's source and line, or null
+    /// when there is no Luau frame to name.
+    /// </summary>
+    /// <remarks>
+    /// The name on its own stopped being enough the first time a script reached for a
+    /// global nobody recognised. `scratch` named nothing and sent the reading in the wrong
+    /// direction twice: at a guess about what the global was for, and then at poking a value
+    /// into the environment to find out, which changed which branch the script took and
+    /// broke the run.
+    ///
+    /// Native throughout. <c>lh_getinfo</c> reads the call info and runs none of the
+    /// script's code, so it cannot raise - which is the requirement here, because this is
+    /// reached from the one host function that must never raise (landmine 13).
+    ///
+    /// Level 0 is that host function, a C closure, so the walk starts at 1 and skips any
+    /// further C frame: a global read from inside another host function has no Luau line to
+    /// name, and saying so is better than naming the wrong one.
+    /// </remarks>
+    private static string? DescribeReader(Lua lua)
+    {
+        for (int level = 1; level <= MaxReaderLevels; level++)
+        {
+            if (!lua.GetInfo(level, out string source, out _, out int line))
+                return null;
+
+            if (source.Length == 0 || source == "[C]")
+                continue;
+
+            return line > 0 ? $"{source}:{line}" : source;
+        }
+
+        return null;
+    }
+
+    private const int MaxReaderLevels = 8;
 
     private readonly HashSet<string> _reportedUndefinedGlobals = [];
 
@@ -138,6 +227,27 @@ public sealed class LuauVm : IDisposable
     {
         set => HostFunctionRegistry.SetOrigin(_state, value);
     }
+
+    /// <summary>
+    /// The table the host functions registered next live in - "debug", "task", "Instance"
+    /// - or null for the globals.
+    /// </summary>
+    /// <remarks>
+    /// Only the environment log reads it, and only to write a line that would run:
+    /// <c>Instance.new("Part")</c> rather than <c>new("Part")</c>. The name the function is
+    /// pushed under is untouched, because that is its Luau debug name and a real client's
+    /// is bare.
+    ///
+    /// Set around the block that installs a table and cleared after it, the way
+    /// <see cref="HostFunctionsAreExecutorApi"/> is. A module that forgets to clear it
+    /// mislabels whatever registers next, which is why the install loop clears it between
+    /// modules.
+    /// </remarks>
+    public string? HostFunctionScope
+    {
+        set => HostFunctionRegistry.SetScope(_state, value);
+    }
+
 
     private readonly HashSet<string> _loadedChunks = new(StringComparer.Ordinal);
 
@@ -177,7 +287,11 @@ public sealed class LuauVm : IDisposable
     /// a finished run has to clear its own, or Luau run on the emulator's behalf between
     /// runs would be stopped by a limit that was never about it.
     /// </remarks>
-    public void ResetControl()
+    /// <param name="newRun">
+    /// False for handlers called between runs, which would otherwise report the same missing
+    /// global each time the mouse moves.
+    /// </param>
+    public void ResetControl(bool newRun = true)
     {
         if (_control == IntPtr.Zero || _state == IntPtr.Zero)
             return;
@@ -186,7 +300,8 @@ public sealed class LuauVm : IDisposable
 
         // Per run, not per VM: the same missing global is worth reporting again the next
         // time the script is run, because the reader is diagnosing that run.
-        _reportedUndefinedGlobals.Clear();
+        if (newRun)
+            _reportedUndefinedGlobals.Clear();
     }
 
     /// <summary>Arms a wall-clock execution limit. Zero or less disables it.</summary>

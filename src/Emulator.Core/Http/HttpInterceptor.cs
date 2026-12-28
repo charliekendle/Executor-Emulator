@@ -12,8 +12,9 @@ public sealed record HttpApprovalRequest(string Method, string Url, string Host,
 /// </summary>
 /// <remarks>
 /// Nothing in the emulator reaches the network except through here, so the HTTP
-/// Inspector sees every request by construction rather than by each API remembering to
-/// report itself.
+/// Inspector sees every request a script makes by construction rather than by each API
+/// remembering to report itself. The emulator's own requests to Roblox are left out of it;
+/// see <see cref="IsHiddenFromInspector"/>.
 ///
 /// Two behaviours are deliberate and differ from a real executor:
 /// error statuses are returned to the script as-is (a 403 stays a 403 rather than
@@ -51,6 +52,9 @@ public sealed class HttpInterceptor : IDisposable
             }
         }
     }
+
+    /// <summary>Whether anything may go out at all.</summary>
+    internal bool IsEnabled => _settings.AllowHttp;
 
     public event Action<HttpExchange>? ExchangeRecorded;
 
@@ -95,13 +99,19 @@ public sealed class HttpInterceptor : IDisposable
         return SendAsync(source, method, url, headers, body).GetAwaiter().GetResult();
     }
 
+    /// <param name="secretHeader">
+    /// A credential of the user's to send to the first host only. It is put on the request
+    /// and not on the <see cref="HttpExchange"/>, so nothing that shows, saves or logs an
+    /// exchange can carry it.
+    /// </param>
     public async Task<HttpExchange> SendAsync(
         HttpApiSource source,
         string method,
         string url,
         IDictionary<string, string>? headers,
         string? body,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        KeyValuePair<string, string>? secretHeader = null)
     {
         var exchange = new HttpExchange
         {
@@ -153,7 +163,7 @@ public sealed class HttpInterceptor : IDisposable
             {
                 timeoutCts.CancelAfter(_settings.HttpTimeout);
 
-                using HttpRequestMessage request = BuildRequest(exchange, verb, target, uri, body);
+                using HttpRequestMessage request = BuildRequest(exchange, verb, target, uri, body, secretHeader);
 
                 response = await _client
                     .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
@@ -233,7 +243,7 @@ public sealed class HttpInterceptor : IDisposable
             response?.Dispose();
         }
 
-        if (!IsHidden(exchange))
+        if (!IsHiddenFromInspector(exchange))
             ExchangeCompleted?.Invoke(exchange);
 
         return exchange;
@@ -262,7 +272,8 @@ public sealed class HttpInterceptor : IDisposable
     }
 
     private HttpRequestMessage BuildRequest(
-        HttpExchange exchange, HttpMethod method, Uri target, Uri original, string? body)
+        HttpExchange exchange, HttpMethod method, Uri target, Uri original, string? body,
+        KeyValuePair<string, string>? secretHeader)
     {
         var request = new HttpRequestMessage(method, target);
 
@@ -277,9 +288,14 @@ public sealed class HttpInterceptor : IDisposable
                 System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
         }
 
-        ApplyHeaders(request, exchange, sameOrigin: Uri.Compare(
+        bool sameOrigin = Uri.Compare(
             target, original, UriComponents.SchemeAndServer, UriFormat.Unescaped,
-            StringComparison.OrdinalIgnoreCase) == 0);
+            StringComparison.OrdinalIgnoreCase) == 0;
+
+        ApplyHeaders(request, exchange, sameOrigin);
+
+        if (sameOrigin && secretHeader is { } secret)
+            request.Headers.TryAddWithoutValidation(secret.Key, secret.Value);
 
         return request;
     }
@@ -309,12 +325,31 @@ public sealed class HttpInterceptor : IDisposable
 
         if (!sawUserAgent)
         {
-            request.Headers.TryAddWithoutValidation("User-Agent", _settings.UserAgent);
-            exchange.RequestHeaders["User-Agent"] = _settings.UserAgent;
+            string agent = UserAgentFor(exchange.Source);
+            request.Headers.TryAddWithoutValidation("User-Agent", agent);
+            exchange.RequestHeaders["User-Agent"] = agent;
         }
     }
 
-    private static readonly string[] CredentialHeaders = ["Authorization", "Cookie"];
+    /// <summary>
+    /// Which User-Agent a request identifies itself with, by what made it.
+    /// </summary>
+    /// <remarks>
+    /// Three different things make requests here and a real executor presents them as
+    /// three different clients, so collapsing them into one string is what broke
+    /// Luarmor. The engine's own fetches are the Roblox client; <c>request</c> is the
+    /// executor, which sUNC documents as carrying an "Executor name and version string";
+    /// and the emulator's own lookups are the emulator, which is nobody's script.
+    /// </remarks>
+    private string UserAgentFor(HttpApiSource source) => source switch
+    {
+        HttpApiSource.Emulator => _settings.UserAgent,
+        HttpApiSource.Request or HttpApiSource.HttpRequest or HttpApiSource.SynRequest =>
+            $"{_settings.ExecutorName}/{_settings.ExecutorVersion}",
+        _ => _settings.ClientUserAgent,
+    };
+
+    private static readonly string[] CredentialHeaders = ["Authorization", "Cookie", "x-api-key"];
 
     /// <summary>
     /// Reads the body up to the configured cap.
@@ -393,6 +428,17 @@ public sealed class HttpInterceptor : IDisposable
             return true;
         }
 
+        // ContentProvider:PreloadAsync goes without asking to Roblox's hosts too, at the
+        // user's request, and only there. It does not open the route the comment above
+        // closes: a script names an asset number and never a URL. The thumbnail service's
+        // address is fixed, and the download is whatever Roblox answered, which ImageAssets
+        // follows only to a Roblox host. See IsPreloadFromRoblox for the rest of the rule.
+        if (exchange.Source == HttpApiSource.ContentProvider && IsRobloxHost(host))
+        {
+            reason = "";
+            return true;
+        }
+
         Func<HttpApprovalRequest, bool>? handler = ApprovalHandler;
         if (handler is null)
         {
@@ -427,7 +473,7 @@ public sealed class HttpInterceptor : IDisposable
     /// host with Roblox's name in front of it. Both are the classic way this check is got
     /// wrong, and both would hand a script's chosen host a free pass.
     /// </remarks>
-    private static bool IsRobloxHost(string host)
+    internal static bool IsRobloxHost(string host)
     {
         foreach (string domain in RobloxDomains)
         {
@@ -457,11 +503,8 @@ public sealed class HttpInterceptor : IDisposable
     /// script's own output is noise - the user asked for a place id, not for a transcript
     /// of how it was found.
     /// <para>
-    /// Only the console line is suppressed. The exchange is still recorded and still shows
-    /// in the HTTP Inspector, which is the thing <see cref="PlaceLookup"/>'s own comment is
-    /// about: hiding the emulator's traffic from the inspector would make the inspector a
-    /// lie, and the inspector is the feature this project exists for. A quiet console and
-    /// a complete audit trail are not in conflict.
+    /// This is about the console alone. What the HTTP Inspector shows is decided by
+    /// <see cref="IsHiddenFromInspector"/>, and the two answer separately.
     /// </para>
     /// <para>
     /// Failures are not suppressed - see <see cref="Fail"/>. A lookup that did not work is
@@ -470,7 +513,7 @@ public sealed class HttpInterceptor : IDisposable
     /// </remarks>
     private void LogCompletion(HttpExchange exchange)
     {
-        if (exchange.Source == HttpApiSource.Emulator)
+        if (exchange.Source == HttpApiSource.Emulator || IsPreloadFromRoblox(exchange))
             return;
 
         string note = exchange.Truncated ? " (truncated)" : "";
@@ -489,11 +532,11 @@ public sealed class HttpInterceptor : IDisposable
         exchange.State = HttpExchangeState.Denied;
         exchange.Error = reason;
 
-        if (IsHidden(exchange))
-            return;
+        if (!IsSilent(exchange))
+            _console.Security($"blocked {exchange.Method} {url} — {reason}");
 
-        _console.Security($"blocked {exchange.Method} {url} — {reason}");
-        ExchangeCompleted?.Invoke(exchange);
+        if (!IsHiddenFromInspector(exchange))
+            ExchangeCompleted?.Invoke(exchange);
     }
 
     private void Fail(HttpExchange exchange, string error)
@@ -501,7 +544,7 @@ public sealed class HttpInterceptor : IDisposable
         exchange.State = HttpExchangeState.Failed;
         exchange.Error = error;
 
-        if (!IsHidden(exchange))
+        if (!IsSilent(exchange))
             _console.Error($"{exchange.Method} {exchange.Url} failed: {error}");
     }
 
@@ -512,13 +555,12 @@ public sealed class HttpInterceptor : IDisposable
             _history.Add(exchange);
         }
 
-        if (!IsHidden(exchange))
+        if (!IsHiddenFromInspector(exchange))
             ExchangeRecorded?.Invoke(exchange);
     }
 
     /// <summary>
-    /// Requests left out of the HTTP Inspector, the request list and the console, failures
-    /// included. They stay in <see cref="History"/>.
+    /// Requests that write nothing to the console either, failures included.
     /// </summary>
     /// <remarks>
     /// Only for requests that serve the emulator's own settings and say nothing about a
@@ -527,8 +569,34 @@ public sealed class HttpInterceptor : IDisposable
     /// </remarks>
     private static readonly string[] HiddenUrls = [ExecutorList.DefaultUrl];
 
-    private static bool IsHidden(HttpExchange exchange) =>
+    private static bool IsSilent(HttpExchange exchange) =>
         exchange.Source == HttpApiSource.Emulator && HiddenUrls.Contains(exchange.Url);
+
+    /// <summary>
+    /// Whether an exchange is left out of the HTTP Inspector and the request list. It stays
+    /// in <see cref="History"/>.
+    /// </summary>
+    /// <remarks>
+    /// The emulator's own requests to Roblox: place lookups, icons and image assets. The
+    /// inspector is for reading what a script did. Both halves of the test matter - a
+    /// script's request to the same host is always shown.
+    /// </remarks>
+    private static bool IsHiddenFromInspector(HttpExchange exchange) =>
+        IsSilent(exchange) ||
+        (exchange.Source == HttpApiSource.Emulator &&
+            Uri.TryCreate(exchange.Url, UriKind.Absolute, out Uri? uri) && IsRobloxHost(uri.Host)) ||
+        IsPreloadFromRoblox(exchange);
+
+    /// <summary>
+    /// A <c>ContentProvider:PreloadAsync</c> fetch from Roblox's own hosts, which the user asked
+    /// to be treated like the Viewport's: no prompt, no Inspector entry and no console line,
+    /// because a GUI preloading its images produces a stream of them and the script chose
+    /// none of the addresses. Failures still reach the console. A preload anywhere else is
+    /// prompted for and shown like any script request.
+    /// </summary>
+    private static bool IsPreloadFromRoblox(HttpExchange exchange) =>
+        exchange.Source == HttpApiSource.ContentProvider &&
+        Uri.TryCreate(exchange.Url, UriKind.Absolute, out Uri? uri) && IsRobloxHost(uri.Host);
 
     public void ClearHistory()
     {

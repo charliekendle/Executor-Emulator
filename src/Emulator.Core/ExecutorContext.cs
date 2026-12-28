@@ -83,6 +83,12 @@ public sealed class ExecutorContext(
     public Func<Lua, bool>? StepFrame { get; set; }
 
     /// <summary>
+    /// Keeps a copy of a file's bytes for <c>getcustomasset</c> and returns the content id that
+    /// names it, or null when no more may be kept. Set by the Roblox model.
+    /// </summary>
+    public Func<string, byte[], string?>? AddCustomAsset { get; set; }
+
+    /// <summary>
     /// Re-anchors the frame clock at the start of a run. Set by the Roblox module.
     /// </summary>
     /// <remarks>

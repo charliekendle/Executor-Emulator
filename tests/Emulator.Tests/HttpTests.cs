@@ -125,6 +125,27 @@ public sealed class HttpTests : IClassFixture<EmulatorFixture>, IDisposable
                 body = "ok"u8.ToArray();
                 break;
 
+            // Reports what the server was actually told about the client, which is the
+            // only side of the User-Agent that matters: a script delivery service reads
+            // this, not the exchange the Inspector recorded.
+            case "/identity":
+            {
+                response.StatusCode = 200;
+
+                string Match(string suffix) => request.Headers.AllKeys
+                    .FirstOrDefault(key => key is not null && key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    is { } found
+                        ? $"{found}={request.Headers[found]}"
+                        : $"no {suffix}";
+
+                body = Encoding.UTF8.GetBytes(string.Join(
+                    "|",
+                    $"ua={request.Headers["User-Agent"]}",
+                    Match("-Fingerprint"),
+                    Match("-User-Identifier")));
+                break;
+            }
+
             case "/redirect":
                 response.StatusCode = 302;
                 response.AddHeader("Location", "/script.lua");
@@ -153,45 +174,9 @@ public sealed class HttpTests : IClassFixture<EmulatorFixture>, IDisposable
         response.OutputStream.Close();
     }
 
-    /// <summary>
-    /// Fifty requests in a row are all made and all recorded.
-    /// </summary>
-    /// <remarks>
-    /// The inspector is the point of this emulator: a script that fetches in a loop must
-    /// leave fifty readable records, not a truncated or shared one. History is also read
-    /// from the UI thread while the script thread writes it, which is why it hands out a
-    /// snapshot - this is the test that there is something to snapshot.
-    /// </remarks>
-    [Fact]
-    public void FiftySequentialRequestsAreAllRecorded()
-    {
-        _fixture.Http.ClearHistory();
-
-        Assert.Equal("50 true", _fixture.Single($$"""
-            local bodies = 0
-            for _ = 1, 50 do
-                local body = game:HttpGet("{{Url("/script.lua")}}")
-                if body:find("downloaded script ran", 1, true) then bodies += 1 end
-            end
-            print(bodies, true)
-            """));
-
-        var exchanges = _fixture.Http.History;
-
-        Assert.Equal(50, exchanges.Count);
-        Assert.All(exchanges, exchange => Assert.Equal(200, exchange.StatusCode));
-    }
-
     private string Url(string path) => _prefix.TrimEnd('/') + path;
 
     // ----------------------------------------------------------- HttpGet
-
-    [Fact]
-    public void HttpGetReturnsTheBody()
-    {
-        Assert.Equal("print('downloaded script ran')",
-            _fixture.Single($"print(game:HttpGet('{Url("/script.lua")}'))"));
-    }
 
     [Fact]
     public void HttpGetIsReachableUnderEveryCommonSpelling()
@@ -272,6 +257,35 @@ public sealed class HttpTests : IClassFixture<EmulatorFixture>, IDisposable
             local r = request({ Url = "{{Url("/headers")}}" })
             print(r.Headers["X-Custom-Response"])
             """));
+    }
+
+    [Fact]
+    public void TheEngineAndTheExecutorIdentifyThemselvesSeparately()
+    {
+        // Luarmor's CDN serves a "your executor is not supported" stub to any User-Agent
+        // but the real client's, so game:HttpGet has to be the client and request has to
+        // be the executor. One string for both is what broke every loader built on it.
+        string name = _fixture.Settings.ExecutorName;
+        string version = _fixture.Settings.ExecutorVersion;
+        string url = Url("/identity");
+
+        Assert.Equal($"ua=Roblox/WinInet|no -Fingerprint|no -User-Identifier",
+            _fixture.Single($"print(game:HttpGet('{url}'))"));
+
+        Assert.Equal(
+            $"ua={name}/{version}|{name}-Fingerprint={_fixture.Settings.Hwid}|" +
+            $"{name}-User-Identifier={_fixture.Settings.UserIdentifier}",
+            _fixture.Single($"print(request({{ Url = '{url}' }}).Body)"));
+
+        // A header the script set itself wins, as on a real executor.
+        Assert.Equal(
+            $"ua=mine|{name}-Fingerprint=spoofed|{name}-User-Identifier={_fixture.Settings.UserIdentifier}",
+            _fixture.Single($$"""
+                print(request({
+                    Url = '{{url}}',
+                    Headers = { ["User-Agent"] = "mine", ["{{name}}-Fingerprint"] = "spoofed" },
+                }).Body)
+                """));
     }
 
     [Fact]

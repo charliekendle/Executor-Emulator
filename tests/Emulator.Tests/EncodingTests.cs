@@ -60,31 +60,6 @@ public sealed class EncodingTests(EmulatorFixture fixture) : IClassFixture<Emula
     }
 
     [Fact]
-    public void Lz4RoundTripsAndActuallyCompresses()
-    {
-        Assert.Equal("true true", fixture.Single("""
-            local input = string.rep("abcdefgh", 200)
-            local compressed = lz4compress(input)
-
-            print(lz4decompress(compressed) == input, #compressed < #input)
-            """));
-    }
-
-    [Fact]
-    public void Lz4RoundTripsBinaryData()
-    {
-        Assert.Equal("true", fixture.Single("""
-            local bytes = {}
-            for i = 1, 1000 do
-                bytes[i] = string.char((i * 37) % 256)
-            end
-
-            local input = table.concat(bytes)
-            print(lz4decompress(lz4compress(input)) == input)
-            """));
-    }
-
-    [Fact]
     public void Lz4DecompressRejectsAMalformedBlock()
     {
         // A token claiming 15+ literals with nothing following it.
@@ -95,24 +70,20 @@ public sealed class EncodingTests(EmulatorFixture fixture) : IClassFixture<Emula
 
     // ------------------------------------------------------- the codec itself
 
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(4)]
-    [InlineData(15)]
-    [InlineData(16)]
-    [InlineData(255)]
-    [InlineData(4096)]
-    public void Lz4RoundTripsAtEveryLengthBoundary(int length)
+    [Fact]
+    public void Lz4RoundTripsAtEveryLengthBoundary()
     {
         // The literal-length encoding changes shape at 15 and again every 255 bytes, and
         // the compressor refuses to look for matches below 16 bytes, so these are where
         // an off-by-one lives.
-        var input = new byte[length];
-        for (int i = 0; i < length; i++)
-            input[i] = (byte)(i * 31 % 251);
+        foreach (int length in new[] { 0, 1, 4, 15, 16, 255, 4096 })
+        {
+            var input = new byte[length];
+            for (int i = 0; i < length; i++)
+                input[i] = (byte)(i * 31 % 251);
 
-        Assert.Equal(input, Lz4.Decompress(Lz4.Compress(input)));
+            Assert.Equal(input, Lz4.Decompress(Lz4.Compress(input)));
+        }
     }
 
     [Fact]

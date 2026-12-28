@@ -138,6 +138,8 @@ public sealed class HttpApi : IApiModule
             }
         }
 
+        AddIdentityHeaders(headers, context);
+
         HttpExchange exchange = context.Http.Send(source, method, url, headers, body);
 
         if (exchange.State == HttpExchangeState.Denied)
@@ -145,6 +147,42 @@ public sealed class HttpApi : IApiModule
 
         PushResponseTable(L, exchange);
         return 1;
+    }
+
+    /// <summary>
+    /// Adds the headers sUNC says an executor attaches to every <c>request</c>:
+    /// <c>PREFIX-User-Identifier</c>, <c>PREFIX-Fingerprint</c> and <c>User-Agent</c>.
+    /// </summary>
+    /// <remarks>
+    /// The docs write PREFIX as a literal placeholder and never say what it stands for,
+    /// because each executor uses its own - and their example matches the header with
+    /// <c>key:match("Fingerprint")</c> rather than on a full name, which is the only part
+    /// a script can rely on. It is derived from the executor's name here so that it
+    /// follows whatever Settings reports, the way a real one does.
+    ///
+    /// Added here rather than in <see cref="HttpInterceptor"/> so the HTTP Inspector
+    /// shows them: a key system reads them, so the user should see them leaving.
+    /// A script that sets either header itself keeps its own value, as on a real
+    /// executor the script's table wins.
+    ///
+    /// The User-Agent is left to <see cref="HttpInterceptor"/>, which sets it per source.
+    /// </remarks>
+    private static void AddIdentityHeaders(Dictionary<string, string> headers, ExecutorContext context)
+    {
+        string prefix = HeaderPrefix(context.Settings.ExecutorName);
+
+        headers.TryAdd($"{prefix}-User-Identifier", context.Settings.UserIdentifier);
+        headers.TryAdd($"{prefix}-Fingerprint", context.Settings.Hwid);
+    }
+
+    /// <summary>
+    /// The executor's name reduced to something that is legal in a header name.
+    /// </summary>
+    private static string HeaderPrefix(string executorName)
+    {
+        string prefix = new([.. executorName.Where(char.IsAsciiLetterOrDigit)]);
+
+        return prefix.Length > 0 ? prefix : EmulatorSettings.DefaultExecutorName;
     }
 
     /// <summary>

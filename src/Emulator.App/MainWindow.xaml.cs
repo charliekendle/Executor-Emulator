@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -12,6 +13,7 @@ using System.Xml;
 using Emulator.Core;
 using Emulator.Core.Data;
 using Emulator.Core.Http;
+using Emulator.Core.Logging;
 using Emulator.Core.Roblox;
 using Emulator.Luau;
 using ICSharpCode.AvalonEdit.Highlighting;
@@ -27,10 +29,13 @@ public partial class MainWindow : Window
     private readonly ConsoleSink _console = new();
     private readonly EmulatorWorkspace _workspace = EmulatorWorkspace.CreateDefault();
     private readonly EmulatorStore _store = EmulatorStore.CreateDefault();
+    private readonly OpenCloudKeyStore _openCloudKey;
 
     private HttpInterceptor _http = null!;
     private ScriptHost _host = null!;
     private PlaceLookup _placeLookup = null!;
+    private ImageAssets _images = null!;
+    private int _imagesShown = -1;
     private ExecutorList _executorList = null!;
     private IReadOnlyList<ExecutorList.Executor> _executors = [];
     private bool _fetchingExecutorNames;
@@ -39,6 +44,9 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<HttpRow> _httpRows = [];
     private readonly ObservableCollection<HttpRow> _httpSummaryRows = [];
     private readonly ObservableCollection<string> _notes = [];
+
+    /// <summary>Every environment event drained so far, which the script view is built from.</summary>
+    private readonly List<EnvEvent> _envEvents = [];
 
     /// <summary>
     /// Drains the console sink on a timer rather than per write.
@@ -50,15 +58,21 @@ public partial class MainWindow : Window
     /// </remarks>
     private readonly DispatcherTimer _consoleTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
 
+    /// <summary>Picks up new scenes. Runs only while the Viewport tab is showing.</summary>
+    private readonly DispatcherTimer _viewportTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+
     private IReadOnlyList<LibraryScript> _library = [];
     private IReadOnlyList<RunRecord> _runs = [];
+    private bool _wasHandlingInput;
     private bool _suppressSettingsEvents;
+    private bool _testingOpenCloudKey;
 
     public MainWindow()
     {
         InitializeComponent();
 
         _store.LoadSettings(_settings, _identity);
+        _openCloudKey = new OpenCloudKeyStore(_store.StorePath);
 
         BuildEnvironment();
 
@@ -73,8 +87,17 @@ public partial class MainWindow : Window
         RefreshHistory();
         LoadSettingsIntoUi();
 
-        _consoleTimer.Tick += (_, _) => DrainConsole();
+        _consoleTimer.Tick += (_, _) =>
+        {
+            DrainConsole();
+            DrainEnvLog();
+            ShowInputHandling();
+        };
         _consoleTimer.Start();
+
+        _viewportTimer.Tick += (_, _) => ShowScene();
+        Viewport.PointerInput += async input => await _host.SendPointer(input);
+        MainTabs.SelectionChanged += OnMainTabChanged;
 
         SetupShortcuts();
 
@@ -99,6 +122,9 @@ public partial class MainWindow : Window
         _http.ExchangeCompleted += OnExchangeCompleted;
 
         _placeLookup = new PlaceLookup(_http);
+        _images = new ImageAssets(_http, LoadOpenCloudKey);
+        Viewport.Images = _images;
+        _imagesShown = -1;
         _executorList = new ExecutorList(_http);
 
         _host = new ScriptHost(_settings, _workspace, _console, _http, _identity);
@@ -109,6 +135,12 @@ public partial class MainWindow : Window
         // that replaces what you were about to paste is behaviour worth seeing rather than
         // suffering, and the emulator's whole purpose is reading what a script does.
         _ = _host.InvokeAsync(env => env.Environment.ClipboardWriter = ShowEmulatedClipboard);
+        _ = _host.InvokeAsync(env =>
+        {
+            env.Roblox.TextMeasurer = GuiTextLayout.Measure;
+            env.Roblox.TextCaretLocator = GuiTextLayout.Carets;
+            env.Roblox.Images = _images;
+        });
     }
 
     // =================================================== editor setup
@@ -127,6 +159,11 @@ public partial class MainWindow : Window
 
         using XmlReader reader = XmlReader.Create(stream);
         Editor.SyntaxHighlighting = HighlightingLoader.Load(reader, HighlightingManager.Instance);
+
+        // The reconstructed run is Luau too, so it gets the same definition rather than a
+        // second load of the same resource.
+        EnvScriptView.SyntaxHighlighting = Editor.SyntaxHighlighting;
+
 
         Editor.Options.ConvertTabsToSpaces = true;
         Editor.Options.IndentationSize = 4;
@@ -196,7 +233,11 @@ public partial class MainWindow : Window
             return;
 
         _notes.Clear();
-        MainTabs.SelectedIndex = 0;
+        _images.BeginRun();
+
+        // Watching the GUI appear is what the Viewport is for, so a run from there stays there.
+        if (MainTabs.SelectedItem != ViewportTab)
+            MainTabs.SelectedIndex = 0;
 
         ScriptRunCompleted completed = await _host.ExecuteAsync(source, "Script");
 
@@ -209,11 +250,14 @@ public partial class MainWindow : Window
 
         RefreshHistory();
         await RefreshNotesAsync();
+
+        // The tab may have been opened as the run was ending, too late for its last scene.
+        await UpdateViewportAsync();
     }
 
     private void OnStop(object sender, RoutedEventArgs e)
     {
-        if (!_host.IsRunning)
+        if (!_host.IsRunning && !_host.IsHandlingInput)
             return;
 
         _host.Stop();
@@ -228,6 +272,12 @@ public partial class MainWindow : Window
 
             ScriptResult result = completed.Result;
             string duration = $"{completed.Duration.TotalMilliseconds:F0} ms";
+
+            // A run that ends quietly, after a minute of nothing, looks the same whether it
+            // was turning over a poll loop or parked somewhere that never waits. The count
+            // is only worth saying when the run did not finish on its own, which is when
+            // nobody can tell which of the two it was.
+            string waits = completed.Waits > 0 ? $" and {completed.Waits:N0} waits" : " and no waits";
 
             switch (result.Outcome)
             {
@@ -248,15 +298,16 @@ public partial class MainWindow : Window
                 case ScriptOutcome.TimedOut:
                     RunStatus.Text = "Timed out";
                     RunStatus.Foreground = (Brush)FindResource("WarningBrush");
-                    RunDetail.Text = $"exceeded {_settings.ScriptTimeout.TotalSeconds:F0}s";
-                    _console.Error($"script timed out after {_settings.ScriptTimeout.TotalSeconds:F0}s");
+                    RunDetail.Text = $"exceeded {_settings.ScriptTimeout.TotalSeconds:F0}s{waits}";
+                    _console.Error(
+                        $"script timed out after {_settings.ScriptTimeout.TotalSeconds:F0}s{waits}");
                     break;
 
                 case ScriptOutcome.Stopped:
                     RunStatus.Text = "Stopped";
                     RunStatus.Foreground = (Brush)FindResource("WarningBrush");
-                    RunDetail.Text = $"stopped after {duration}";
-                    _console.Warning("script stopped");
+                    RunDetail.Text = $"stopped after {duration}{waits}";
+                    _console.Warning($"script stopped after {duration}{waits}");
                     break;
 
                 default:
@@ -286,6 +337,17 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Lets Stop reach a finished script's handler. Seen twice in a row first, or the button
+    /// would flicker as the mouse moves.
+    /// </summary>
+    private void ShowInputHandling()
+    {
+        bool handling = _host.IsHandlingInput;
+        StopButton.IsEnabled = _host.IsRunning || (handling && _wasHandlingInput);
+        _wasHandlingInput = handling;
+    }
+
     private async Task RefreshNotesAsync()
     {
         string[] notes = await _host.QueryAsync(env => env.Context.ApproximatedCalls.ToArray());
@@ -293,6 +355,62 @@ public partial class MainWindow : Window
         _notes.Clear();
         foreach (string note in notes.OrderBy(n => n, StringComparer.Ordinal))
             _notes.Add(note);
+    }
+
+    // ====================================================== viewport
+
+    private async void OnMainTabChanged(object sender, SelectionChangedEventArgs e)
+    {
+        // Lists and boxes inside the tabs raise this too, and it bubbles up to here.
+        if (e.Source == MainTabs)
+            await UpdateViewportAsync();
+    }
+
+    private async Task UpdateViewportAsync()
+    {
+        bool showing = MainTabs.SelectedItem == ViewportTab;
+
+        _host.SceneWanted = showing;
+        _viewportTimer.IsEnabled = showing;
+
+        if (!showing)
+            return;
+
+        _images.RetryFailed();
+
+        // Between runs nothing builds a scene by itself. During one the script's own frames
+        // do, and asking would wait for it to finish.
+        if (!_host.IsRunning)
+            await _host.QueryAsync(env => env.CaptureScene());
+
+        ShowScene();
+    }
+
+    private void ShowScene()
+    {
+        if (_host.Scene is not { } scene)
+        {
+            ViewportStatus.Text = "Waiting for the script to reach a frame.";
+            return;
+        }
+
+        int images = _images.Version;
+
+        if (ReferenceEquals(scene, Viewport.Scene) && images == _imagesShown)
+            return;
+
+        if (images != _imagesShown)
+            Viewport.InvalidateVisual();
+
+        _imagesShown = images;
+        Viewport.Scene = scene;
+
+        ViewportStatus.Text = scene.Items.Count == 0
+            ? "Nothing on screen. A ScreenGui in PlayerGui, CoreGui or gethui() shows here."
+            : $"{scene.Width:F0} x {scene.Height:F0}, {scene.Items.Count:N0} object{(scene.Items.Count == 1 ? "" : "s")}";
+
+        string[] gaps = [.. scene.NotDrawn, .. _images.Describe(scene)];
+        ViewportGaps.Text = gaps.Length == 0 ? "" : $"Not drawn: {string.Join("; ", gaps)}.";
     }
 
     // ======================================================= console
@@ -356,6 +474,133 @@ public partial class MainWindow : Window
         _console.Clear();
         _consoleRows.Clear();
         ConsoleStatus.Text = "";
+    }
+
+    // =============================================== environment log
+
+    /// <summary>
+    /// Takes what the VM thread has recorded and shows the part that passes the filter.
+    /// </summary>
+    /// <remarks>
+    /// Two collections rather than one because the filter has to be able to widen as well
+    /// as narrow: the rows are what is on screen, and the events behind them are what a
+    /// filter is re-applied to. Both are bounded - a script that calls in a loop would
+    /// otherwise grow them for the life of the session, which the log's own cap does not
+    /// prevent once the UI has drained it.
+    /// </remarks>
+    private void DrainEnvLog()
+    {
+        if (_host.Log is not { } log)
+            return;
+
+        List<EnvEvent> batch = log.Drain();
+        if (batch.Count == 0)
+            return;
+
+        _envEvents.AddRange(batch);
+
+        if (_envEvents.Count > MaxEnvEvents)
+            _envEvents.RemoveRange(0, _envEvents.Count - MaxEnvEvents);
+
+        RewriteEnvScript();
+        UpdateEnvLogStatus();
+    }
+
+    private const int MaxEnvEvents = 50_000;
+
+    /// <summary>
+    /// Rebuilds the script from the whole run, not from the batch that just arrived.
+    /// </summary>
+    /// <remarks>
+    /// A script cannot be appended to the way a list of lines can: a call belongs inside
+    /// the function that made it, and the write that installs that function can arrive
+    /// after the calls it will contain. So the view is rewritten from the events held,
+    /// which is why they are capped.
+    ///
+    /// The caret is left where it was, so a reader part-way down a long reconstruction is
+    /// not thrown back to the top every time the drain timer fires.
+    /// </remarks>
+    private void RewriteEnvScript()
+    {
+        string text = EnvironmentScript.Write(_envEvents);
+
+        if (text == EnvScriptView.Text)
+            return;
+
+        double offset = EnvScriptView.VerticalOffset;
+
+        EnvScriptView.Text = text;
+        EnvScriptView.ScrollToVerticalOffset(offset);
+    }
+
+    private void UpdateEnvLogStatus()
+    {
+        string shown = $"{_envEvents.Count:N0} events";
+
+        EnvLogStatus.Text = _settings.LogEnvironment ? shown : $"not recording — {shown}";
+    }
+
+    private async void OnEnvLogRecordChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSettingsEvents)
+            return;
+
+        bool recording = EnvLogRecordBox.IsChecked == true;
+        _settings.LogEnvironment = recording;
+        _store.SaveSettings(_settings, _identity);
+        UpdateEnvLogStatus();
+
+        await _host.SetEnvironmentLogging(recording);
+    }
+
+    private void OnEnvLogOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSettingsEvents)
+            return;
+
+        _settings.LogReturns = EnvLogReturnsBox.IsChecked == true;
+        _settings.LogDefinedGlobalReads = EnvLogGlobalReadsBox.IsChecked == true;
+        _store.SaveSettings(_settings, _identity);
+
+        if (_host.Log is { } log)
+        {
+            log.RecordReturns = _settings.LogReturns;
+            log.RecordDefinedGlobalReads = _settings.LogDefinedGlobalReads;
+        }
+    }
+
+    private void OnClearEnvLog(object sender, RoutedEventArgs e)
+    {
+        _host.Log?.Clear();
+        _envEvents.Clear();
+        EnvScriptView.Text = "";
+        UpdateEnvLogStatus();
+    }
+
+    private void OnCopyEnvLog(object sender, RoutedEventArgs e)
+    {
+        if (EnvScriptView.Text.Length == 0)
+        {
+            EnvLogStatus.Text = "nothing to copy";
+            return;
+        }
+
+        Clipboard.SetText(EnvScriptView.Text);
+        EnvLogStatus.Text = $"copied {EnvScriptView.LineCount:N0} line{(EnvScriptView.LineCount == 1 ? "" : "s")}";
+    }
+
+
+    /// <summary>
+    /// Writes out what the environment currently holds.
+    /// </summary>
+    /// <remarks>
+    /// Through <c>QueryAsync</c>, so it runs on the VM thread and waits for a running
+    /// script: walking the globals is not something to do underneath one.
+    /// </remarks>
+    private async void OnDumpEnvironment(object sender, RoutedEventArgs e)
+    {
+        EnvSnapshotBox.Text = "Reading the environment…";
+        EnvSnapshotBox.Text = await _host.QueryAsync(EnvironmentSnapshot.Build);
     }
 
     // ============================================= emulated clipboard
@@ -506,7 +751,7 @@ public partial class MainWindow : Window
         if (HttpSummaryList.SelectedItem is not HttpRow row)
             return;
 
-        MainTabs.SelectedIndex = 1;
+        MainTabs.SelectedItem = HttpTab;
 
         foreach (HttpRow candidate in _httpRows)
         {
@@ -786,7 +1031,7 @@ public partial class MainWindow : Window
         HttpStateDot.Fill = (Brush)FindResource(on ? "SuccessBrush" : "Muted");
         HttpStateText.Text = on ? "HTTP on" : "HTTP off";
         HttpStatePill.ToolTip = on
-            ? "Outbound HTTP is enabled. Every request still appears in the HTTP Inspector."
+            ? "Outbound HTTP is enabled. Every request a script makes still appears in the HTTP Inspector."
             : "Outbound HTTP is disabled. Scripts calling HttpGet or request will fail.";
     }
 
@@ -901,6 +1146,11 @@ public partial class MainWindow : Window
             WarnDangerousBox.IsChecked = _settings.WarnOnDangerousCalls;
             AllowLoadstringBox.IsChecked = _settings.AllowLoadstring;
 
+            EnvLogRecordBox.IsChecked = _settings.LogEnvironment;
+            EnvLogReturnsBox.IsChecked = _settings.LogReturns;
+            EnvLogGlobalReadsBox.IsChecked = _settings.LogDefinedGlobalReads;
+            UpdateEnvLogStatus();
+
             HttpTimeoutBox.Text = _settings.HttpTimeout.TotalSeconds.ToString("F0");
             MaxResponseBox.Text = (_settings.MaxResponseBytes / (1024 * 1024)).ToString();
             ScriptTimeoutBox.Text = _settings.ScriptTimeout.TotalSeconds.ToString("F0");
@@ -909,6 +1159,7 @@ public partial class MainWindow : Window
 
             ExecutorNameBox.SelectedItem = _settings.ExecutorName;
             ExecutorVersionLabel.Text = $"version {_settings.ExecutorVersion}";
+            HwidBox.Text = _settings.Hwid;
 
             PlaceIdBox.Text = _identity.PlaceId == 0 ? "" : _identity.PlaceId.ToString();
             SettingsPlaceIdBox.Text = _identity.PlaceId.ToString();
@@ -921,6 +1172,8 @@ public partial class MainWindow : Window
 
             HostDecisionSummary.Text =
                 $"{_settings.ApprovedHosts.Count} approved, {_settings.BlockedHosts.Count} refused";
+
+            UpdateOpenCloudKeyButtons();
         }
         finally
         {
@@ -954,9 +1207,18 @@ public partial class MainWindow : Window
             _settings.ExecutorVersion = ExecutorList.VersionOf(executorName, _executors);
         }
 
+        if (HwidBox.Text.Trim() is { Length: > 0 } hwid)
+            _settings.Hwid = hwid;
+
         _store.SaveSettings(_settings, _identity);
         UpdateHttpNotice();
         LoadSettingsIntoUi();
+    }
+
+    private void OnNewHwid(object sender, RoutedEventArgs e)
+    {
+        HwidBox.Text = EmulatorSettings.NewHwid();
+        OnSettingsChanged(sender, e);
     }
 
     /// <summary>
@@ -1004,6 +1266,96 @@ public partial class MainWindow : Window
         LoadSettingsIntoUi();
     }
 
+    // ------------------------------------------------- Open Cloud key
+
+    private void OnOpenCloudKeyTyped(object sender, RoutedEventArgs e) => UpdateOpenCloudKeyButtons();
+
+    private void UpdateOpenCloudKeyButtons()
+    {
+        bool hasKey = _openCloudKey.HasKey;
+
+        SaveOpenCloudKeyButton.IsEnabled = OpenCloudKeyBox.SecurePassword.Length > 0;
+        RemoveOpenCloudKeyButton.IsEnabled = hasKey;
+        TestOpenCloudKeyButton.IsEnabled = hasKey && !_testingOpenCloudKey;
+
+        if (OpenCloudKeyStatus.Text.Length == 0)
+            OpenCloudKeyStatus.Text = hasKey ? "A key is saved." : "No key saved.";
+    }
+
+    private void OnSaveOpenCloudKey(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            _openCloudKey.Save(OpenCloudKeyBox.Password);
+        }
+        catch (ArgumentException ex)
+        {
+            OpenCloudKeyStatus.Text = $"Not saved: {ex.Message}";
+            return;
+        }
+
+        // Cleared rather than left as dots: once saved, the window never holds the key again.
+        OpenCloudKeyBox.Clear();
+        _images.KeyChanged();
+        OpenCloudKeyStatus.Text = "Key saved. Test it on an image someone else uploaded to see what it can reach.";
+        UpdateOpenCloudKeyButtons();
+    }
+
+    private void OnRemoveOpenCloudKey(object sender, RoutedEventArgs e)
+    {
+        _openCloudKey.Delete();
+        OpenCloudKeyStatus.Text = "Key removed from this computer. It still works until you delete it in Creator Hub.";
+        UpdateOpenCloudKeyButtons();
+    }
+
+    /// <summary>The key for the Viewport's images, which do without one that cannot be read.</summary>
+    private string? LoadOpenCloudKey()
+    {
+        try
+        {
+            return _openCloudKey.Load();
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+    }
+
+    private async void OnTestOpenCloudKey(object sender, RoutedEventArgs e)
+    {
+        if (!long.TryParse(OpenCloudTestAssetBox.Text.Trim(), out long assetId) || assetId <= 0)
+        {
+            OpenCloudKeyStatus.Text = "Enter the number of an image asset to test with.";
+            return;
+        }
+
+        string? key;
+
+        try
+        {
+            key = _openCloudKey.Load();
+        }
+        catch (CryptographicException)
+        {
+            OpenCloudKeyStatus.Text =
+                "The saved key was encrypted by another Windows account and cannot be read. Enter it again.";
+            return;
+        }
+
+        if (key is null)
+            return;
+
+        _testingOpenCloudKey = true;
+        OpenCloudKeyStatus.Text = $"Asking Roblox for asset {assetId}…";
+        UpdateOpenCloudKeyButtons();
+
+        OpenCloudAssets.LocateResult result = await new OpenCloudAssets(_http).LocateAsync(key, assetId);
+
+        _testingOpenCloudKey = false;
+        OpenCloudKeyStatus.Text = result.Success ? $"It works: {result.Message}." : $"It did not work: {result.Message}.";
+        UpdateOpenCloudKeyButtons();
+    }
+
     private void OnResetHostDecisions(object sender, RoutedEventArgs e)
     {
         _settings.ApprovedHosts.Clear();
@@ -1048,6 +1400,7 @@ public partial class MainWindow : Window
         _console.Info("environment restarted; globals and the instance tree were reset");
         ExplorerTree.ItemsSource = null;
         UpdateHttpNotice();
+        await UpdateViewportAsync();
     }
 
     // ============================================ library / history
@@ -1179,6 +1532,7 @@ public partial class MainWindow : Window
         _consoleTimer.Stop();
         _store.SaveSettings(_settings, _identity);
 
+        _viewportTimer.Stop();
         _host.RunCompleted -= OnRunCompleted;
         _host.Dispose();
         _http.Dispose();

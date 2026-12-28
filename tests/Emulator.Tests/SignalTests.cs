@@ -19,9 +19,48 @@ public sealed class SignalTests : IDisposable
     private IEnumerable<string> Sorted(string source) =>
         _fixture.Output(source).Order(StringComparer.Ordinal);
 
+    /// <summary>
+    /// An instance has exactly the events Roblox's API dump gives its class, inherited ones
+    /// included. Before the dump was vendored a hand-written list answered for every class
+    /// alike: a Frame had Touched and a TextBox had no Focused.
+    /// </summary>
+    [Fact]
+    public void AnInstanceHasExactlyItsClassesEvents()
+    {
+        Assert.Equal("ok", _fixture.Single("""
+            local uis = game:GetService("UserInputService")
+            local cases = {
+                { Instance.new("TextBox"), "Focused", true },
+                { Instance.new("TextBox"), "FocusLost", true },
+                { Instance.new("TextBox"), "ReturnPressedFromOnScreenKeyboard", true },
+                { Instance.new("TextBox"), "MouseEnter", true },
+                { Instance.new("TextButton"), "MouseButton1Click", true },
+                { Instance.new("Part"), "Touched", true },
+                { Instance.new("Folder"), "Changed", true },
+                { Instance.new("Folder"), "Destroying", true },
+                { uis, "TextBoxFocused", true },
+                { Instance.new("Frame"), "Touched", false },
+                { Instance.new("Folder"), "MouseButton1Click", false },
+                { Instance.new("Part"), "Focused", false },
+            }
+
+            local bad = {}
+            for i, case in cases do
+                local instance, name, exists = case[1], case[2], case[3]
+                local ok, result = pcall(function() return instance[name] end)
+                if exists and not (ok and typeof(result) == "RBXScriptSignal") then
+                    table.insert(bad, `{instance.ClassName}.{name}: {tostring(result)}`)
+                elseif not exists and (ok or not string.find(tostring(result), `{name} is not a valid member of {instance.ClassName}`, 1, true)) then
+                    table.insert(bad, `{instance.ClassName}.{name} should not exist: {tostring(result)}`)
+                end
+            end
+
+            print(#bad == 0 and "ok" or table.concat(bad, " | "))
+            """));
+    }
+
     [Theory]
     [InlineData("Size", "Vector3.new(1, 2, 3)", "Vector3.new(4, 5, 6)")]
-    [InlineData("CFrame", "CFrame.new(1, 2, 3)", "CFrame.new(4, 5, 6)")]
     [InlineData("Color", "Color3.new(1, 0, 0)", "Color3.new(0, 1, 0)")]
     public void ReassigningAValueTypeFiresChanged(string property, string first, string second)
     {
@@ -32,6 +71,46 @@ public sealed class SignalTests : IDisposable
             part.Changed:Connect(function(name) print("changed " .. name) end)
             part:GetPropertyChangedSignal("{{property}}"):Connect(function() print("signal") end)
             part.{{property}} = {{second}}
+            """));
+    }
+
+    /// <summary>
+    /// A part's CFrame is not a property of its own - Position, Orientation and Rotation
+    /// are views on it - so moving a part raises Changed five times.
+    /// </summary>
+    /// <remarks>
+    /// CFrame was a row in the theory above, asserting that a write to it fired "changed
+    /// CFrame" and nothing else. That was wrong and was holding the derived properties
+    /// out: measured against a real client, writing either the CFrame or the Position
+    /// raises Changed for CFrame, Position, AssemblyCenterOfMass, Orientation and
+    /// Rotation, and fires the property signal of the CFrame and of the Position.
+    /// </remarks>
+    [Fact]
+    public void MovingAPartFiresChangedForEveryViewOnItsCFrame()
+    {
+        string[] expected =
+        [
+            "changed AssemblyCenterOfMass", "changed CFrame", "changed Orientation",
+            "changed Position", "changed Rotation", "signal CFrame", "signal Position",
+        ];
+
+        Assert.Equal(expected, Sorted("""
+            local part = Instance.new("Part")
+            part.CFrame = CFrame.new(1, 2, 3)
+            part.Changed:Connect(function(name) print("changed " .. name) end)
+            part:GetPropertyChangedSignal("CFrame"):Connect(function() print("signal CFrame") end)
+            part:GetPropertyChangedSignal("Position"):Connect(function() print("signal Position") end)
+            part.CFrame = CFrame.new(4, 5, 6)
+            """));
+
+        // The same five for a write to the Position, which is the same move.
+        Assert.Equal(expected, Sorted("""
+            local part = Instance.new("Part")
+            part.CFrame = CFrame.new(1, 2, 3)
+            part.Changed:Connect(function(name) print("changed " .. name) end)
+            part:GetPropertyChangedSignal("CFrame"):Connect(function() print("signal CFrame") end)
+            part:GetPropertyChangedSignal("Position"):Connect(function() print("signal Position") end)
+            part.Position = Vector3.new(4, 5, 6)
             """));
     }
 

@@ -21,8 +21,17 @@ local host = ...
 -- Forward declarations so the types can refer to one another.
 local Vector3, Vector2, CFrame, Color3, UDim, UDim2
 
+-- EnumType is a reference to the Enum, not its name, so the name comes from the Enum's
+-- own tostring - "Enum.NormalId" with the first five characters taken off. Reading it raw
+-- matters: these are reached with a value a script chose, and an __index of its own would
+-- otherwise run inside a constructor.
+local function enumNameOf(value)
+    local enumType = type(value) == "table" and rawget(value, "EnumType") or nil
+    return type(enumType) == "table" and string.sub(tostring(enumType), 6) or nil
+end
+
 local function isEnumItem(value, enumName)
-    return host.typeOf(value) == "EnumItem" and value.EnumType == enumName
+    return host.typeOf(value) == "EnumItem" and enumNameOf(value) == enumName
 end
 
 -- A numeric string is accepted because Luau's own library functions accept one. The level
@@ -41,6 +50,66 @@ local function truncate(value)
     return (math.modf(value))
 end
 
+-- A second name for a function, as its own object.
+--
+-- Roblox registers every alias of a method separately, so two names there never answer
+-- with one function: `BrickColor.Random ~= BrickColor.random`. Several anti-tamper
+-- routines compare exactly that pair and treat equality as proof of a faked environment,
+-- which is how this was found - storing the same closure under both names was the whole
+-- of what three of them detected in the twenty-ninth round.
+--
+-- It is a clone rather than a `return f(...)` forwarder, which was written first and was
+-- wrong: Luau has no proper tail calls, so the forwarder's frame stays on the stack and
+-- shifts the error level of everything it forwards to. `Vector3.fromNormalId("x")` then
+-- blamed this file where `Vector3.FromNormalId("x")` blamed the caller - measured, not
+-- reasoned about. A clone shares the prototype and the upvalues, so it is the same code
+-- at the same depth, and only the identity differs.
+local aliasOf = host.cloneFunction
+
+-- Roblox's value types are read-only and raise on a member they do not have. The datatype
+-- pages document the first - every field table on them says "read only" - and say nothing
+-- at all about the second; a client does both, so the second is measured behaviour rather
+-- than a quoted rule, and it is written down here because it is not in the docs. The
+-- alternative was worse either way: a field write moved nothing and said nothing, and a
+-- member this file was missing read as nil and failed somewhere unrelated to the mistake.
+--
+-- `members` names what the type answers beyond its stored fields - the aliases and the
+-- derived properties - so a refused write can tell a read-only field from a member that
+-- does not exist. Those are two different mistakes with two different fixes, and a single
+-- message for both would send a reader the wrong way.
+--
+-- __newindex alone does not seal anything, which is worth stating because the first
+-- attempt at this did exactly that and passed its own read test while `v.X = 0` still
+-- went through: Luau consults __newindex only for a key the table does not hold, and a
+-- stored field is one it holds (luaV_settable in lvmutils.cpp checks `readonly` on that
+-- path and the metamethod on the other). So a stored field is refused by freezing the
+-- value in `sealed` below, and __newindex here covers the aliases, the derived properties
+-- and a name the type does not have. The two paths word it differently - Luau's own
+-- "attempt to modify a readonly table" against the messages here - and neither wording
+-- has been measured against a client, only the fact that both refuse.
+--
+-- The level is 2 in both: a metamethod is called by the indexing site itself with no frame
+-- in between, so 2 blames the script's line. Do not route either message through a helper
+-- of its own - Luau has no proper tail calls, so the helper's frame would stay on the
+-- stack and shift the blame to this file, which is exactly what aliasOf above is about.
+local function sealFields(meta, members)
+    meta.__newindex = function(self, key, _)
+        if rawget(self, key) ~= nil or members[key] ~= nil or rawget(meta, key) ~= nil then
+            error(string.format("%s.%s is read-only", meta.__type, tostring(key)), 2)
+        end
+
+        error(string.format("%s is not a valid member of %s", tostring(key), meta.__type), 2)
+    end
+end
+
+-- Construction for a sealed type: the metatable goes on and the value is frozen. The
+-- components stay as plain fields under their real names because the managed side reads
+-- them with the raw getters and must keep doing so - landmines 17 and 22 - so hiding them
+-- behind the metatable was never an option.
+local function sealed(value, meta)
+    return table.freeze(setmetatable(value, meta))
+end
+
 -- ---------------------------------------------------------------------------
 -- Vector3
 -- ---------------------------------------------------------------------------
@@ -52,7 +121,7 @@ local Vector3Meta = { __type = "Vector3" }
 Vector3Meta.__index = Vector3Meta
 
 local function newVector3(x: number, y: number, z: number)
-    return setmetatable({ X = x or 0, Y = y or 0, Z = z or 0 }, Vector3Meta)
+    return sealed({ X = x or 0, Y = y or 0, Z = z or 0 }, Vector3Meta)
 end
 
 local function isVector3(v)
@@ -132,8 +201,19 @@ function Vector3Meta.__index(self, key)
     if alias then
         return self[alias]
     end
-    return rawget(Vector3Meta, key)
+
+    local member = rawget(Vector3Meta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of Vector3", 2)
+    end
+
+    return member
 end
+
+sealFields(Vector3Meta, {
+    Magnitude = true, Unit = true,
+    x = true, y = true, z = true, magnitude = true, unit = true,
+})
 
 function Vector3Meta:Dot(other)
     return self.X * other.X + self.Y * other.Y + self.Z * other.Z
@@ -215,8 +295,8 @@ function Vector3Meta:Min(...)
     return newVector3(x, y, z)
 end
 
-Vector3Meta.lerp = Vector3Meta.Lerp
-Vector3Meta.isClose = Vector3Meta.FuzzyEq
+Vector3Meta.lerp = aliasOf(Vector3Meta.Lerp)
+Vector3Meta.isClose = aliasOf(Vector3Meta.FuzzyEq)
 
 Vector3 = {
     new = newVector3,
@@ -228,8 +308,8 @@ Vector3 = {
 }
 
 -- The methods under their deprecated library names: the first vector is the receiver.
-Vector3.max = Vector3Meta.Max
-Vector3.min = Vector3Meta.Min
+Vector3.max = aliasOf(Vector3Meta.Max)
+Vector3.min = aliasOf(Vector3Meta.Min)
 
 local NormalIdVectors = {
     Right = newVector3(1, 0, 0), Left = newVector3(-1, 0, 0),
@@ -259,8 +339,8 @@ function Vector3.FromAxis(axis)
     return (directionOf(axis, "Axis", AxisVectors, "FromAxis"))
 end
 
-Vector3.fromNormalId = Vector3.FromNormalId
-Vector3.fromAxis = Vector3.FromAxis
+Vector3.fromNormalId = aliasOf(Vector3.FromNormalId)
+Vector3.fromAxis = aliasOf(Vector3.FromAxis)
 
 -- ---------------------------------------------------------------------------
 -- Vector2
@@ -269,7 +349,7 @@ Vector3.fromAxis = Vector3.FromAxis
 local Vector2Meta = { __type = "Vector2" }
 
 local function newVector2(x: number, y: number)
-    return setmetatable({ X = x or 0, Y = y or 0 }, Vector2Meta)
+    return sealed({ X = x or 0, Y = y or 0 }, Vector2Meta)
 end
 
 local Vector2Aliases = { x = "X", y = "Y", magnitude = "Magnitude", unit = "Unit" }
@@ -289,8 +369,19 @@ function Vector2Meta.__index(self, key)
     if alias then
         return self[alias]
     end
-    return rawget(Vector2Meta, key)
+
+    local member = rawget(Vector2Meta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of Vector2", 2)
+    end
+
+    return member
 end
+
+sealFields(Vector2Meta, {
+    Magnitude = true, Unit = true,
+    x = true, y = true, magnitude = true, unit = true,
+})
 
 function Vector2Meta.__add(a, b) return newVector2(a.X + b.X, a.Y + b.Y) end
 function Vector2Meta.__sub(a, b) return newVector2(a.X - b.X, a.Y - b.Y) end
@@ -360,7 +451,7 @@ function Vector2Meta:FuzzyEq(other, epsilon)
     return math.abs(self.X - other.X) <= epsilon and math.abs(self.Y - other.Y) <= epsilon
 end
 
-Vector2Meta.lerp = Vector2Meta.Lerp
+Vector2Meta.lerp = aliasOf(Vector2Meta.Lerp)
 
 Vector2 = {
     new = newVector2,
@@ -382,7 +473,7 @@ Vector2 = {
 local CFrameMeta = { __type = "CFrame" }
 
 local function newCFrameRaw(x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22)
-    return setmetatable({
+    return sealed({
         X = x, Y = y, Z = z,
         R00 = r00, R01 = r01, R02 = r02,
         R10 = r10, R11 = r11, R12 = r12,
@@ -456,8 +547,22 @@ function CFrameMeta.__index(self, key)
     if alias then
         return self[alias]
     end
-    return rawget(CFrameMeta, key)
+
+    local member = rawget(CFrameMeta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of CFrame", 2)
+    end
+
+    return member
 end
+
+sealFields(CFrameMeta, {
+    Position = true, Rotation = true, p = true,
+    LookVector = true, RightVector = true, UpVector = true,
+    XVector = true, YVector = true, ZVector = true,
+    x = true, y = true, z = true,
+    lookVector = true, rightVector = true, upVector = true,
+})
 
 function CFrameMeta.__mul(a, b)
     if isVector3(b) then
@@ -673,10 +778,15 @@ function CFrameMeta:Lerp(other, alpha)
         result *= rotationAbout(axis, angle * alpha)
     end
 
-    result.X = self.X + (other.X - self.X) * alpha
-    result.Y = self.Y + (other.Y - self.Y) * alpha
-    result.Z = self.Z + (other.Z - self.Z) * alpha
-    return result
+    -- The position goes in with the rotation rather than being assigned afterwards: a
+    -- CFrame refuses a write to its fields now, this one included.
+    return newCFrameRaw(
+        self.X + (other.X - self.X) * alpha,
+        self.Y + (other.Y - self.Y) * alpha,
+        self.Z + (other.Z - self.Z) * alpha,
+        result.R00, result.R01, result.R02,
+        result.R10, result.R11, result.R12,
+        result.R20, result.R21, result.R22)
 end
 
 function CFrameMeta:ToEulerAnglesXYZ()
@@ -739,7 +849,7 @@ function CFrameMeta:ToEulerAnglesYXZ()
     return eulerAngles(self, 1, 0, 2)
 end
 
-CFrameMeta.ToOrientation = CFrameMeta.ToEulerAnglesYXZ
+CFrameMeta.ToOrientation = aliasOf(CFrameMeta.ToEulerAnglesYXZ)
 
 -- Deprecated in Roblox and still present.
 for _, name in ipairs({
@@ -823,7 +933,7 @@ CFrame = {
     end,
 }
 
-CFrame.fromEulerAnglesXYZ = CFrame.Angles
+CFrame.fromEulerAnglesXYZ = aliasOf(CFrame.Angles)
 CFrame.identity = identityCFrame(0, 0, 0)
 
 local function rotationFromEuler(rx, ry, rz, i, j, k)
@@ -846,7 +956,7 @@ function CFrame.fromEulerAnglesYXZ(rx, ry, rz)
     return rotationFromEuler(rx, ry, rz, 1, 0, 2)
 end
 
-CFrame.fromOrientation = CFrame.fromEulerAnglesYXZ
+CFrame.fromOrientation = aliasOf(CFrame.fromEulerAnglesYXZ)
 
 function CFrame.fromMatrix(pos, vx, vy, vz)
     vz = vz or vx:Cross(vy).Unit
@@ -894,11 +1004,19 @@ function Color3Meta.__index(self, key)
     elseif key == "b" then
         return self.B
     end
-    return rawget(Color3Meta, key)
+
+    local member = rawget(Color3Meta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of Color3", 2)
+    end
+
+    return member
 end
 
+sealFields(Color3Meta, { r = true, g = true, b = true })
+
 local function newColor3(r, g, b)
-    return setmetatable({ R = r or 0, G = g or 0, B = b or 0 }, Color3Meta)
+    return sealed({ R = r or 0, G = g or 0, B = b or 0 }, Color3Meta)
 end
 
 function Color3Meta.__eq(a, b) return a.R == b.R and a.G == b.G and a.B == b.B end
@@ -924,7 +1042,7 @@ function Color3Meta:Lerp(other, alpha)
     )
 end
 
-Color3Meta.lerp = Color3Meta.Lerp
+Color3Meta.lerp = aliasOf(Color3Meta.Lerp)
 
 -- WCAG 2.1's relative luminance and contrast ratio, which is what the page cites.
 local function linearChannel(value)
@@ -963,7 +1081,8 @@ end
 function Color3Meta:ToHex()
     local function channel(v)
         local n = math.clamp(math.floor(v * 255 + 0.5), 0, 255)
-        return string.format("%02X", n)
+        -- Lowercase: measured in a Studio playtest, fromRGB(60, 110, 200):ToHex() is "3c6ec8".
+        return string.format("%02x", n)
     end
     return channel(self.R) .. channel(self.G) .. channel(self.B)
 end
@@ -1039,12 +1158,24 @@ Color3Meta.ToHSV = function(self) return Color3.toHSV(self) end
 -- ---------------------------------------------------------------------------
 
 local UDimMeta = { __type = "UDim" }
-UDimMeta.__index = UDimMeta
+
+-- A function rather than `UDimMeta.__index = UDimMeta`, which answered an unknown member
+-- with nil. UDim has no aliases and no derived properties, so this is the whole of it.
+function UDimMeta.__index(_, key)
+    local member = rawget(UDimMeta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of UDim", 2)
+    end
+
+    return member
+end
+
+sealFields(UDimMeta, {})
 
 -- Offset is "stored as an integer". The page does not say how a fraction becomes one;
 -- toward zero is what Roblox documents wherever it does say.
 local function newUDim(scale, offset)
-    return setmetatable({ Scale = scale or 0, Offset = truncate(offset or 0) }, UDimMeta)
+    return sealed({ Scale = scale or 0, Offset = truncate(offset or 0) }, UDimMeta)
 end
 
 function UDimMeta.__add(a, b) return newUDim(a.Scale + b.Scale, a.Offset + b.Offset) end
@@ -1063,24 +1194,32 @@ function UDim2Meta.__index(self, key)
     elseif key == "Height" then
         return self.Y
     end
-    return rawget(UDim2Meta, key)
+
+    local member = rawget(UDim2Meta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of UDim2", 2)
+    end
+
+    return member
 end
+
+sealFields(UDim2Meta, { Width = true, Height = true })
 
 local function newUDim2(xs, xo, ys, yo)
     -- Accept both UDim2.new(xScale, xOffset, yScale, yOffset) and UDim2.new(xUDim, yUDim).
     if type(xs) == "table" and type(xo) == "table" then
-        return setmetatable({ X = xs, Y = xo }, UDim2Meta)
+        return sealed({ X = xs, Y = xo }, UDim2Meta)
     end
-    return setmetatable({ X = newUDim(xs, xo), Y = newUDim(ys, yo) }, UDim2Meta)
+    return sealed({ X = newUDim(xs, xo), Y = newUDim(ys, yo) }, UDim2Meta)
 end
 
-function UDim2Meta.__add(a, b) return setmetatable({ X = a.X + b.X, Y = a.Y + b.Y }, UDim2Meta) end
-function UDim2Meta.__sub(a, b) return setmetatable({ X = a.X - b.X, Y = a.Y - b.Y }, UDim2Meta) end
-function UDim2Meta.__unm(a) return setmetatable({ X = -a.X, Y = -a.Y }, UDim2Meta) end
+function UDim2Meta.__add(a, b) return sealed({ X = a.X + b.X, Y = a.Y + b.Y }, UDim2Meta) end
+function UDim2Meta.__sub(a, b) return sealed({ X = a.X - b.X, Y = a.Y - b.Y }, UDim2Meta) end
+function UDim2Meta.__unm(a) return sealed({ X = -a.X, Y = -a.Y }, UDim2Meta) end
 function UDim2Meta.__eq(a, b) return a.X == b.X and a.Y == b.Y end
 
 function UDim2Meta.__tostring(a)
-    return string.format("%g, %d, %g, %d", a.X.Scale, a.X.Offset, a.Y.Scale, a.Y.Offset)
+    return string.format("{%g, %d}, {%g, %d}", a.X.Scale, a.X.Offset, a.Y.Scale, a.Y.Offset)
 end
 
 function UDim2Meta:Lerp(other, alpha)
@@ -1092,7 +1231,7 @@ function UDim2Meta:Lerp(other, alpha)
     )
 end
 
-UDim2Meta.lerp = UDim2Meta.Lerp
+UDim2Meta.lerp = aliasOf(UDim2Meta.Lerp)
 
 UDim2 = {
     new = newUDim2,
@@ -1297,14 +1436,24 @@ local ColorSequence = {
 }
 
 local Region3Meta = { __type = "Region3" }
-Region3Meta.__index = Region3Meta
+
+function Region3Meta.__index(_, key)
+    local member = rawget(Region3Meta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of Region3", 2)
+    end
+
+    return member
+end
+
+sealFields(Region3Meta, {})
 
 function Region3Meta.__eq(a, b) return a.CFrame == b.CFrame and a.Size == b.Size end
 
 local Region3 = {
     new = function(min, max)
         min, max = min or Vector3.zero, max or Vector3.zero
-        return setmetatable({
+        return sealed({
             CFrame = CFrame.new((min + max) * 0.5),
             Size = max - min,
         }, Region3Meta)
@@ -1489,14 +1638,16 @@ local Axes = {
         for index = 1, select("#", ...) do
             local item = select(index, ...)
 
-            if type(item) ~= "table" or item.EnumType == nil then
+            local enumName = enumNameOf(item)
+
+            if enumName == nil then
                 error("Axes.new expects Enum.Axis or Enum.NormalId items", 2)
-            elseif item.EnumType == "Axis" then
+            elseif enumName == "Axis" then
                 set[item.Name] = true
-            elseif item.EnumType == "NormalId" then
+            elseif enumName == "NormalId" then
                 set[FaceToAxis[item.Name]] = true
             else
-                error("Axes.new cannot take an Enum." .. tostring(item.EnumType) .. " item", 2)
+                error("Axes.new cannot take an Enum." .. enumName .. " item", 2)
             end
         end
 
@@ -2096,8 +2247,18 @@ function BrickColorMeta.__index(self, key)
     if alias then
         return self[alias]
     end
-    return rawget(BrickColorMeta, key)
+
+    local member = rawget(BrickColorMeta, key)
+    if member == nil then
+        error(tostring(key) .. " is not a valid member of BrickColor", 2)
+    end
+
+    return member
 end
+
+sealFields(BrickColorMeta, {
+    r = true, g = true, b = true, name = true, number = true,
+})
 
 function BrickColorMeta.__eq(a, b) return a.Number == b.Number end
 function BrickColorMeta.__tostring(c) return c.Name end
@@ -2120,7 +2281,7 @@ for _, row in ipairs(BrickColorRows) do
 end
 
 local function newBrickColor(row)
-    return setmetatable({
+    return sealed({
         Number = row[1],
         Name = row[2],
         Color = Color3.fromRGB(row[3], row[4], row[5]),
@@ -2186,8 +2347,8 @@ for constructor, number in pairs({
     end
 end
 
-BrickColor.New = BrickColor.new
-BrickColor.Random = BrickColor.random
+BrickColor.New = aliasOf(BrickColor.new)
+BrickColor.Random = aliasOf(BrickColor.random)
 
 -- ---------------------------------------------------------------------------
 -- Objects with checked members
@@ -2213,6 +2374,8 @@ local function newObject(kind, state)
     meta.__type = kind.Name
     meta.__eq = kind.Equals
     meta.__iter = kind.Iterate
+    -- For the Viewport, which reads it raw: __index on a script's own userdata runs script code.
+    meta.__uri = state.Uri
 
     function meta.__index(_, key)
         if key == STATE then

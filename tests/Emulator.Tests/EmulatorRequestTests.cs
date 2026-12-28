@@ -50,15 +50,60 @@ public sealed class EmulatorRequestTests : IDisposable
     private HttpExchange Send(HttpApiSource source, string url) =>
         _http.Send(source, "GET", url, null, null);
 
-    [Theory]
-    [InlineData("https://no-such-host.roblox.com/v1/x")]
-    [InlineData("https://no-such-host.rbxcdn.com/image.png")]
-    public void TheEmulatorsOwnLookupsToRobloxAreNotPromptedFor(string url)
+    /// <summary>How many times the Inspector was told about an exchange.</summary>
+    private int InspectorEvents(Action send)
     {
-        HttpExchange exchange = Send(HttpApiSource.Emulator, url);
+        int seen = 0;
+        void Count(HttpExchange _) => seen++;
+
+        _http.ExchangeRecorded += Count;
+        _http.ExchangeCompleted += Count;
+
+        try
+        {
+            send();
+        }
+        finally
+        {
+            _http.ExchangeRecorded -= Count;
+            _http.ExchangeCompleted -= Count;
+        }
+
+        return seen;
+    }
+
+    /// <summary>
+    /// A preload is the one script source treated like the emulator's own lookups to Roblox,
+    /// at the user's request: no prompt and nothing in the Inspector, because it never chooses
+    /// the URL.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpApiSource.Emulator, "https://no-such-host.roblox.com/v1/x")]
+    [InlineData(HttpApiSource.Emulator, "https://no-such-host.rbxcdn.com/image.png")]
+    [InlineData(HttpApiSource.ContentProvider, "https://no-such-host.roblox.com/v1/batch")]
+    [InlineData(HttpApiSource.ContentProvider, "https://no-such-host.rbxcdn.com/image.png")]
+    public void TheEmulatorsOwnLookupsToRobloxAreNotPromptedFor(HttpApiSource source, string url)
+    {
+        HttpExchange exchange = null!;
+        int shown = InspectorEvents(() => exchange = Send(source, url));
 
         Assert.Equal(0, _timesAsked);
         Assert.NotEqual(HttpExchangeState.Denied, exchange.State);
+        Assert.Equal(0, shown);
+    }
+
+    [Theory]
+    [InlineData("https://myrbxcdn.com/x")]
+    [InlineData("https://roblox.com.example.net/x")]
+    [InlineData("https://scriptblox.com:1/x")]
+    public void APreloadAnywhereButRobloxIsStillPromptedForAndShown(string url)
+    {
+        HttpExchange exchange = null!;
+        int shown = InspectorEvents(() => exchange = Send(HttpApiSource.ContentProvider, url));
+
+        Assert.Equal(1, _timesAsked);
+        Assert.Equal(HttpExchangeState.Denied, exchange.State);
+        Assert.NotEqual(0, shown);
     }
 
     [Fact]
@@ -139,16 +184,28 @@ public sealed class EmulatorRequestTests : IDisposable
             entry => entry.Severity == ConsoleSeverity.Error && entry.Text.Contains("no-such-host.roblox.com"));
     }
 
-    [Fact]
-    public void AnEmulatorRequestIsStillRecordedForTheInspector()
+    [Theory]
+    [InlineData(HttpApiSource.Emulator, "https://no-such-host.roblox.com/v1/x", 0)]
+    [InlineData(HttpApiSource.Emulator, "https://no-such-host.rbxcdn.com/image.png", 0)]
+    [InlineData(HttpApiSource.HttpGet, "https://no-such-host.roblox.com/v1/x", 1)]
+    [InlineData(HttpApiSource.Emulator, "https://notroblox.com/x", 1)]
+    [InlineData(HttpApiSource.Emulator, "https://roblox.com.example.net/x", 1)]
+    public void OnlyTheEmulatorsOwnRobloxRequestsAreLeftOutOfTheInspector(
+        HttpApiSource source, string url, int shown)
     {
-        // Quiet in the console, present in the history. Hiding the emulator's own traffic
-        // from the inspector would make the inspector a lie.
-        Send(HttpApiSource.Emulator, "https://no-such-host.roblox.com/v1/x");
+        // Both ways a request can end, denied and failed at DNS, raise the two events.
+        int recorded = 0, completed = 0;
+        _http.ExchangeRecorded += _ => recorded++;
+        _http.ExchangeCompleted += _ => completed++;
 
-        HttpExchange recorded = Assert.Single(_http.History);
-        Assert.Equal(HttpApiSource.Emulator, recorded.Source);
-        Assert.Equal("https://no-such-host.roblox.com/v1/x", recorded.Url);
+        Send(source, url);
+        Assert.Equal((shown, shown), (recorded, completed));
+
+        _settings.BlockedHosts.Add(new Uri(url).Host);
+        Send(source, url);
+        Assert.Equal((shown * 2, shown * 2), (recorded, completed));
+
+        Assert.Equal(2, _http.History.Count);
     }
 
     [Theory]

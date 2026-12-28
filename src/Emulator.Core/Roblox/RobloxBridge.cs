@@ -1,3 +1,4 @@
+using Emulator.Core.Logging;
 using Emulator.Core.Api;
 using Emulator.Luau;
 
@@ -188,6 +189,45 @@ public sealed class RobloxBridge
     {
         IntPtr block = L.ToUserdataTagged(idx, SignalTag);
         return block == IntPtr.Zero ? null : SignalAt(*(int*)block);
+    }
+
+    /// <summary>
+    /// Names a userdata for the environment log, or returns null for one this bridge did
+    /// not make.
+    /// </summary>
+    /// <remarks>
+    /// Raw throughout - the tag and the handle in the userdata block, and nothing else.
+    /// This is called from inside host frames where running a metamethod would unwind a
+    /// Luau error through managed code, and a script's own userdata can carry an
+    /// <c>__index</c> of its own (the reasoning on landmine 17 applies here too).
+    /// </remarks>
+    public LuaValueText.UserdataInfo? DescribeUserdata(Lua L, int idx) => L.UserdataTag(idx) switch
+    {
+        InstanceTag => ToInstance(L, idx) is { } instance
+            ? new LuaValueText.UserdataInfo(NameInstance(instance), instance.ClassName)
+            : new LuaValueText.UserdataInfo("Instance (released)", null),
+        SignalTag => new LuaValueText.UserdataInfo("RBXScriptSignal", "RBXScriptSignal"),
+        ConnectionTag => new LuaValueText.UserdataInfo("RBXScriptConnection", "RBXScriptConnection"),
+        _ => null,
+    };
+
+
+    /// <summary>
+    /// An instance as a log line names it: its path, and its class only where the name
+    /// does not already give it away.
+    /// </summary>
+    /// <remarks>
+    /// Roblox leaves the DataModel out of <c>GetFullName</c>, so the DataModel itself has
+    /// no path at all and falls back to its name.
+    /// </remarks>
+    private static string NameInstance(RobloxInstance instance)
+    {
+        string path = instance.GetFullName();
+
+        if (path.Length == 0)
+            path = instance.Name;
+
+        return instance.Name == instance.ClassName ? path : $"{path} ({instance.ClassName})";
     }
 
     /// <summary>Reads an instance argument, raising a Luau argument error if absent.</summary>

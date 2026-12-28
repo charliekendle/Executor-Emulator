@@ -282,6 +282,9 @@ public sealed partial class RobloxApi
 
     private string? PushPropertyValue(Lua L, RobloxInstance instance, PropertyDescriptor property)
     {
+        if (PushLayoutProperty(L, instance, property.CanonicalName))
+            return null;
+
         // The value lives under the canonical name whichever alias was asked for.
         if (instance.Properties.TryGetValue(property.CanonicalName, out object? stored))
         {
@@ -298,9 +301,19 @@ public sealed partial class RobloxApi
             if (property is { Owner: "BasePart", DataType: "BrickColor" })
                 return PushNearestBrickColor(L, instance);
 
-            // Some canonical properties genuinely have no recorded default - Name and
-            // Position among them, because Studio does not serialise them from a bare
-            // instance. nil is the honest answer rather than a made-up zero.
+            // Position, Orientation, Rotation and WorldPivot have no recorded default
+            // because they do not serialise: a real client keeps one CFrame per part and
+            // derives them from it. This used to answer nil and call that honest, which it
+            // was not - the answer was in the CFrame the whole time.
+            if (IsDerivedFromCFrame(instance, property.CanonicalName))
+            {
+                return PushDerivedFromCFrame(L, instance, property.CanonicalName)
+                    ? null
+                    : "the CFrame global has been replaced, so it cannot be derived from the CFrame";
+            }
+
+            // Name is the other one with no default, and for it nil really is the honest
+            // answer rather than a made-up zero.
             L.PushNil();
             return null;
         }
@@ -557,7 +570,10 @@ public sealed partial class RobloxApi
             if (index == count)
                 break;
 
-            result[index++] = element.GetDouble();
+            // As for a Float32: infinity, which JSON cannot carry. UISizeConstraint.MaxSize.
+            result[index++] = element.ValueKind == JsonValueKind.Null
+                ? double.PositiveInfinity
+                : element.GetDouble();
         }
 
         return result;

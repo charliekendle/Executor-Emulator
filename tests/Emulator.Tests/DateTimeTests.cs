@@ -130,22 +130,28 @@ public sealed class DateTimeTests(EmulatorFixture fixture) : IClassFixture<Emula
 
     // The example column of Roblox's composite-token table, one row per token. Its instant
     // is 4 September 1986, 20:30:25.
-    [Theory]
-    [InlineData("LT", "8:30 PM", "20:30")]
-    [InlineData("LTS", "8:30:25 PM", "20:30:25")]
-    [InlineData("L", "09/04/1986", "1986/09/04")]
-    [InlineData("l", "9/4/1986", "1986/9/4")]
-    [InlineData("LL", "September 4, 1986", "1986年9月4日")]
-    [InlineData("ll", "Sep 4, 1986", "1986年9月4日")]
-    [InlineData("LLL", "September 4, 1986 8:30 PM", "1986年9月4日晚上8点30分")]
-    [InlineData("lll", "Sep 4, 1986 8:30 PM", "1986年9月4日 20:30")]
-    [InlineData("LLLL", "Thursday, September 4, 1986 8:30 PM", "1986年9月4日星期四晚上8点30分")]
-    [InlineData("llll", "Thu, Sep 4, 1986 8:30 PM", "1986年9月4日星期四 20:30")]
-    public void CompositeTokensMatchRobloxsTable(string token, string english, string chinese)
+    [Fact]
+    public void CompositeTokensMatchRobloxsTable()
     {
-        Assert.Equal($"{english}|{chinese}", fixture.Single($"""
+        (string Token, string English, string Chinese)[] table =
+        [
+            ("LT", "8:30 PM", "20:30"),
+            ("LTS", "8:30:25 PM", "20:30:25"),
+            ("L", "09/04/1986", "1986/09/04"),
+            ("l", "9/4/1986", "1986/9/4"),
+            ("LL", "September 4, 1986", "1986年9月4日"),
+            ("ll", "Sep 4, 1986", "1986年9月4日"),
+            ("LLL", "September 4, 1986 8:30 PM", "1986年9月4日晚上8点30分"),
+            ("lll", "Sep 4, 1986 8:30 PM", "1986年9月4日 20:30"),
+            ("LLLL", "Thursday, September 4, 1986 8:30 PM", "1986年9月4日星期四晚上8点30分"),
+            ("llll", "Thu, Sep 4, 1986 8:30 PM", "1986年9月4日星期四 20:30"),
+        ];
+
+        Assert.Equal(table.Select(row => $"{row.Token}|{row.English}|{row.Chinese}"), fixture.Output("""
             local d = DateTime.fromUniversalTime(1986, 9, 4, 20, 30, 25)
-            print(d:FormatUniversalTime("{token}", "en-us") .. "|" .. d:FormatUniversalTime("{token}", "zh-cn"))
+            for _, token in { "LT", "LTS", "L", "l", "LL", "ll", "LLL", "lll", "LLLL", "llll" } do
+                print(token .. "|" .. d:FormatUniversalTime(token, "en-us") .. "|" .. d:FormatUniversalTime(token, "zh-cn"))
+            end
             """));
     }
 

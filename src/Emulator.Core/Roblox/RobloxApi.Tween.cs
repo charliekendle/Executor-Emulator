@@ -41,6 +41,23 @@ public sealed partial class RobloxApi
         public double[] Goal { get; } = goal;
 
         public double[]? Start { get; set; }
+
+        /// <summary>
+        /// For a goal of a type Roblox lists as tweenable but that has no midpoint - a
+        /// boolean or an EnumItem - the value itself. Null for everything else, and its
+        /// presence is what marks a target as snapped rather than interpolated.
+        /// </summary>
+        public object? SnapGoal { get; init; }
+
+        /// <summary>The snapped property's value when the tween was played.</summary>
+        public object? SnapStart { get; set; }
+
+        /// <summary>
+        /// What the snap last wrote, so a pass that sits at an end for many frames writes
+        /// once. Comparing against the stored property would not do: a script's own
+        /// EnumItem is kept as a Luau reference and would never compare equal to this.
+        /// </summary>
+        public object? SnapWritten { get; set; }
     }
 
     private sealed class EmulatedTween(
@@ -199,6 +216,17 @@ public sealed partial class RobloxApi
             {
                 targets.Add(new TweenTarget(name, null, [L.ToNumber(-1)]));
             }
+            else if (L.TypeOf(-1) == LuaType.Boolean)
+            {
+                targets.Add(new TweenTarget(name, null, []) { SnapGoal = L.ToBoolean(-1) });
+            }
+            else if (ReadEnumItem(L, -1) is ({ } enumType, { } itemName))
+            {
+                targets.Add(new TweenTarget(name, null, [])
+                {
+                    SnapGoal = new RobloxEnumValue(enumType, itemName),
+                });
+            }
             else if (_bridge.ReadValueAt(L, -1) is { } value)
             {
                 targets.Add(new TweenTarget(name, value.TypeName, [.. value.Components]));
@@ -210,9 +238,12 @@ public sealed partial class RobloxApi
 
                 // Roblox does not document what Create rejects. This emulator will not
                 // hand back a tween that silently drives nothing.
+                // Rect and Vector2int16 are on Roblox's tweenable list and are not here;
+                // that gap is in docs/fidelity.md rather than hidden behind "cannot".
                 return L.RaiseError(
                     $"TweenService:Create: '{name}' is a {type}, which this emulator cannot " +
-                    "interpolate. Numbers, Vector2, Vector3, Color3, UDim, UDim2 and CFrame work.");
+                    "interpolate. Numbers, booleans, EnumItems, Vector2, Vector3, Color3, " +
+                    "UDim, UDim2 and CFrame work.");
             }
 
             L.Pop();
@@ -278,6 +309,16 @@ public sealed partial class RobloxApi
 
             foreach (TweenTarget target in tween.Targets)
             {
+                if (target.SnapGoal is not null)
+                {
+                    // Kept so a reversing tween can put it back. Unlike a number there is
+                    // nothing to interpolate from, so a property with no value yet is not
+                    // an error here - the snap simply has nowhere to return to.
+                    target.SnapStart = ReadCurrentSnapValue(L, tween.Target, target);
+                    target.SnapWritten = null;
+                    continue;
+                }
+
                 double[]? start = ReadCurrentValue(L, tween.Target, target);
 
                 if (start is null)
@@ -445,6 +486,12 @@ public sealed partial class RobloxApi
 
         foreach (TweenTarget target in tween.Targets)
         {
+            if (target.SnapGoal is not null)
+            {
+                SnapTween(L, tween.Target, target, progress);
+                continue;
+            }
+
             if (target.Start is not { } start)
                 continue;
 
@@ -463,6 +510,64 @@ public sealed partial class RobloxApi
             }
 
             WriteTweenedValue(L, tween.Target, target, components, eased);
+        }
+    }
+
+    /// <summary>
+    /// Puts a snapped goal in place at the ends of a pass and leaves it alone in between.
+    /// </summary>
+    /// <remarks>
+    /// Roblox lists boolean and EnumItem among the tweenable types and says nothing at all
+    /// about when they change, so this is a decision rather than a quoted rule: the
+    /// property holds the goal exactly while the tween is at its goal, and the value it
+    /// started from while the tween is back at its start, which is what lets a reversing
+    /// tween put it back. Anything in between would be a guess at a midpoint these types do
+    /// not have, and would leave a cancelled tween having set a value at a moment the
+    /// script cannot predict.
+    /// <para>
+    /// Raw progress, not the eased curve: Back and Elastic overshoot past 1 and below 0.
+    /// </para>
+    /// </remarks>
+    private void SnapTween(Lua L, RobloxInstance instance, TweenTarget target, double progress)
+    {
+        object? value = progress >= 1 ? target.SnapGoal
+            : progress <= 0 ? target.SnapStart
+            : null;
+
+        // Writing the same value again would clear the layout cache every frame for
+        // nothing; a pass sits at progress 1 for as long as it takes the step after it.
+        if (value is null || Equals(target.SnapWritten, value))
+            return;
+
+        int baseTop = L.Top;
+
+        try
+        {
+            switch (value)
+            {
+                case bool flag:
+                    L.PushBoolean(flag);
+                    break;
+
+                // Checked against the database rather than pushed straight in: indexing an
+                // enum for a name it lacks raises, and this runs from the frame pump, where
+                // that would unwind a Luau error through a managed frame - landmine 9.
+                case RobloxEnumValue item when RobloxEnums.Definitions
+                    .TryGetValue(item.EnumType, out RobloxEnumItem[]? items) &&
+                    items.Any(defined => defined.Name == item.ItemName):
+                    PushEnumItem(L, item.EnumType, item.ItemName);
+                    break;
+
+                default:
+                    return;
+            }
+
+            WriteProperty(L, instance, target.Name, L.Top);
+            target.SnapWritten = value;
+        }
+        finally
+        {
+            L.Top = baseTop;
         }
     }
 
@@ -582,6 +687,43 @@ public sealed partial class RobloxApi
                 return [L.ToNumber(-1)];
 
             return _bridge.ReadValueAt(L, -1) is { } value ? [.. value.Components] : null;
+        }
+        finally
+        {
+            L.Top = baseTop;
+        }
+    }
+
+    /// <summary>
+    /// The boolean or EnumItem a snapped property holds now, read the way a script would
+    /// read it so that a value the database defaults counts as much as one a script set.
+    /// </summary>
+    private object? ReadCurrentSnapValue(Lua L, RobloxInstance instance, TweenTarget target)
+    {
+        int baseTop = L.Top;
+
+        try
+        {
+            if (RobloxReflection.FindProperty(instance.ClassName, target.Name) is { } descriptor)
+            {
+                if (PushPropertyValue(L, instance, descriptor) is not null)
+                    return null;
+            }
+            else if (instance.Properties.TryGetValue(target.Name, out object? stored))
+            {
+                _bridge.PushValue(L, stored);
+            }
+            else
+            {
+                return null;
+            }
+
+            if (L.TypeOf(-1) == LuaType.Boolean)
+                return L.ToBoolean(-1);
+
+            return ReadEnumItem(L, -1) is ({ } enumType, { } itemName)
+                ? new RobloxEnumValue(enumType, itemName)
+                : null;
         }
         finally
         {

@@ -50,10 +50,385 @@ every other emulated API sit at the host-function boundary, so a request is reco
 whether the script that made it is readable or not. Reading the source is optional;
 watching the behaviour is not.
 
+**A server can still decide not to send the payload, and the User-Agent is what it decides
+on.** Luarmor's CDN serves the same URL two ways: ask for `v4_init_novendgood.lua` as
+`Roblox/WinInet` and it returns the bootstrapper, ask as anything else and it returns a
+327-byte stub that kicks the player with "Your executor is not supported by Luarmor". The
+executor name in Settings has nothing to do with it — picking a supported-looking name there
+changed nothing, because the name was never on the wire.
+
+That is now emulated: a request the engine makes on a script's behalf — `game:HttpGet`,
+`HttpGetAsync`, `HttpPost`, `HttpService` — carries `Roblox/WinInet`, which is what a real
+client's HTTP stack sends. `request` carries `<name>/<version>` from Settings, which is what
+sUNC documents, together with the `<name>-Fingerprint` and `<name>-User-Identifier` headers
+it says an executor attaches. The emulator's **own** requests — the place lookup, the icon
+fetch, the executor name list — still carry `ExecutorEmulator/1.0`, because those are this
+tool talking rather than a script, and that distinction is the whole reason the three are
+separate (`EmulatorSettings.ClientUserAgent`).
+
+An earlier version of this page said Luarmor "writes the name of the build to fetch into the
+loader", which is half right and reads as though the choice were made before any request: the
+`novend` in the URL is baked into the loader the script vendor ships, and the vendor-less
+build is the general case, not a refusal. The refusal happens at the CDN, on the header.
+
 Two practical limits. Payloads shipped as **compiled Luau bytecode** rather than source
 are not loadable — `loadstring` compiles source, and no bytecode-loading primitive is
 exposed. And a Lua-level interpreter is one to two orders of magnitude slower than native,
 so a heavy payload can exceed the default 30-second script timeout; raise it in Settings.
+
+## What anti-tamper code measures
+
+Forty anti-tamper modules — the ones shipped by Luraph, Mercury, Soteria, Wynfuscate,
+Goofyscator, LuaWarden, HoneyLUA, 25ms, Centurion, Snowveil, Terminus, Voltfuscator,
+Polsec, Luaq, Antilua, Flowvm, Lhex and others, in deobfuscated form — were run against
+this emulator in the twenty-ninth round. They are not in this repository. What they look
+for, and how this emulator stood up to it, is worth recording because it is the sharpest
+measurement available: an anti-tamper module's whole job is to tell a real client from an
+imitation of one, so its checks are a specification of what a faithful environment looks
+like, written by someone with no interest in being kind about it.
+
+What they mostly do is cheap and this emulator passes it: the standard library's functions
+are present and really are C functions, `pcall` and `error` preserve a non-string error
+object's identity, `table.freeze` freezes, `rawget` ignores `__index`, `tonumber(" -23 ")`
+is -23, `math.floor(-1.25)` is -2, and `select("#", nil, false, nil)` is 3. Several run a
+control-flow state machine over themselves, or an interpreter over a constant pool, and
+those run because this is the real Luau VM.
+
+Three things they look for were genuinely missing, and all three are now right:
+
+- **The deprecated engine globals were absent.** `elapsedTime`, `ElapsedTime`, `version`,
+  `Version` and `collectgarbage` were simply not there, so `elapsedTime == ElapsedTime`
+  compared `nil` with `nil` and came out true. Four modules treat that as proof of a faked
+  environment and nothing else about them had to fail.
+- **Alias pairs answered with one function.** `BrickColor.Random` and `BrickColor.random`
+  were the same object, where Roblox registers each separately. Three modules compare
+  exactly that pair. Fourteen pairs across the value types were affected, and are now
+  clones of one another — the same prototype, so the same behaviour and the same error
+  levels, but distinct identities.
+- **`utf8.nfcnormalize`, `utf8.nfdnormalize` and `utf8.graphemes` were absent.** Luraph's
+  module normalizes two Hangul strings and compares the result byte for byte. Unicode's own
+  algorithm produces exactly what it expects, which was checked rather than assumed.
+  Incidentally, with those three in place `next(utf8)` happens to visit the nine members in
+  the same order a real client does, which is the other thing that module checks. That is a
+  fact about Luau's table layout rather than something arranged, so there is no test on it.
+
+### Where they still catch this emulator
+
+- **`debug.info` says the value types are Luau functions, because they are.**
+  `Vector2.new`, `CFrame.new` and the rest are written in `Prelude.luau` — a deliberate
+  design decision, and a fraction of the C it would otherwise take — so
+  `debug.info(Vector2.new, "s")` answers with the prelude's chunk name where a real client
+  answers `[C]`. One module scores the engine constructors that way and refuses. Nothing
+  short of rewriting the prelude through the C API changes it, and reporting `[C]` for them
+  instead would be a deception rather than an emulation, so it has not been done.
+- **The value types are frozen Luau tables, so a refused write is worded as Luau words it.**
+  They raise on a member they do not have and refuse a write to their fields, which a client
+  does; what differs is the text. A write to a stored field reports "attempt to modify a
+  readonly table", because freezing the value is the only thing that can refuse a key the
+  table holds — Luau consults `__newindex` only for an absent one. Roblox's own wording for
+  that write has not been measured here, so it is not claimed. `type()` on one answers
+  "table" rather than "userdata" for the same reason the prelude exists at all.
+- **An enum's metatable carries one key no client has.** `__enumName` holds the enum's own
+  name, because `EnumItem.EnumType` is now the Enum itself and managed code still needs the
+  string in places where it must not run a script's code. It is on the metatable rather than
+  the enum table so that `pairs(Enum.KeyCode)` does not meet it; that walk does still meet
+  `GetEnumItems`, `FromName` and `FromValue`, which are raw fields on the enum, and in a
+  client `pairs` on an enum would not work at all.
+- **`TextService:GetTextSize` does not return Roblox's pixel counts.** Text is measured by
+  the window's own font stack against whatever font is nearest to Roblox's, so modules that
+  assert an exact width for `Enum.Font.TitilliumWeb` fail on the number. They get that far —
+  the service answers; it is the value that differs, and matching it would need Roblox's own
+  font files and shaper. The assertion is literally
+  `GetTextSize("hi", 67, font, Vector2.new(1, 10000)).X == 24`, read out of two of the
+  modules rather than inferred. **Two, not the three this said before**: `goofy.lua.txt` was
+  counted here and does not reach the check at all - it dies inside its own payload
+  deserializer, raised by the module's own error formatter, which is almost certainly its
+  deobfuscator having re-emitted an embedded string's escapes wrongly rather than anything
+  this emulator did.
+
+- **`next(debug)` yields the right keys in the wrong order.** This one was measured rather
+  than reasoned about, and the measurement replaced two earlier claims in this file.
+
+  Luraph's module hard-codes the 27 keys it expects a real executor's `debug` table to
+  yield, in order, and checks the position of thirteen of them. Running it signals
+  detection by spinning in `while true do end`, so the run only times out and says nothing;
+  a scratch copy with that loop replaced by `error(reason)` names the check on the first
+  run. It stops at `library-key:resetmemorycategory`, which is position 14.
+
+  **The key set is now exactly right: all 27 names, none missing and none extra.** 16 of
+  the 27 positions already agree. The other 11 are a permutation among a handful of slots -
+  `getconstant` and `getconstants` are swapped, and so are `getregistry` and `setupvalue`.
+  That is Luau's hash layout, which depends on the order the keys were inserted: inserting
+  the same 27 keys into a fresh table in two different orders gives two different `next`
+  orders, and a short search over insertion orders finds one that reproduces the client's
+  sequence exactly, in a tenth of a second. So the order is not beyond anyone's control,
+  which an earlier note here assumed. Using it is a separate question: Luau inserts `info`
+  and `traceback` into the `debug` table itself before this emulator adds anything, and
+  rehashing re-inserts in node order, so a found order for a *fresh* table does not
+  transfer to one that extends Luau's. Matching it would mean building the table from
+  scratch instead - a reversal of a deliberate decision - and would break on any Luau bump
+  that changes the hash. See [the roadmap](roadmap.md).
+
+  **Two corrections to what this file used to say.** It listed ten members as "Roblox's
+  own". They are not all Roblox's: `getinfo`, `getregistry`, `setmetatable` and
+  `isvalidlevel` are documented by executors rather than by Roblox, which is why they are
+  registered as the executor's and answer true to `isexecutorclosure`, while `loadmodule`
+  and the three dumps are the client's and answer false. And it said a separate
+  `getmetatable` had "no source behind it at all" and was installed on reasoning. That is
+  no longer true: Luraph's expected key list contains `getmetatable`, alongside both
+  `validlevel` and `isvalidlevel`, and that list was written against real executors. The
+  27 names are now evidence for the member set rather than an inference from it.
+
+- **Most services are still bare**, so a real member of one reads as "is not implemented".
+  One module checks `type(VoiceChatService.joinVoice) == "function"`, which a refusal that
+  *raises on the read* cannot satisfy, however well it names its reason.
+
+A caution about reading results like these: of the sixteen modules that did not run to
+completion, ten failed for reasons of their own rather than the emulator's — a
+deobfuscator that lost a variable's scope, renamed every local to the same name, left an
+undefined global behind, or emitted Lua 5.4 bitwise operators that Luau does not have. A
+module that errors is not evidence until the error has been read.
+
+## The JSON encoder is a fingerprint
+
+`HttpService:JSONEncode` is not only a way to send a table to a server. A protected script
+handed it `{{}, nil, nil, 0/0, 1, 2, 3}` — a table with holes and a NaN, which nobody sends
+anywhere — turned the result into a buffer and read bytes out of it. The encoder's output
+*is* the measurement, so every rule below was read off a real client rather than reasoned
+about, and the emulator now answers the same 55 bytes for that table:
+`[[],null,null,{"m":null,"t":"numeric","v":"nan"},1,2,3]`.
+
+| What | A real client, measured |
+|---|---|
+| A table with `#t > 0` | An array of exactly `1..#t`. A hole is `null`, and any other key is dropped: `{1, 2, x = "y"}` is `[1,2]`, `{[1]=1,[3]=3}` is `[1]` |
+| A table with `#t == 0` | An object, with numeric keys cast to 64-bit integers (`[1.5]` becomes `"1"`, an infinite key becomes `"-9223372036854775808"`) |
+| An empty table | `[]` |
+| `inf`, `-inf`, `NaN` | `{"m":null,"t":"numeric","v":"inf"}`, and `"-inf"` / `"nan"` — lower case, whatever the announcement of the change wrote |
+| An Instance, a function, a thread | `null`, not a refusal |
+| Numbers | ECMAScript's own formatting: `1e21` rather than `1E+21`, `1e-7` rather than `1E-07`, everything between written out in full, `-0` kept |
+| Strings | UTF-8 straight through, with only `\" \\ \b \t \n \f \r` and `\u00XX` in upper case. `/`, `<`, `&` and `'` are not escaped |
+| Invalid UTF-8 | "Can't convert to JSON" |
+| A cycle | "tables cannot be cyclic". A table reached twice is fine: `{t, t}` is `[[],[]]` |
+| 301 nested tables | "Max lua stack size reached". 300 encode |
+| A boolean key | "Invalid table key type used" |
+
+The tagged object for non-finite numbers replaced plain `null` in March 2026, which is why
+an emulator written against older behaviour gets this wrong in the direction that matters:
+it refuses a value a real client encodes.
+
+`JSONDecode` reads the tag back. A `"m"` that is present and null commits the object to
+being one: `{"m":null}` is "Unknown engine type", `{"m":null,"t":"numeric","v":"NaN"}` is
+"Unknown numeric value" because the casing is wrong, and extra keys alongside a valid tag
+are ignored. An `"m"` that is present and *not* null is an ordinary object again. That
+means some innocent-looking JSON from a web API is refused — which is a real client's
+behaviour, not this emulator's invention.
+
+A buffer is a tagged object too. `JSONDecode` reads `{"m":null,"t":"buffer","base64":"..."}`
+and `{"m":null,"t":"buffer","zbase64":"..."}`, the second holding a zstd frame behind the
+base64 (decompressed with ZstdSharp, and refused past `buffer.create`'s 1 GiB ceiling rather
+than trusting the frame's declared size). An anti-tamper payload hands it exactly that node,
+twice, and both now decode. Every malformed node - neither field, bad base64, a frame that
+does not decode - answers "invalid buffer node", the real client's message for one it cannot
+read; whether it words those cases differently is **unmeasured**.
+
+`JSONEncode` compresses a buffer with **zstd level 1, no checksum**, and writes `"zbase64"`
+only when that base64 is **strictly shorter** than the plain one. Both halves were measured in
+Studio. Level 1 reproduced all 43 samples byte for byte, from 19 bytes to 140 KB. Levels 2, 3,
+4 and 9 diverge past 300 bytes, and -1 diverges from the start. Eighteen zero bytes come out
+the same length both ways and stay `"base64"`, and nineteen switch. Random bytes never switch,
+even at 8 KB. The output can stay byte-identical only while ZstdSharp's level 1 matches
+Roblox's zstd, so a bump of either can break it.
+
+## ContentProvider loads images and nothing else
+
+`PreloadAsync`'s shape is measured: which properties an instance contributes, one callback per
+occurrence, the cast errors, and that an error in the callback stops nothing. What differs:
+
+- **Only images load.** A sound, an animation, a mesh or a video reports `Failure`, where a
+  real client loads it and reports `Success`. That is the true answer about this client, and
+  it is said in the console and in Emulation Notes, but a script that checks for `Success` on
+  a sound will take its failure path here.
+- **An asset id succeeds on Roblox's public thumbnail**, because a script's preload never
+  sends the Open Cloud key (see [security](security.md)). The thumbnail proves the asset
+  exists and is an image, which is all a script can observe, but an id that has no thumbnail
+  fails here.
+- **A failed id reads `Failure` afterwards.** In Studio, an id that failed in `PreloadAsync`
+  read `Loading` from `GetAssetFetchStatus` from then on, apparently because the engine keeps
+  retrying it. That was not copied: `Loading` forever would leave a script polling the status
+  waiting for ever.
+- **`AssetFetchFailed` never fires.** It connects, but in Studio it did not fire for a failed
+  id either, so when it does fire is unmeasured.
+- **Sky's default faces fail**, because they are `.tex` files that the image loader cannot read.
+  A real client loads them.
+
+## Three things a real client answers differently, measured
+
+An anti-tamper payload reads all three in one pass and mixes the answers into a key, so
+each was a fingerprint rather than a detail. All three are now right.
+
+- **The name a new instance starts with is not always its class name.** A real client gives
+  `Instance.new("WedgePart")` the name "Wedge", an `IntValue` or an `ObjectValue` "Value", a
+  `Hint` "Message", a `TrussPart` "Truss", a `BindableFunction` "Function", a `BodyColors`
+  "Body Colors", and a long tail of classes with no registered name at all answer
+  "Instance". The reflection database cannot say: rbx-dom records no default for `Name`,
+  because Roblox does not expose one as a property default. So every creatable class the
+  database lists was passed to `Instance.new` in a real client and its name compared with
+  its class name; the 84 that differ are in `DefaultInstanceNames.cs`. This is one of the
+  two things the database cannot answer, alongside thread identity.
+- **A string property ends at its first NUL.** `part.Name = "Kc\0it"` reads back as "Kc",
+  two bytes, and the same holds for `Text`, a value object's `Value` and `Decal.Texture` -
+  a real client puts them through a C string. **Attributes do not**:
+  `SetAttribute("k", "a\0b")` keeps all three bytes, which is why the cut is on the
+  property path and not in the bridge's value capture, which attributes share.
+- **GUI that is not on screen is still sized.** This emulator used to answer `0, 0` for an
+  unparented `GuiObject`, on the reasoning that an unparented GUI is not shown. Measured, a
+  real client sizes it anyway: a 300x150 Frame with a `UISizeConstraint` of 200x120 and a
+  2:1 `UIAspectRatioConstraint` answers 200x100 off screen exactly as it would on it, and
+  the same holds under a Folder, with `AutomaticSize`, and for a `UIListLayout`'s children.
+  Two details are measured rather than assumed: a detached root's own `AbsolutePosition` is
+  `0, 0` whatever its `Position` and `AnchorPoint` say, while its children position
+  normally from there; and a `ScreenGui` reports the viewport's size wherever it is -
+  unparented, under StarterGui, under Workspace - so a child of scale 1 fills it. A
+  detached `BillboardGui` really is `0, 0`, because its size comes from the world.
+
+A fourth, found by running the line after those three, is fixed as well: **`PivotTo` and
+`GetPivot` were missing**, so a payload reaching for a real `PVInstance` method got "not a
+valid member" - a typo's error for something that exists. They are implemented, and with
+them the properties that are views on a part's CFrame. `Position` had been answering nil,
+and a comment called that "the honest answer rather than a made-up zero"; it was not, because
+the answer was in the CFrame all along, which is why the reflection database records no
+default for it. Measured: `GetPivot` is `CFrame * PivotOffset`; `PivotTo(target)` therefore
+leaves a part with a PivotOffset of (0, 10, 0) and a CFrame at (4, 5, 6) sitting at
+(20, -10, 0) for a target of (20, 0, 0); the move carries every descendant part; a model with
+no `PrimaryPart` pivots about the centre of its bounding box, which is (2.5, 0, 0) and not
+(2, 0, 0) once one part is wider than the other; and a part that moves raises `Changed` five
+times, for CFrame, Position, AssemblyCenterOfMass, Orientation and Rotation. `Orientation` is
+the Y-X-Z Euler and `Rotation` the legacy X-Y-Z, which differ for the same matrix:
+(17.19, 40.11, -22.92) against (22.02, 37.98, -36.90).
+
+One part of that is **not** matched and reports itself: a model with no `PrimaryPart` and a
+*rotated* part in it. A real client answers (3.555, 0, 1.591) for a 10-stud part turned 45
+degrees beside a 1-stud part at (10, 0, 0); the centre of an axis-aligned box of the rotated
+extents is (3.306, 0, 0), so the box a real client uses there is itself oriented. Working out
+by what was not attempted, and guessing would be worse than saying so.
+
+One divergence found in the same pass is still open: a real client refuses `Instance.new` for
+25 classes the database calls creatable, and this emulator creates them. Measured at **plugin
+identity** (Studio's command bar), they are:
+
+- **Lacking the `RobloxScript` capability:** AnimationBinding, AvatarAbilityRules,
+  Breakpoint, CustomFaceControls, ExplorerFilter, Noise, RTAnimationTracker, RelativeGui,
+  StateMachineDefinition, StudioAttachment, StudioCallout, TrackerStreamAnimation and
+  VideoDeviceInput.
+- **Lacking the `InternalTest` capability:** CustomLog, FollowRotationBoneBehavior,
+  FollowTwistBoneBehavior, NavigationGenerator, NavigationLink, NavigationMeshConfiguration,
+  NavigationModifier and RealtimeMedia.
+- **Lacking the `WritePlayer` capability:** Player.
+- **Their own messages:** AuroraScript ("This type can not be instantiated"),
+  InternalSyncItem ("Internal Permission is required for this feature.") and
+  ParabolaAdornment ("may only be instantiated by CoreScripts at this time").
+
+These refusals depend on **identity**. An executor's thread usually holds more capabilities
+than a plugin's, and the database cannot say which capabilities identity 8 has, so this is
+left open on purpose rather than enforced as a list.
+
+
+## A GUI checklist to compare with Studio
+
+The GUI rounds were measured with a checklist script, not kept in the repository, that built one
+screen of panels, one per GUI behaviour, each with Roblox's behaviour written on it and live values
+underneath. It ran unchanged as a LocalScript in a Studio playtest, so the two could be put side by
+side. Its first Studio run found that `Color3:ToHex()` is lowercase in Roblox; the emulator had
+returned uppercase, and now matches.
+
+## The GUI round, measured
+
+Everything here was read off a Studio playtest on `Place1` (the GUI built in the Client only),
+with the MCP's mouse and keyboard and its screen capture, before the emulator was changed to
+match. The MCP's pointer lands about a pixel from where it is sent, which shows in two places
+below. Every row is in a test, from `PointerTests`, `GuiLayoutTests`, `GuiSceneTests` or
+`ImageAssetsTests`. The window side was then tried by hand against that checklist
+(clicking and dragging in the boxes, Shift and the arrows, Ctrl+C, the buttons, the scroll bar,
+the drag squares and the pages) and every panel behaved; that check is by eye, so it confirms
+behaviour, not the pixel values in the rows.
+
+| What | A real client | The emulator |
+|---|---|---|
+| A click in a TextBox | The caret goes to the letter boundary nearest the click. A press sets `SelectionStart` to the caret; a release that did not move sets it back to -1 | The same, from the window's own layout of the letters (`TextCaretLocator`) |
+| A drag in a TextBox | `CursorPosition` follows the mouse, `SelectionStart` stays at the press | The same |
+| Shift with Left, Right, Home, End | `CursorPosition` moves first, then `SelectionStart` is set to where the caret was. Left or Right without Shift collapses a selection to its start or its end; typing replaces it | The same |
+| Home and End in a MultiLine box | The ends of the caret's line, not of the text | The same |
+| Up and Down | The boundary on the next line nearest the caret's x, no remembered column; nothing on the first or last line | The same, by the drawn lines, so wrapped lines count |
+| The selection's look | rgb(110, 160, 245) behind the letters, which turn white | The same |
+| A double click | Two clicks 0.30 s apart, the MCP's fastest, selected nothing; `VirtualInputManager` needs RobloxScript, so a faster pair cannot be sent from here | **Not built**: no word selection. A person double-clicking in Studio would settle it |
+| `GuiState` | Every GuiObject, a plain Frame too: Idle, Hover, Press while a button pressed on it is held over it (either button), Idle when dragged off and Press on return, Hover after the release, NonInteractable with `Interactable` false | The same, with `Changed` |
+| `AutoButtonColor` | The background is drawn at the colour times 0.7 when hovered, (60, 110, 200) as (42, 78, 140), and 30% of the way to white when pressed, (118, 153, 217); the property does not change. An opaque image covers the tinted background | The same; the off-screen render drew (42, 77, 140) and (118, 154, 216) |
+| `HoverImage`, `PressedImage` | Replace `Image` in those states | The same |
+| A scroll bar's thumb dragged | 50 pixels down a 300-pixel frame on a 1,400-pixel canvas moved it 233.3, the drag times the canvas's room over the thumb's, eased in | The same, with the wheel's ease |
+| A press on the track | Nothing, clicked or held 1.5 s | Nothing |
+| UIDragDetector, defaults | `DragStart(GetMouseLocation())`, then per move `DragContinue` and *after it* `DragUDim2` and `Position` move by the delta rounded to whole pixels; `DragEnd` | The same |
+| Its other modes | Scale: the delta over the parent's size (50/1053, 30/543). TranslateLine: along `DragAxis`. `BoundingUI`: stops at its edge (60 of a 200 drag). Rotate: about the Position point, not the centre (31.1 degrees where the centre would give 90) | The same; Rotate read 31.3 here, the pointer's pixel |
+| `Draggable` (deprecated) | `DragBegin(startPosition)`, Position follows the mouse, `DragStopped(x, y)` under the top bar | The same |
+| `UIStroke.BorderOffset` | An offset of 6 put a 2-pixel outer line's middle at 7 pixels out | The same |
+| Rich text | `<stroke>` outlines its letters; `<mark>` fills behind them at 1 - transparency; `<sc>` draws lower case as capitals at about 0.8 of the size (cap height 14 against 17); `<uc>` capitals | The same |
+| A rotated frame with ClipsDescendants | **Does not clip its child** (the checklist's text had said it did, and was wrong) | Does not clip, as before |
+| `MaxVisibleGraphemes` | Hides letters without moving the rest | The letters are laid out and drawn transparent |
+| A CanvasGroup | Not measurable here: this Studio drew one at GroupTransparency 1 fully opaque, which is its fallback for a GPU that cannot. Documented as one picture, faded | Faded as one layer; `GroupColor3` other than white is listed as not drawn |
+| UIListLayout flex, 400 pixels, padding 6 | Growing shares the free space by GrowRatio alone: (50, 100, 200) under Fill are 62.7, 112.7, 212.7. Shrinking takes the overflow in proportion to size times ShrinkRatio, down to 0. SpaceBetween, Around and Evenly replace the padding with the space left, unless an item grew into it. Each wrapped line flexes alone. Cross Fill and Stretch take the line's thickness | The same, eleven cases in one test |
+| UIPageLayout | Pages side by side; the first showing; Circular puts the last before the first. `CurrentPage` changes at the call; one offset eases (Back, Out) over TweenTime. PageEnter new, PageLeave old, PageEnter for pages the overshoot brings in, Stopped, PageLeave for those | The same. The wheel, touch and gamepad do not turn pages here, and the layout says so |
+| UITableLayout | Each child a row (a column with ColumnMajor), its children cells, each taking its column's widest and its row's tallest; rows as wide as the table; FillEmptySpace grows them in proportion to size | The same |
+| `GetUserThumbnailAsync` | `rbxthumb://type=AvatarHeadShot&id=<id>&w=150&h=150`, true, at once; AvatarBust stays, AvatarThumbnail is `Avatar`; strings accepted; any id, a negative one too; "Argument 3 missing or nil" | The same |
+| `tostring(UDim2)` | `{0, 150}, {0, 130}` | Now the same; it had been `0, 150, 0, 130`, held in place by four tests |
+
+### Fonts, by how much
+
+Text is measured in the nearest installed font. `TextBounds` of "The quick brown fox jumps
+0123", Studio against the window:
+
+| Font | 14 | 24 | 40 |
+|---|---|---|---|
+| SourceSans (Segoe UI here) | 160 / 151 | 266 / 259 | 437 / 432 |
+| Gotham (Segoe UI here) | 196 / 151 | 328 / 259 | 537 / 432 |
+| GothamBold | 207 / 162 | 344 / 278 | 565 / 463 |
+| Arial | 188 / 176 | 313 / 301 | 513 / 501 |
+| Code | 215 / 198 | 358 / 339 | 586 / 564 |
+| Roboto (Segoe UI here) | 185 / 151 | 309 / 259 | 506 / 432 |
+| Merriweather | 189 / 178 | 316 / 305 | 517 / 508 |
+
+So Arial, Code and Merriweather are within 2 to 8%, SourceSans within 6%, and Gotham, its bold
+and Roboto 15 to 23% narrow, which moves wrapping. Heights agree. Wrapped text had a real
+difference besides: its width was the width it wrapped to, where Studio reports the widest
+line without the space it broke at (134 in a 150-pixel label); that is fixed. Studio measures a
+font as a fallback until it loads, so a probe there must wait (the first 14-pixel rows all read
+160).
+
+## The wheel on a ScrollingFrame, measured
+
+Measured in a Studio playtest (0.751), with the wheel and the pointer driven by the Studio
+MCP, on a 300-pixel `ScrollingFrame` holding a 200 by 150 one at its corner:
+
+| What | A real client |
+|---|---|
+| One notch | 100 pixels, in a 150- and a 300-pixel frame alike |
+| Its animation | About 0.23 s, about 35 `CanvasPosition` changes; the emulator fits a cubic ease-out, which is close, not exact |
+| Which frame | The nearest with `ScrollingEnabled` that can still move. At its end, or disabled, the next one out takes it |
+| A plain `Frame` over a scroller | Blocks nothing |
+| The ends | Clamped. No elastic overshoot for the wheel, with `ElasticBehavior` at its default |
+| Axis | Y; X for an X-only frame, and for an XY frame whose canvas is only wider. A horizontal bar left 13 pixels of Y room under a 300-pixel canvas, and the wheel still went sideways |
+| `gameProcessedEvent` | True over an enabled ScrollingFrame, even one that cannot move, with `Active` false. False over a plain frame and over disabled scrollers |
+| `CanvasPosition` | Not yet changed when `UserInputService.InputChanged` runs |
+
+The emulator does all of that. **What did not settle is which GUI objects get their own
+`InputChanged` for the wheel.** Over nine notches the frame that scrolled heard it in four and
+not in two, and those two were the session's first notches; disabled scrollers heard nothing,
+and neither did a plain frame lying on top of a scroller. Hover state is the likely variable,
+which would explain the first two, and the MCP's pointer is not a reliable way to control it. The emulator keeps its
+existing rule, every object the input reaches. Nested frames, `ScrollingEnabled` and the axis
+are covered by `PointerTests.TheWheelScrollsTheNearestScrollingFrameThatCanMove`.
+
+Not measured: a notch during an animation (the emulator adds it to where the first was going),
+`ElasticBehavior.Always`, and whether a script setting `CanvasPosition` mid-scroll stops the
+animation (the emulator stops it).
 
 ## Undefined globals are reported by name
 
@@ -66,7 +441,7 @@ exists to read, it said nothing at all.
 So the emulator writes a note the first time a run reads a global it does not define:
 
 ```
-[emulator] script read the global 'syn', which this emulator does not define
+[emulator] script read the global 'syn' at Script:12, which this emulator does not define
 ```
 
 It is a **note, not an error**, because an undefined global is not one — feature detection
@@ -75,9 +450,44 @@ read still answers `nil`; nothing about the script's behaviour changes. Each nam
 reported once per run, and again on the next run, because the point is to diagnose the run
 in front of you.
 
+**The place is part of the note.** The name alone was not enough the first time a script
+reached for a global nobody recognised: `scratch`, read once from a 731 KB obfuscated
+bootstrapper, named nothing a reader could act on and sent the investigation off twice over -
+first guessing what the global was for, then defining it to find out, which made it truthy,
+changed which branch the script took and broke a run that had been fine. The source and line
+come from `lh_getinfo`, which reads the call info natively and runs none of the script's code,
+so it cannot raise - the requirement for anything reached from that `__index` (landmine 13).
+Where no Luau frame is on the stack, because the read came from inside another host function,
+the note says the name alone rather than naming the wrong place.
+
 The mechanism is the shared environment table's `__index`, which is a host function rather
-than the globals table itself. That is the one place this deviates from a real executor's
-environment, and `getrawmetatable(getgenv()).__index` is a function here for that reason.
+than the globals table itself, and `getrawmetatable(getgenv()).__index` is a function here
+for that reason.
+
+The table also carries a `__newindex`, which rawsets and reports the write to the
+[Environment Log](api.md#the-environment-log). It leaves the write itself exactly as it
+was — Lua only consults `__newindex` when the key is absent, so an existing global is
+assigned without it — but it is a second place where this metatable differs from a real
+executor's, where both metafields are absent. A script that inspects
+`getrawmetatable(getgenv())` sees both.
+
+## A run that ends quietly says how much it waited
+
+A script can run for minutes, print nothing, request nothing, build nothing and raise
+nothing, and then end only because Stop was pressed. Two very different things look like
+that: a poll loop turning over on a condition that never comes true, and a run parked
+somewhere that never reaches a wait at all. Nothing in the console separated them.
+
+So a stopped or timed-out run reports a count beside its duration:
+
+```
+[warn] script stopped after 53,785 ms and 2,100 waits
+[warn] script stopped after 53,785 ms and no waits
+```
+
+It counts every time the run let time pass - `task.wait`, and a block on a signal. A
+completed run does not report it, because a run that finished on its own is not the case
+anyone is trying to read.
 
 ## Documented constraints
 
@@ -111,13 +521,15 @@ could have been handed.
   does nothing indexing does not, answering for every property rather than only callbacks.
 - **`replicatesignal` refuses**, because there is no server for a replicated signal to
   reach and nothing to answer it. Firing the connections locally is `firesignal`.
-- **`getcustomasset` refuses**, because it needs a Roblox content directory to copy the
-  file into and a renderer to consume the id. A well-formed content id would be the worst
-  answer available: assigning it to `SoundId` would succeed and `Play()` would silently do
-  nothing.
-- **The script APIs other than `getscripts` and `getloadedmodules` refuse rather than
-  answer**, because nothing here runs a Roblox script or holds its bytecode. Each names
-  that reason at the call.
+- **`getcustomasset` returns a content id that only images use.** A real executor copies the
+  file into Roblox's content folder; this one keeps a copy of the bytes in memory and the image
+  loader answers `rbxasset://customassets/...` from it, so an ImageLabel shows it. Nothing here
+  plays sound or draws meshes, so a `SoundId` set to one stays as inert as any other.
+- **The script APIs other than `getscripts`, `getloadedmodules` and `getscriptfromthread`
+  refuse rather than answer**, because nothing here runs a Roblox script or holds its
+  bytecode. Each names that reason at the call. `getscriptfromthread` is not among them: nil
+  is not a stub there but the right answer, since sUNC specifies nil for a thread belonging
+  to the executor and every thread here is one.
 - **`require` with an asset id or a path string refuses.** An asset id asks Roblox to
   download and insert a model, and nothing here delivers assets; the path string form
   resolves through Luau's require-by-string rules, and this emulator has neither a script
@@ -125,11 +537,24 @@ could have been handed.
   itself is [fully supported](api.md#require).
 - **Thread identity is recorded, not enforced** — see [Reflection](api.md#reflection). The rest
   of the reflection group is implemented against Roblox's real database.
+- **GUIs take the keyboard only into a focused text box**, and a double click does not select a
+  word (see the table above for why it is not settled). UIDragDetector's Scriptable style moves
+  nothing, because the functions `SetDragStyleFunction` takes are not run, and UIPageLayout does
+  not turn for the wheel, touch or a gamepad. `UIListLayout.HorizontalPadding` and
+  `VerticalPadding` are not used. ViewportFrame and VideoFrame are labelled boxes: nothing here
+  draws 3D or video. Without an Open Cloud key images are Roblox's thumbnails. Text is measured in the nearest installed font, so its width is not quite
+  Roblox's. [GUI layout](api.md#gui-layout) and [Viewport](api.md#viewport) list what
+  is worked out, what is drawn and what is not.
 - **Most services are objects without members.** Every service Roblox defines resolves,
   with the right class, ancestry and parent, but only some have
-  members wired on. The rest raise an error saying they are not
-  implemented. [Roblox object model](api.md#roblox-object-model)
-  lists the ones that work.
+  members wired on. On the rest, a member Roblox's API dump lists raises an error saying
+  it is not implemented, and a name it does not list is the typo error.
+  [Roblox object model](api.md#roblox-object-model) lists the ones that work.
+- **A real member that is not built says so**, on every class, from the API dump. Three
+  things about that are unmeasured: the callback error's wording is Roblox's from memory,
+  not from a client; reading a `NotScriptable` member is assumed to be the typo error, as
+  `setscriptable`'s comment records; and a real client may word "not implemented" cases as
+  a capability error instead, where a member needs an identity a script lacks.
 - **Most of `MarketplaceService` and `TeleportService` refuse, each for its own reason.**
   A purchase prompt has no UI, no session and no Robux to charge; an ownership query needs
   the user's own credentials, which Roblox's inventory API requires (it answers HTTP 403 to
@@ -145,9 +570,9 @@ could have been handed.
   resolves as a function, because in Roblox it is one; the call is what cannot happen.
   `OnServerEvent` and `OnClientEvent` are still accepted connections, like every other
   signal nothing raises.
-- **`Drawing.new` refuses**, because the library needs a renderer over a Roblox viewport
-  and this never attaches to Roblox, so there is nothing to draw over. WPF is a renderer,
-  so it is buildable; the objection is the viewport, not the drawing. A bad type string is
+- **`Drawing.new` refuses**, because the library draws over a Roblox viewport
+  and this never attaches to Roblox, so there is nothing to draw over. The Viewport tab
+  could carry it; the objection is what it would be over, not the drawing. A bad type string is
   still reported as a bad type string, before the refusal, because that is the script's bug
   either way. `getrenderproperty` and `setrenderproperty` refuse with it, since no Drawing
   object can exist to pass them. `isrenderobj` and `cleardrawcache` *answer* instead: with

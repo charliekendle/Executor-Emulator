@@ -191,6 +191,21 @@ public sealed class StoreTests : IDisposable
         Assert.Equal("A Place", restoredIdentity.PlaceName);
     }
 
+    /// <summary>A launch that changes no setting must not come back as another machine.</summary>
+    [Fact]
+    public void TheHardwareIdIsKeptFromTheFirstLaunch()
+    {
+        var first = new EmulatorSettings();
+        var second = new EmulatorSettings();
+        Assert.NotEqual(first.Hwid, second.Hwid);
+
+        using EmulatorStore store = NewStore();
+        store.LoadSettings(first, new GameIdentity());
+        store.LoadSettings(second, new GameIdentity());
+
+        Assert.Equal(first.Hwid, second.Hwid);
+    }
+
     [Fact]
     public void TheEmulatorsOwnVersionIsNotSaved()
     {

@@ -271,4 +271,49 @@ public sealed class RequireTests : IClassFixture<EmulatorFixture>
             print(sawLoaded, sawFailed, sawNever)
             """));
     }
+
+    /// <summary>
+    /// <c>debug.loadmodule</c> hands back the closure <c>require</c> would have run,
+    /// without running it and without touching the require cache.
+    /// </summary>
+    /// <remarks>
+    /// Four things are asserted because each is a decision rather than a consequence: the
+    /// body does not run until the closure is called; <c>script</c> inside it is still the
+    /// module; the module is not recorded as loaded, since nothing of it has run; and
+    /// calling the closure twice runs the body twice, because there is no cache in this
+    /// path at all.
+    /// </remarks>
+    [Fact]
+    public void LoadModuleHandsBackTheClosureWithoutRunningIt()
+    {
+        Assert.Equal("0 2 true false", _fixture.Single("""
+            LoadModuleRunCount = 0
+
+            local module = Instance.new("ModuleScript")
+            module.Name = "LoadedNotRequired"
+            module.Source = "LoadModuleRunCount = LoadModuleRunCount + 1 return script"
+
+            local closure = debug.loadmodule(module)
+            local beforeCall = LoadModuleRunCount
+
+            local first = closure()
+            closure()
+
+            local listed = false
+            for _, m in ipairs(getloadedmodules()) do
+                if m == module then listed = true end
+            end
+
+            print(beforeCall, LoadModuleRunCount, first == module, listed)
+            """));
+    }
+
+    [Fact]
+    public void LoadModuleRefusesWhatIsNotAModuleScript()
+    {
+        Assert.Contains(
+            "expects a ModuleScript", _fixture.Error("""debug.loadmodule(Instance.new("Part"))"""));
+
+        Assert.Contains("expects a ModuleScript", _fixture.Error("debug.loadmodule(42)"));
+    }
 }

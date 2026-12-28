@@ -11,14 +11,6 @@ namespace Emulator.Tests;
 public sealed class DrawingTests(EmulatorFixture fixture) : IClassFixture<EmulatorFixture>
 {
     [Fact]
-    public void DrawingExistsSoIndexingItIsNotAnIndexOfNil()
-    {
-        Assert.Equal("table function", fixture.Single("""
-            print(type(Drawing), type(Drawing.new))
-            """));
-    }
-
-    [Fact]
     public void DrawingNewRefusesAndNamesTheReason()
     {
         string error = fixture.Error("""local c = Drawing.new("Circle")""");
@@ -43,20 +35,16 @@ public sealed class DrawingTests(EmulatorFixture fixture) : IClassFixture<Emulat
         Assert.DoesNotContain("renderer", error);
     }
 
-    [Theory]
-    [InlineData("Line")]
-    [InlineData("Text")]
-    [InlineData("Image")]
-    [InlineData("Circle")]
-    [InlineData("Square")]
-    [InlineData("Quad")]
-    [InlineData("Triangle")]
-    public void EveryDocumentedTypeReachesTheUnsupportedRefusal(string kind)
+    [Fact]
+    public void EveryDocumentedTypeReachesTheUnsupportedRefusal()
     {
-        string error = fixture.Error($"""local c = Drawing.new("{kind}")""");
+        foreach (string kind in new[] { "Line", "Text", "Image", "Circle", "Square", "Quad", "Triangle" })
+        {
+            string error = fixture.Error($"""local c = Drawing.new("{kind}")""");
 
-        Assert.Contains("renderer", error);
-        Assert.DoesNotContain("not a Drawing type", error);
+            Assert.Contains("renderer", error);
+            Assert.DoesNotContain("not a Drawing type", error);
+        }
     }
 
     [Fact]

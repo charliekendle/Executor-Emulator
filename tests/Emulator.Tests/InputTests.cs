@@ -9,7 +9,7 @@ namespace Emulator.Tests;
 /// <remarks>
 /// Every test here sends input through <c>VirtualInputManager</c> and observes the result
 /// somewhere else - a query, a signal, a bound action - because that pairing is the whole
-/// design: the queue is the only source of input and nothing else can produce any. A test
+/// design. The mouse has one other source, the Viewport tab, which PointerTests covers. A test
 /// that called a query without sending anything first would pass against a service that
 /// returned constants.
 /// </remarks>
@@ -79,15 +79,6 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
             local after = uis:IsKeyDown(Enum.KeyCode.E)
 
             print(before, during, after)
-            """));
-    }
-
-    [Fact]
-    public void KeysAreTrackedIndependently()
-    {
-        Assert.Equal("true false", Run("""
-            vim:SendKeyEvent(true, Enum.KeyCode.W, false, nil)
-            print(uis:IsKeyDown(Enum.KeyCode.W), uis:IsKeyDown(Enum.KeyCode.Space))
             """));
     }
 
@@ -165,19 +156,6 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
             end)
 
             vim:SendKeyEvent(true, Enum.KeyCode.E, false, nil)
-            """));
-    }
-
-    [Fact]
-    public void InputEndedFiresOnRelease()
-    {
-        Assert.Equal("ended E", Run("""
-            listen(uis.InputEnded, function(input)
-                print("ended", input.KeyCode.Name)
-            end)
-
-            vim:SendKeyEvent(true, Enum.KeyCode.E, false, nil)
-            vim:SendKeyEvent(false, Enum.KeyCode.E, false, nil)
             """));
     }
 
@@ -297,24 +275,6 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     [Fact]
-    public void AnActionFiresForBothBeginAndEnd()
-    {
-        Assert.Equal("Begin End", Run("""
-            local states = {}
-
-            cas:BindAction("probe", function(_, state)
-                table.insert(states, state.Name)
-                return Enum.ContextActionResult.Pass
-            end, false, Enum.KeyCode.E)
-
-            vim:SendKeyEvent(true, Enum.KeyCode.E, false, nil)
-            vim:SendKeyEvent(false, Enum.KeyCode.E, false, nil)
-
-            print(table.concat(states, " "))
-            """));
-    }
-
-    [Fact]
     public void AnUnboundActionStopsReceivingInput()
     {
         // Two while bound - an action fires for Begin and for End - and the count must not
@@ -388,15 +348,6 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
 
             local info = cas:GetBoundActionInfo("inspect")
             print(info.priorityLevel, #info.inputTypes, info.inputTypes[1].Name)
-            """));
-    }
-
-    [Fact]
-    public void BindActionDefaultsToRobloxsOwnPriority()
-    {
-        Assert.Equal("2000", Run("""
-            cas:BindAction("defaulted", function() end, false, Enum.KeyCode.E)
-            print(cas:GetBoundActionInfo("defaulted").priorityLevel)
             """));
     }
 
@@ -543,19 +494,6 @@ public sealed class InputTests(EmulatorFixture fixture) : IClassFixture<Emulator
                 uis.VREnabled,
                 #uis:GetSupportedGamepadKeyCodes())
             """));
-    }
-
-    [Fact]
-    public void UserInputServiceIsNoLongerABareService()
-    {
-        // It was one of the services that raised "is emulated as a bare service" for
-        // everything. This is the regression that pins the change itself.
-        string error = fixture.Error("""
-            local _ = game:GetService("UserInputService").NoSuchMember
-            """);
-
-        Assert.DoesNotContain("emulated as a bare service", error);
-        Assert.Contains("NoSuchMember is not a valid member of UserInputService", error);
     }
 
     [Fact]

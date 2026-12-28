@@ -1,5 +1,6 @@
 using Emulator.Core.Api;
 using Emulator.Core.Http;
+using Emulator.Core.Logging;
 using Emulator.Core.Roblox;
 using Emulator.Luau;
 
@@ -30,6 +31,31 @@ public sealed class ExecutorEnvironment : IDisposable
 
     public GameIdentity Identity { get; }
 
+    /// <summary>
+    /// What a script asked of the environment, when <see cref="LogEnvironment"/> is on.
+    /// </summary>
+    public EnvironmentLog Log { get; }
+
+    /// <summary>
+    /// Whether the environment log is recording.
+    /// </summary>
+    /// <remarks>
+    /// Attaching and detaching the tracer, rather than leaving it attached and testing a
+    /// flag, is what keeps the off state free: with nothing attached the dispatcher spends
+    /// one check per call instead of a dictionary lookup and a virtual call.
+    /// </remarks>
+    public bool LogEnvironment
+    {
+        get => _logging;
+        set
+        {
+            _logging = value;
+            Vm.Tracer = value ? Log : null;
+        }
+    }
+
+    private bool _logging;
+
     public ExecutorEnvironment(
         EmulatorSettings settings,
         EmulatorWorkspace workspace,
@@ -48,12 +74,18 @@ public sealed class ExecutorEnvironment : IDisposable
         // nil with 'new'", a line later and at line 1 of a minified chunk - names the
         // member and never the global, which made the common failure on a downloaded
         // script unreadable.
-        Vm.UndefinedGlobalRead = name => console.Info(
-            $"script read the global '{name}', which this emulator does not define");
+        // The place is part of the note, not a nicety: a name with no place is what made
+        // 'scratch' unreadable, and in a minified chunk the name is all there is to go on.
+        Vm.UndefinedGlobalRead = (name, where) => console.Info(
+            where is null
+                ? $"script read the global '{name}', which this emulator does not define"
+                : $"script read the global '{name}' at {where}, which this emulator does not define");
 
         Roblox = new RobloxApi(identity);
         Tasks = new TaskApi();
         Environment = new EnvironmentApi();
+
+        Log = new EnvironmentLog();
 
         _modules.Add(new BaseApi());
         _modules.Add(Tasks);
@@ -74,7 +106,10 @@ public sealed class ExecutorEnvironment : IDisposable
             int baseTop = L.Top;
 
             Vm.HostFunctionsAreExecutorApi = module.IsExecutorApi;
+            Vm.HostFunctionScope = null;
             module.Install(L, Context);
+            Vm.HostFunctionScope = null;
+
 
             // A module that leaves values on the stack would slowly corrupt the next
             // installer's index arithmetic; catch it here rather than debugging it later.
@@ -89,6 +124,13 @@ public sealed class ExecutorEnvironment : IDisposable
         // script runs - the methods on a getconnections object, for instance - so leave
         // the origin there rather than at whichever module happened to be installed last.
         Vm.HostFunctionsAreExecutorApi = true;
+
+        // The bridge exists only once the Roblox module has installed, and the log needs
+        // it to name an instance rather than print its address.
+        Log.UserdataNamer = Roblox.Bridge.DescribeUserdata;
+        Log.RecordDefinedGlobalReads = settings.LogDefinedGlobalReads;
+        Log.RecordReturns = settings.LogReturns;
+        LogEnvironment = settings.LogEnvironment;
     }
 
     /// <summary>
@@ -116,8 +158,70 @@ public sealed class ExecutorEnvironment : IDisposable
             // and must not run at the start of the next.
             Tasks.Reset();
             Roblox.Bridge.DiscardPendingEvents(Vm.Main);
+
+            if (Vm.Limit != RunLimit.None)
+                Roblox.DiscardPointerInput();
+
             Vm.ResetControl();
+
+            // The clock may have held back the last change the script made.
+            if (Roblox.SceneWanted)
+                CaptureScene();
         }
+    }
+
+    /// <summary>
+    /// Runs the handlers for what the mouse has done since the last frame, and whatever they
+    /// schedule. For between runs; during one, its own frames do this.
+    /// </summary>
+    /// <remarks>
+    /// Most scripts that build a GUI have finished long before anybody clicks it. What a
+    /// handler does is held to the same limit as a run, and Stop ends it the same way.
+    /// </remarks>
+    public void HandleInput(TimeSpan timeout)
+    {
+        if (!Roblox.HasPointerInput)
+            return;
+
+        Context.StopRequested = false;
+        Context.ResetFrameClock?.Invoke();
+        Vm.ResetControl(newRun: false);
+
+        if (timeout > TimeSpan.Zero)
+            Vm.SetTimeout(timeout);
+
+        try
+        {
+            PumpPendingWork();
+        }
+        finally
+        {
+            RunLimit limit = Vm.Limit;
+            Tasks.Reset();
+            Roblox.Bridge.DiscardPendingEvents(Vm.Main);
+
+            if (limit != RunLimit.None)
+            {
+                Roblox.DiscardPointerInput();
+                Context.Console.Warning($"input handlers: {LuauVm.DescribeLimit(limit)}");
+            }
+
+            Vm.ResetControl(newRun: false);
+
+            if (Roblox.SceneWanted && Roblox.SceneIsStale)
+                CaptureScene();
+        }
+    }
+
+    /// <summary>What is on the emulated screen now. For between runs.</summary>
+    public GuiScene CaptureScene()
+    {
+        GuiScene scene = Roblox.BuildScene(Vm.Main);
+
+        // Laying out can queue Changed, which with no run in progress would be delivered at
+        // the start of the next one.
+        Roblox.Bridge.DiscardPendingEvents(Vm.Main);
+        return scene;
     }
 
     /// <summary>How long to sleep when all that is left is waiting for the clock.</summary>
@@ -169,6 +273,7 @@ public sealed class ExecutorEnvironment : IDisposable
     {
         Context.StopRequested = false;
         Tasks.Reset();
+        Tasks.BeginRun();
         Context.ResetFrameClock?.Invoke();
         Vm.ResetControl();
     }

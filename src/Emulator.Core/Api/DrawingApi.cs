@@ -36,7 +36,10 @@ public sealed class DrawingApi : IApiModule
     {
         L.NewTable();
 
+        context.Vm.HostFunctionScope = "Drawing";
+
         L.SetHostFunction(-1, "new", lua =>
+
         {
             // The type string is read first so an invalid one is still reported as
             // invalid: a script passing "Sqaure" should learn that before it learns the
@@ -49,6 +52,8 @@ public sealed class DrawingApi : IApiModule
             context.NoteApproximated("Drawing.new", $"not supported: {Reason}");
             return lua.RaiseError($"Drawing.new is not supported by this emulator: {Reason}");
         });
+
+        context.Vm.HostFunctionScope = null;
 
         L.SetGlobal("Drawing");
 

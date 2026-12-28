@@ -65,6 +65,81 @@ public sealed partial class RobloxApi
     private void InstallRequire(Lua L)
     {
         L.SetGlobalHostFunction("require", Require);
+
+        // debug.loadmodule is Roblox's, not the executor's, and it is the same compilation
+        // step as require, so it lives here rather than in DebugApi. The debug table is
+        // already installed by the time this module runs - it is the last one - so this
+        // extends it in place.
+        if (L.GetGlobal("debug") == LuaType.Table)
+            L.SetHostFunction(L.AbsIndex(-1), "loadmodule", LoadModuleClosure);
+
+        L.Pop();
+    }
+
+    /// <summary>
+    /// <c>debug.loadmodule(module)</c>: the closure <c>require</c> would run, uncalled.
+    /// </summary>
+    /// <remarks>
+    /// Undocumented by Roblox. The behaviour implemented is the one the developers who
+    /// tried it reported - it hands back "the ModuleScript's executable closure that is
+    /// ran on require" - and the rest is decided here.
+    ///
+    /// Three decisions worth not reversing. It does not touch the require cache in either
+    /// direction: a module already required still compiles afresh, and a module loaded
+    /// this way is not recorded as loaded, because the caller has been given the closure
+    /// rather than the module's value and nothing has run. It is behind the same
+    /// loadstring gate as <c>require</c>, for the reason recorded on this class - handing
+    /// back a closure over downloaded Source and letting the caller call it is the same
+    /// act with one step moved. And a failure to compile raises rather than answering nil,
+    /// even though the reported signature allows nil, because a syntax error in the
+    /// module's own Source is not the same event as "there is no closure for this".
+    /// </remarks>
+    private int LoadModuleClosure(Lua L)
+    {
+        RobloxInstance? module = _bridge.ToInstance(L, 1);
+
+        if (module is null)
+            return L.RaiseError($"debug.loadmodule expects a ModuleScript, got {L.TypeName(1)}");
+
+        if (!RobloxClassHierarchy.IsA(module.ClassName, "ModuleScript"))
+        {
+            return L.RaiseError(
+                $"debug.loadmodule expects a ModuleScript, got a {module.ClassName}");
+        }
+
+        if (!_context.Settings.AllowLoadstring)
+        {
+            _context.Console.Security($"debug.loadmodule was refused: {module.GetFullName()}");
+
+            return L.RaiseError(
+                "debug.loadmodule is disabled. It compiles a ModuleScript's Source and hands back the " +
+                "closure, which is the step loadstring is gated on with the call left to the caller, " +
+                "so it is off until you turn loadstring on in Settings.");
+        }
+
+        object? source = module.Properties.GetValueOrDefault("Source");
+
+        if (source is not null and not string)
+        {
+            return L.RaiseError(
+                $"{module.GetFullName()}.Source holds a {source.GetType().Name}, not a string, " +
+                "so there is nothing to compile");
+        }
+
+        string code = (string?)source ?? "";
+
+        _context.Console.Security($"debug.loadmodule: {module.GetFullName()} ({code.Length} bytes)");
+
+        if (!_context.Vm.TryLoad(
+                L, code, module.GetFullName(), out string compileError, registerChunk: false))
+        {
+            return L.RaiseError(compileError);
+        }
+
+        PushModuleEnvironment(L, module);
+        L.SetFEnv(-2);
+
+        return 1;
     }
 
     private int Require(Lua L)

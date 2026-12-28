@@ -12,34 +12,32 @@ namespace Emulator.Tests;
 /// </remarks>
 public sealed class DatatypeTests(EmulatorFixture fixture) : IClassFixture<EmulatorFixture>
 {
-    [Theory]
-    [InlineData("RaycastParams", "RaycastParams.new()")]
-    [InlineData("OverlapParams", "OverlapParams.new()")]
-    [InlineData("CatalogSearchParams", "CatalogSearchParams.new()")]
-    [InlineData("FloatCurveKey", "FloatCurveKey.new(0, 1)")]
-    [InlineData("RotationCurveKey", "RotationCurveKey.new(0, CFrame.new())")]
-    [InlineData("ValueCurveKey", "ValueCurveKey.new(0, 'x')")]
-    [InlineData("SharedTable", "SharedTable.new()")]
-    [InlineData("InstanceHandle", "InstanceHandle.new(nil)")]
-    [InlineData("SecurityCapabilities", "SecurityCapabilities.new()")]
-    [InlineData("Content", "Content.none")]
-    [InlineData("PathWaypoint", "PathWaypoint.new()")]
-    [InlineData("DockWidgetPluginGuiInfo", "DockWidgetPluginGuiInfo.new()")]
-    [InlineData("Vector2int16", "Vector2int16.new()")]
-    [InlineData("Region3int16", "Region3int16.new()")]
-    [InlineData("DateTime", "DateTime.now()")]
-    public void TypeofNamesItAndTheReadIsNotReported(string name, string expression)
-    {
-        Assert.Equal(name, fixture.Single($"print(typeof({expression}))"));
-        Assert.DoesNotContain(fixture.Diagnostics, e => e.Text.Contains("does not define"));
-    }
-
     [Fact]
-    public void TheConstructorsAreNotTheExecutorsOwn()
+    public void TypeofNamesEachOneAndTheReadIsNotReported()
     {
-        Assert.Equal("false false false", fixture.Single("""
-            print(isexecutorclosure(RaycastParams.new), isexecutorclosure(DateTime.now), isexecutorclosure(SharedTable.new))
-            """));
+        (string Name, string Expression)[] datatypes =
+        [
+            ("RaycastParams", "RaycastParams.new()"),
+            ("OverlapParams", "OverlapParams.new()"),
+            ("CatalogSearchParams", "CatalogSearchParams.new()"),
+            ("FloatCurveKey", "FloatCurveKey.new(0, 1)"),
+            ("RotationCurveKey", "RotationCurveKey.new(0, CFrame.new())"),
+            ("ValueCurveKey", "ValueCurveKey.new(0, 'x')"),
+            ("SharedTable", "SharedTable.new()"),
+            ("InstanceHandle", "InstanceHandle.new(nil)"),
+            ("SecurityCapabilities", "SecurityCapabilities.new()"),
+            ("Content", "Content.none"),
+            ("PathWaypoint", "PathWaypoint.new()"),
+            ("DockWidgetPluginGuiInfo", "DockWidgetPluginGuiInfo.new()"),
+            ("Vector2int16", "Vector2int16.new()"),
+            ("Region3int16", "Region3int16.new()"),
+            ("DateTime", "DateTime.now()"),
+            ("Path2DControlPoint", "Path2DControlPoint.new()"),
+        ];
+
+        Assert.Equal(datatypes.Select(type => type.Name), fixture.Output(
+            string.Join('\n', datatypes.Select(type => $"print(typeof({type.Expression}))"))));
+        Assert.DoesNotContain(fixture.Diagnostics, e => e.Text.Contains("does not define"));
     }
 
     // ------------------------------------------------------------ query params

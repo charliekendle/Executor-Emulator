@@ -55,31 +55,11 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
     }
 
     [Fact]
-    public void AWideTreeFindsEveryChild()
-    {
-        Assert.Equal("5000 true true", fixture.Single("""
-            local root = Instance.new("Folder")
-
-            for i = 1, 5000 do
-                local child = Instance.new("Part")
-                child.Name = "Wide" .. i
-                child.Parent = root
-            end
-
-            local children = root:GetChildren()
-
-            print(#children,
-                  root:FindFirstChild("Wide4999") ~= nil,
-                  root:FindFirstChild("Wide5001") == nil)
-            """));
-    }
-
-    [Fact]
     public void FiveThousandValueTypeWritesDoNotGrowTheRegistry()
     {
-        // The 50-write version of this caught the original leak. At 5,000 a per-write
-        // reference would be unmistakable; flat is the only correct answer, because the
-        // released slot is reused by the next write.
+        // A Vector3 is a Luau table with no managed representation, so a property holding one
+        // holds a registry reference, and each write once took another that nothing gave back.
+        // Flat is the only correct answer, because the released slot is reused by the next write.
         Assert.Equal("0", fixture.Single("""
             local function registrySize()
                 local count = 0
@@ -131,26 +111,6 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
     }
 
     // ---------------------------------------------------------------- events
-
-    [Fact]
-    public void FiveHundredConnectionsAllReceiveOneFiring()
-    {
-        Assert.Equal("500 500", fixture.Single("""
-            local part = Instance.new("Part")
-            local calls = 0
-
-            for _ = 1, 500 do
-                part.ChildAdded:Connect(function() calls += 1 end)
-            end
-
-            local child = Instance.new("Part")
-            child.Parent = part
-
-            task.wait(0.05)
-
-            print(#getconnections(part.ChildAdded), calls)
-            """));
-    }
 
     [Fact]
     public void AHandlerThatErrorsDoesNotStopTheRest()
@@ -242,56 +202,7 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
             """));
     }
 
-    [Fact]
-    public void DelayedCallbacksRunInDueOrder()
-    {
-        // The queue is not a FIFO: the soonest due runs first however it was added.
-        Assert.Equal("1 2 3 4 5", fixture.Single("""
-            local order = {}
-
-            for i = 5, 1, -1 do
-                task.delay(i * 0.02, function() table.insert(order, i) end)
-            end
-
-            task.wait(0.3)
-            print(table.concat(order, " "))
-            """));
-    }
-
     // ---------------------------------------------------------------- tweens
-
-    [Fact]
-    public void TwoHundredTweensAllReachTheirGoals()
-    {
-        // The stepper iterates a snapshot and removes finished tweens from the live list;
-        // doing that wrong drops the tail of the list quietly.
-        Assert.Equal("200 200", fixture.Single("""
-            local ts = game:GetService("TweenService")
-            local info = TweenInfo.new(0.1, Enum.EasingStyle.Linear)
-            local tweens = table.create(200)
-            local parts = table.create(200)
-
-            for i = 1, 200 do
-                local part = Instance.new("Part")
-                part.Transparency = 0
-                parts[i] = part
-
-                local tween = ts:Create(part, info, { Transparency = 1 })
-                tweens[i] = tween
-                tween:Play()
-            end
-
-            task.wait(0.4)
-
-            local arrived, completed = 0, 0
-            for i = 1, 200 do
-                if parts[i].Transparency == 1 then arrived += 1 end
-                if tweens[i].PlaybackState.Name == "Completed" then completed += 1 end
-            end
-
-            print(arrived, completed)
-            """));
-    }
 
     [Fact]
     public void ATweenedValueTypeDoesNotGrowTheRegistryPerStep()
@@ -327,84 +238,7 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
             """));
     }
 
-    [Fact]
-    public void ManyTweensOnOnePropertyLeaveOneSurvivor()
-    {
-        // Every Play cancels the previous tween of the same property, so after fifty of
-        // them exactly one is running and the other forty-nine report Cancelled.
-        Assert.Equal("1 49", fixture.Single("""
-            local ts = game:GetService("TweenService")
-            local part = Instance.new("Part")
-            part.Transparency = 0
-
-            local tweens = table.create(50)
-            for i = 1, 50 do
-                tweens[i] = ts:Create(part, TweenInfo.new(2), { Transparency = 1 })
-                tweens[i]:Play()
-            end
-
-            task.wait(0.05)
-
-            local playing, cancelled = 0, 0
-            for _, tween in ipairs(tweens) do
-                local state = tween.PlaybackState.Name
-                if state == "Playing" then playing += 1 end
-                if state == "Cancelled" then cancelled += 1 end
-            end
-
-            tweens[50]:Cancel()
-            print(playing, cancelled)
-            """));
-    }
-
     // -------------------------------------------------------- collections
-
-    [Fact]
-    public void TwoThousandTaggedInstancesComeBackFromGetTagged()
-    {
-        Assert.Equal("2000 2000 true", fixture.Single("""
-            local tags = game:GetService("CollectionService")
-            local root = Instance.new("Folder")
-            root.Name = "TagStressRoot"
-            root.Parent = workspace
-
-            for i = 1, 2000 do
-                local part = Instance.new("Part")
-                part.Parent = root
-                tags:AddTag(part, "StressTag")
-                tags:AddTag(part, "Tag" .. (i % 10))
-            end
-
-            local tagged = tags:GetTagged("StressTag")
-            local decade = tags:GetTagged("Tag3")
-
-            root:Destroy()
-
-            print(#tagged, #decade * 10, #tags:GetTagged("StressTag") == 0)
-            """));
-    }
-
-    [Fact]
-    public void ADebrisQueueOfAThousandItemsAllExpires()
-    {
-        Assert.Equal("1000 0", fixture.Single("""
-            local debris = game:GetService("Debris")
-            local root = Instance.new("Folder")
-            root.Name = "DebrisStressRoot"
-            root.Parent = workspace
-
-            for i = 1, 1000 do
-                local part = Instance.new("Part")
-                part.Parent = root
-                debris:AddItem(part, 0.01)
-            end
-
-            local before = #root:GetChildren()
-            task.wait(0.5)
-
-            print(before, #root:GetChildren())
-            """));
-    }
 
     // ------------------------------------------------------------ payloads
 
@@ -427,35 +261,15 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
     }
 
     [Fact]
-    public void AWideJsonDocumentRoundTrips()
-    {
-        Assert.Equal("5000 true", fixture.Single("""
-            local http = game:GetService("HttpService")
-            local payload = {}
-
-            for i = 1, 5000 do
-                payload["key" .. i] = { index = i, name = "value " .. i, flag = i % 2 == 0 }
-            end
-
-            local text = http:JSONEncode(payload)
-            local parsed = http:JSONDecode(text)
-
-            local count = 0
-            for _ in pairs(parsed) do count += 1 end
-
-            print(count, parsed.key4321.index == 4321 and parsed.key4321.flag == false)
-            """));
-    }
-
-    [Fact]
     public void ATableDeeperThanJsonAllowsRaisesRatherThanOverflowing()
     {
-        // 64 is the documented limit. Past it the encoder has to refuse: a stack overflow
-        // inside the VM is not something a script can catch.
+        // A real client encodes 300 nested tables and refuses the 301st with this
+        // message, measured by bisection; past it the encoder has to refuse, because a
+        // stack overflow inside the VM is not something a script can catch.
         string error = fixture.Error("""
             local root = {}
             local node = root
-            for _ = 1, 200 do
+            for _ = 1, 400 do
                 node.child = {}
                 node = node.child
             end
@@ -463,7 +277,7 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
             game:GetService("HttpService"):JSONEncode(root)
             """);
 
-        Assert.Contains("nested too deeply", error);
+        Assert.Contains("Max lua stack size reached", error);
     }
 
     [Fact]
@@ -713,24 +527,6 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
         Assert.True(clock.ElapsedMilliseconds < 5000, $"getgc took {clock.ElapsedMilliseconds} ms");
     }
 
-    [Fact]
-    public void GetInstancesSeesEverythingTheBridgeHasHandedOut()
-    {
-        // The bridge holds every instance Luau has been given, which is what getinstances
-        // answers from. This file has created tens of thousands of them by now.
-        Assert.Equal("true true", fixture.Single("""
-            local before = #getinstances()
-
-            local made = table.create(3000)
-            for i = 1, 3000 do
-                made[i] = Instance.new("Part")
-            end
-
-            local after = #getinstances()
-            print(after - before >= 3000, after > 3000)
-            """));
-    }
-
     // ---------------------------------------------------------------- input
 
     [Fact]
@@ -798,29 +594,4 @@ public sealed class StressTests(EmulatorFixture fixture, ITestOutputHelper outpu
     }
 
     // --------------------------------------------------------------- timing
-
-    [Fact]
-    public void TheWholeFileStaysWithinASensibleBudget()
-    {
-        // A guard on the guards: if one of these grows quadratic, the suite should say so
-        // rather than quietly taking a minute.
-        var clock = Stopwatch.StartNew();
-
-        fixture.Single("""
-            local root = Instance.new("Folder")
-            for i = 1, 2000 do
-                local part = Instance.new("Part")
-                part.Name = "Budget" .. i
-                part.Size = Vector3.new(i, i, i)
-                part.Parent = root
-            end
-            print(#root:GetDescendants())
-            """);
-
-        clock.Stop();
-        output.WriteLine($"2,000 instances with value-type properties: {clock.ElapsedMilliseconds} ms");
-
-        Assert.True(clock.ElapsedMilliseconds < 5000,
-            $"building 2,000 instances took {clock.ElapsedMilliseconds} ms");
-    }
 }

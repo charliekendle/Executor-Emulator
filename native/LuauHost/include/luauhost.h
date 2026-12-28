@@ -125,6 +125,8 @@ LH_API int32_t LH_CALL lh_proto_pushactive(lua_State* L, int32_t idx, int32_t n)
 // The prototype's upvalue count, which is what bounds lh_getupvalue. Distinct from
 // lh_nupvalues, which reports the closure's own count and can have been shrunk by a hook.
 LH_API int32_t LH_CALL lh_proto_nups(lua_State* L, int32_t idx);
+// The innermost Lua closure at or above `level`, as an opaque identity, pushing nothing.
+LH_API const void* LH_CALL lh_enclosingluaclosure(lua_State* L, int32_t level);
 
 // Stack slots of a call frame. Level 0 is the running function, so inside a host
 // function it is always that host function's own C closure.
@@ -257,6 +259,10 @@ LH_API void* LH_CALL lh_newuserdatatagged(lua_State* L, size_t sz, int32_t tag);
 // attach a metatable: lh_setuserdatametatable REGISTERS a tag's metatable (popping a
 // table), it does not apply one to a value.
 LH_API void* LH_CALL lh_newuserdatataggedwithmetatable(lua_State* L, size_t sz, int32_t tag);
+// Pushes a zero-filled buffer of `sz` bytes and returns its storage.
+LH_API void* LH_CALL lh_newbuffer(lua_State* L, size_t sz);
+// A buffer's storage and length, or NULL for any other type - safe on anything.
+LH_API void* LH_CALL lh_tobuffer(lua_State* L, int32_t idx, size_t* len);
 LH_API void LH_CALL lh_concat(lua_State* L, int32_t n);
 
 // -------------------------------------------------------------------- tables
@@ -302,3 +308,8 @@ LH_API const char* LH_CALL lh_debugtrace(lua_State* L);
 LH_API int32_t LH_CALL lh_stackdepth(lua_State* L);
 // Fills caller-supplied buffers; returns 1 on success. `what` follows lua_getinfo.
 LH_API int32_t LH_CALL lh_getinfo(lua_State* L, int32_t level, const char* what, char* source, int32_t sourceLen, char* name, int32_t nameLen, int32_t* currentline);
+// Everything lua_Debug carries, for debug.getinfo. A negative level is a stack index
+// holding a function, as lua_getinfo defines it. 1 on success.
+LH_API int32_t LH_CALL lh_getinfoex(lua_State* L, int32_t level, char* source, int32_t sourceLen, char* shortSrc,
+    int32_t shortSrcLen, char* name, int32_t nameLen, char* what, int32_t whatLen, int32_t* currentline, int32_t* nupvals,
+    int32_t* nparams, int32_t* isvararg);

@@ -661,6 +661,16 @@ LH_API void* LH_CALL lh_newuserdatataggedwithmetatable(lua_State* L, size_t sz, 
     return lua_newuserdatataggedwithmetatable(L, sz, tag);
 }
 
+LH_API void* LH_CALL lh_newbuffer(lua_State* L, size_t sz)
+{
+    return lua_newbuffer(L, sz);
+}
+
+LH_API void* LH_CALL lh_tobuffer(lua_State* L, int32_t idx, size_t* len)
+{
+    return lua_tobuffer(L, idx, len);
+}
+
 LH_API void LH_CALL lh_clonefunction(lua_State* L, int32_t idx)
 {
     lua_clonefunction(L, idx);
@@ -929,6 +939,44 @@ LH_API int32_t LH_CALL lh_getinfo(
 
     if (currentline)
         *currentline = ar.currentline;
+
+    return 1;
+}
+
+/// Everything lua_Debug carries, in one call, for debug.getinfo. The managed side wants
+/// nine fields and lh_getinfo returns three; asking for them one letter at a time would
+/// walk the call stack once per field.
+///
+/// `source` and `what` are the VM's own: "=[C]" and "C" for a C closure, the chunk's
+/// source and "Lua" otherwise. A C closure reaches here deliberately - UNC's getinfo
+/// describes one, unlike the rest of the debug library, which refuses it for want of a
+/// prototype.
+LH_API int32_t LH_CALL lh_getinfoex(lua_State* L, int32_t level, char* source, int32_t sourceLen, char* shortSrc,
+    int32_t shortSrcLen, char* name, int32_t nameLen, char* what, int32_t whatLen, int32_t* currentline, int32_t* nupvals,
+    int32_t* nparams, int32_t* isvararg)
+{
+    lua_Debug ar;
+    memset(&ar, 0, sizeof(ar));
+
+    if (!lua_getinfo(L, level, "slnau", &ar))
+        return 0;
+
+    lh_copy_str(source, sourceLen, ar.source);
+    lh_copy_str(shortSrc, shortSrcLen, ar.short_src);
+    lh_copy_str(name, nameLen, ar.name);
+    lh_copy_str(what, whatLen, ar.what);
+
+    if (currentline)
+        *currentline = ar.currentline;
+
+    if (nupvals)
+        *nupvals = ar.nupvals;
+
+    if (nparams)
+        *nparams = ar.nparams;
+
+    if (isvararg)
+        *isvararg = ar.isvararg;
 
     return 1;
 }

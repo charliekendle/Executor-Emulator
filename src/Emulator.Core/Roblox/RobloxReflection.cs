@@ -47,6 +47,17 @@ public sealed record PropertyDescriptor(
     public bool IsHidden => Scriptability is Scriptability.None or Scriptability.Write;
 }
 
+public enum ApiMemberKind
+{
+    Event,
+    Function,
+    Property,
+    Callback,
+}
+
+/// <summary>A member Roblox's API dump declares, with the security level it reads at.</summary>
+public readonly record struct ApiMember(ApiMemberKind Kind, string Security);
+
 /// <summary>One class, as Roblox describes it.</summary>
 public sealed class ClassDescriptor
 {
@@ -170,6 +181,100 @@ public static class RobloxReflection
 
     public static bool IsA(string className, string ancestorName) =>
         Ancestry(className).Any(c => c.Name == ancestorName);
+
+    private const string ApiDumpResourceName = "Emulator.Core.Roblox.RobloxApiDump.json.gz";
+
+    private static readonly Lazy<IReadOnlyDictionary<string, IReadOnlyDictionary<string, ApiMember>>> LazyMembers =
+        new(LoadMembers, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>
+    /// The member <paramref name="memberName"/> of <paramref name="className"/> as Roblox's API
+    /// dump declares it, inherited ones included, or null if Roblox defines no such member there.
+    /// </summary>
+    /// <remarks>
+    /// rbx-dom carries only properties that serialise, so the members come from Roblox's own
+    /// API dump of the same build (see <c>RobloxApiDump.md</c>). A class the dump lacks but
+    /// rbx-dom has answers with its nearest ancestor that the dump knows, so it never has fewer
+    /// members than its superclass. The security level is recorded and not enforced, as thread
+    /// identity is not.
+    /// </remarks>
+    public static ApiMember? Member(string className, string memberName)
+    {
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, ApiMember>> members = LazyMembers.Value;
+
+        if (members.TryGetValue(className, out IReadOnlyDictionary<string, ApiMember>? own))
+            return own.TryGetValue(memberName, out ApiMember found) ? found : null;
+
+        foreach (ClassDescriptor descriptor in Ancestry(className))
+        {
+            if (members.TryGetValue(descriptor.Name, out IReadOnlyDictionary<string, ApiMember>? inherited))
+                return inherited.TryGetValue(memberName, out ApiMember found) ? found : null;
+        }
+
+        return null;
+    }
+
+    public static string? EventSecurity(string className, string eventName) =>
+        Member(className, eventName) is { Kind: ApiMemberKind.Event } member ? member.Security : null;
+
+    public static bool HasEvent(string className, string eventName) =>
+        EventSecurity(className, eventName) is not null;
+
+    /// <summary>Each class with every member it has, its ancestors' included.</summary>
+    private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, ApiMember>> LoadMembers()
+    {
+        Assembly assembly = typeof(RobloxReflection).Assembly;
+
+        using Stream compressed = assembly.GetManifestResourceStream(ApiDumpResourceName)
+            ?? throw new InvalidOperationException(
+                $"the embedded resource '{ApiDumpResourceName}' is missing; check the EmbeddedResource item in Emulator.Core.csproj");
+
+        using var gzip = new GZipStream(compressed, CompressionMode.Decompress);
+        using JsonDocument document = JsonDocument.Parse(gzip);
+
+        (string Field, ApiMemberKind Kind)[] kinds =
+        [
+            ("Events", ApiMemberKind.Event),
+            ("Functions", ApiMemberKind.Function),
+            ("Properties", ApiMemberKind.Property),
+            ("Callbacks", ApiMemberKind.Callback),
+        ];
+
+        var superclasses = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var own = new Dictionary<string, Dictionary<string, ApiMember>>(StringComparer.Ordinal);
+
+        foreach (JsonProperty entry in document.RootElement.GetProperty("Classes").EnumerateObject())
+        {
+            superclasses[entry.Name] = entry.Value.GetProperty("Superclass").GetString();
+
+            var members = new Dictionary<string, ApiMember>(StringComparer.Ordinal);
+            foreach ((string field, ApiMemberKind kind) in kinds)
+            {
+                foreach (JsonProperty item in entry.Value.GetProperty(field).EnumerateObject())
+                    members[item.Name] = new ApiMember(kind, item.Value.GetString()!);
+            }
+
+            own[entry.Name] = members;
+        }
+
+        var result = new Dictionary<string, IReadOnlyDictionary<string, ApiMember>>(StringComparer.Ordinal);
+
+        foreach (string name in own.Keys)
+        {
+            var all = new Dictionary<string, ApiMember>(StringComparer.Ordinal);
+
+            // Nearest first, so a member a subclass redeclares keeps the subclass's level.
+            for (string? current = name; current is not null && own.ContainsKey(current); current = superclasses[current])
+            {
+                foreach ((string memberName, ApiMember member) in own[current])
+                    all.TryAdd(memberName, member);
+            }
+
+            result[name] = all;
+        }
+
+        return result;
+    }
 
     private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, int>> LoadEnums()
     {

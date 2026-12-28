@@ -36,18 +36,7 @@ public sealed class FilesystemApi : IApiModule
         L.SetGlobalHostFunction("listfiles", lua => ListFiles(lua, context));
         L.SetGlobalHostFunction("loadfile", lua => LoadFile(lua, context));
 
-        // getcustomasset copies a workspace file into Roblox's content directory and hands
-        // back the rbxasset:// URL that names it. Both halves are missing here: there is no
-        // Roblox client with a content directory to copy into, and nothing in this emulator
-        // renders or plays an asset - a Sound, a Decal and a MeshPart are all inert
-        // instances. Returning a well-formed content id would be the worst answer available:
-        // the string would look right, assigning it to SoundId would succeed, and the script
-        // would carry on to Play() and silently do nothing.
-        UnsupportedApi.Install(
-            L, context, "getcustomasset",
-            "it returns a content id for a file, which needs a Roblox client content " +
-            "directory to copy the file into and a renderer to consume the id. This " +
-            "emulator has neither: an asset here would be a string nothing can play or draw");
+        L.SetGlobalHostFunction("getcustomasset", lua => GetCustomAsset(lua, context));
     }
 
     /// <summary>
@@ -99,6 +88,39 @@ public sealed class FilesystemApi : IApiModule
         context.Vm.PushGlobalEnv(L);
         L.SetFEnv(-2);
 
+        return 1;
+    }
+
+    /// <summary>
+    /// <c>getcustomasset(path)</c>: a content id for a workspace file, as sUNC documents it.
+    /// </summary>
+    /// <remarks>
+    /// A real executor copies the file into Roblox's content folder. This one writes nothing
+    /// to the installed Roblox: it keeps a copy of the bytes, taken now, in memory, and the
+    /// image loader answers that one address from it, so the Viewport draws the file in an
+    /// ImageLabel. The copy is why a later write to the file does not change the picture.
+    /// Nothing here plays sound or draws meshes, so a SoundId set to one is still inert.
+    /// </remarks>
+    private static int GetCustomAsset(Lua L, ExecutorContext context)
+    {
+        string scriptPath = L.CheckString(1);
+        string path = Resolve(L, context, scriptPath, out int error);
+        if (error != 0)
+            return error;
+
+        if (!File.Exists(path))
+            return L.RaiseError($"getcustomasset: '{scriptPath}' does not exist in the workspace");
+
+        if (new FileInfo(path).Length > context.Settings.MaxFileBytes)
+            return L.RaiseError($"getcustomasset: '{scriptPath}' is larger than the {context.Settings.MaxFileBytes:N0} byte limit");
+
+        if (context.AddCustomAsset is not { } add)
+            return L.RaiseError("getcustomasset: this host has no Roblox model to give the asset to");
+
+        if (add(context.Workspace.ToScriptPath(path), File.ReadAllBytes(path)) is not { } id)
+            return L.RaiseError("getcustomasset: too many custom assets are held already in this session");
+
+        L.PushString(id);
         return 1;
     }
 

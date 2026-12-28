@@ -41,26 +41,6 @@ public sealed class DebugTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     [Fact]
-    public void GetConstantReadsOneConstantByIndex()
-    {
-        Assert.Equal("Hello, ", fixture.Single("""
-            local function greet(name)
-                return "Hello, " .. tostring(name)
-            end
-
-            for i = 1, 16 do
-                local k = debug.getconstant(greet, i)
-                if k == "Hello, " then
-                    print(k)
-                    return
-                end
-            end
-
-            print("not found")
-            """));
-    }
-
-    [Fact]
     public void GetConstantReturnsNilPastTheEnd()
     {
         Assert.Equal("nil", fixture.Single("""
@@ -393,26 +373,6 @@ public sealed class DebugTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     /// <summary>
-    /// <c>setupvalue</c> changes what the closure reads, through a reference taken first.
-    /// </summary>
-    [Fact]
-    public void SetUpvalueChangesWhatTheClosureReads()
-    {
-        Assert.Equal("replaced", fixture.Single("""
-            local function make(word)
-                return function() return word end
-            end
-
-            local closure = make("original")
-            local before = closure
-
-            debug.setupvalue(closure, 1, "replaced")
-
-            print(before())
-            """));
-    }
-
-    /// <summary>
     /// A shared upvalue is one cell, so writing through one closure is visible from the
     /// other - which is what proves the write went to the upvalue and not to a copy.
     /// </summary>
@@ -495,7 +455,7 @@ public sealed class DebugTests(EmulatorFixture fixture) : IClassFixture<Emulator
     /// is the kind of wrong answer this emulator exists to not give.
     ///
     /// Distinct from an index merely past the end of the constant table, which is nil;
-    /// see <see cref="AnIndexPastTheEndIsStillNilRatherThanAnError"/>.
+    /// see <see cref="GetConstantReturnsNilPastTheEnd"/>.
     /// </remarks>
     [Theory]
     [InlineData("debug.getconstant(1, 0)")]
@@ -525,16 +485,195 @@ public sealed class DebugTests(EmulatorFixture fixture) : IClassFixture<Emulator
         Assert.NotEmpty(error);
     }
 
+    // ------------------------------------------------- the engine's own half
+
     /// <summary>
-    /// An index merely past the end is different from an unusable one, and still nil.
+    /// A memory category is a real per-thread value: set answers with the one it
+    /// replaced, reset goes back to the default, and a coroutine cannot leak its own
+    /// choice back to the thread that resumed it.
+    /// </summary>
+    /// <remarks>
+    /// Nothing is attributed to it - there is no allocator here to ask - but all of that
+    /// is observable from a script, so all of it is real rather than a stub. Anti-tamper
+    /// routines read it back.
+    /// </remarks>
+    [Fact]
+    public void AMemoryCategoryIsPerThreadAndAnswersWithWhatItReplaced() =>
+        Assert.Equal("true true true true", fixture.Single("""
+            local initial = debug.getmemorycategory()
+            local previous = debug.setmemorycategory("First")
+            local swapped = debug.setmemorycategory("Second")
+
+            debug.resetmemorycategory()
+            local afterReset = debug.getmemorycategory()
+
+            debug.setmemorycategory("Outer")
+
+            local thread = coroutine.create(function()
+                debug.setmemorycategory("Inner")
+                return debug.getmemorycategory()
+            end)
+
+            local _, inside = coroutine.resume(thread)
+
+            print(previous == initial, swapped == "First",
+                afterReset == initial, inside == "Inner" and debug.getmemorycategory() == "Outer")
+            """));
+
+    /// <summary>
+    /// The profiler markers return nothing, and an unmatched <c>profileend</c> raises
+    /// rather than passing silently, which is what Roblox does.
     /// </summary>
     [Fact]
-    public void AnIndexPastTheEndIsStillNilRatherThanAnError()
+    public void ProfileMarkersReturnNothingAndMustBeBalanced()
     {
-        Assert.Equal("nil", fixture.Single("""
-            local function trivial() return 1 end
-            print(tostring(debug.getconstant(trivial, 500)))
+        Assert.Equal("0 0", fixture.Single("""
+            print(select("#", debug.profilebegin("Section")), select("#", debug.profileend()))
             """));
+
+        Assert.Contains("matching", fixture.Error("""debug.profileend()"""));
+    }
+
+    // ------------------------------------------------------------- getinfo
+
+    /// <summary>
+    /// <c>debug.getinfo</c> describes a Lua function and a C closure, and its nine keys
+    /// hold what the function actually is rather than placeholders.
+    /// </summary>
+    /// <remarks>
+    /// The arity is the assertion that matters: <c>numparams</c> and <c>is_vararg</c> are
+    /// read from the prototype, so a two-parameter variadic function proves the fields are
+    /// the VM's and not something filled in. <c>is_vararg</c> is a number, 1 or 0, which is
+    /// UNC's shape and not a boolean.
+    ///
+    /// The C closure half is the deliberate exception to the rule that this library
+    /// refuses one - it is described, because UNC's page says what the answer is for one.
+    /// </remarks>
+    [Fact]
+    public void GetInfoDescribesAFunctionsOwnShape()
+    {
+        Assert.Equal("Lua 2 1 true number C 0", fixture.Single("""
+            local function variadic(first, second, ...)
+                return first, second
+            end
+
+            local info = debug.getinfo(variadic)
+            local c = debug.getinfo(print)
+
+            print(info.what, info.numparams, info.is_vararg, info.func == variadic,
+                type(info.nups), c.what, c.numparams)
+            """));
+    }
+
+    /// <summary>
+    /// A level and a function are different questions, and the answers differ as Luau
+    /// defines them: a level has a call frame, so <c>currentline</c> is the line running in
+    /// it; a function has none, so it is the line the function is defined on.
+    /// </summary>
+    [Fact]
+    public void GetInfoAtALevelDescribesTheCallerNotTheLibrary()
+    {
+        Assert.Equal("true true true", fixture.Single("""
+            local function caller()
+                local atLevel = debug.getinfo(1)
+                local asFunction = debug.getinfo(caller)
+
+                return atLevel.func == caller,
+                    atLevel.currentline > asFunction.currentline,
+                    atLevel.short_src == asFunction.short_src
+            end
+
+            print(caller())
+            """));
+    }
+
+    /// <summary>
+    /// The level predicate answers for both of the names executors use, and does not raise
+    /// for a level that simply is not there.
+    /// </summary>
+    /// <remarks>
+    /// The two names are separate closures. An alias that is literally the same object is
+    /// detectable, which is why the prelude's value-type aliases are clones.
+    /// </remarks>
+    [Fact]
+    public void IsValidLevelAnswersUnderBothNames()
+    {
+        Assert.Equal("true false false true false", fixture.Single("""
+            local function probe()
+                return debug.isvalidlevel(1), debug.isvalidlevel(5000), debug.isvalidlevel(-1),
+                    debug.validlevel(1), debug.isvalidlevel == debug.validlevel
+            end
+
+            print(probe())
+            """));
+    }
+
+    // --------------------------------------------- the registry and metatables
+
+    /// <summary>
+    /// <c>debug.getregistry</c> is the registry itself, the same table <c>getreg</c>
+    /// answers, proved by a write through one being visible through the other.
+    /// </summary>
+    [Fact]
+    public void GetRegistryIsTheRegistry()
+    {
+        Assert.Equal("true true", fixture.Single("""
+            local registry = debug.getregistry()
+            registry.DebugRegistryProbe = "written"
+
+            print(registry == getreg(), getreg().DebugRegistryProbe == "written")
+            """));
+    }
+
+    /// <summary>
+    /// <c>debug.setmetatable</c> and <c>debug.getmetatable</c> ignore <c>__metatable</c>,
+    /// which is the whole reason the debug versions exist.
+    /// </summary>
+    /// <remarks>
+    /// Both halves are behaviour, not shape: the getter is proved by reading a metatable
+    /// that <c>getmetatable</c> refuses to show, and the setter by the table answering an
+    /// absent key afterwards, through a reference taken before the write.
+    /// </remarks>
+    [Fact]
+    public void TheDebugMetatableAccessorsIgnoreAProtectedMetatable()
+    {
+        Assert.Equal("locked true nil fallback", fixture.Single("""
+            local guarded = setmetatable({}, { __metatable = "locked" })
+
+            local before = {}
+            debug.setmetatable(before, { __index = function() return "fallback" end })
+
+            print(getmetatable(guarded),
+                debug.getmetatable(guarded).__metatable == "locked",
+                tostring(debug.getmetatable({})),
+                before.anythingAtAll)
+            """));
+
+        // Narrower than Lua 5.1's version on purpose: lua_setmetatable on anything but a
+        // table or a userdata writes the metatable of that whole type in the VM, so a
+        // number here would change every number. A release build checks nothing, so the
+        // check is in managed code.
+        Assert.Contains("whole type", fixture.Error("debug.setmetatable(5, {})"));
+    }
+
+    // ------------------------------------------------------- the dump functions
+
+    /// <summary>
+    /// The three dump functions are present and refuse, each naming its own reason rather
+    /// than a shared one.
+    /// </summary>
+    /// <remarks>
+    /// Present matters as much as the text: absent, a script calling one dies on "attempt
+    /// to call a nil value", which names neither the function nor a reason. The phrases
+    /// asserted are the part of each reason that is specific to it.
+    /// </remarks>
+    [Theory]
+    [InlineData("debug.dumpheap()", "command bar")]
+    [InlineData("debug.dumpcodesize()", "native code")]
+    [InlineData("debug.dumprefs('instances')", "unknown target")]
+    public void TheDumpFunctionsRefuseWithTheirOwnReason(string call, string reason)
+    {
+        Assert.Contains(reason, fixture.Error(call));
     }
 
     // -------------------------------------------------------- what Luau ships

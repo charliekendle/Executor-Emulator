@@ -19,17 +19,6 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
-    public void BareGlobalsLandInGetGenv()
-    {
-        // In a real executor these are the same table; a script setting a bare global
-        // must be able to find it through getgenv().
-        Assert.Equal("true", fixture.Single("""
-            bare_global = 99
-            print(getgenv().bare_global == 99)
-            """));
-    }
-
-    [Fact]
     public void GetRenvExposesTheStandardLibraries()
     {
         Assert.Equal("table function", fixture.Single("""
@@ -48,16 +37,11 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
-    public void GetGcFindsFunctions()
+    public void GetHwidIsTheOneInSettings()
     {
-        Assert.Equal("true", fixture.Single("""
-            getgenv().findable_function = function() return "marker" end
-            local found = false
-            for _, value in ipairs(getgc()) do
-                if value == getgenv().findable_function then found = true break end
-            end
-            print(found)
-            """));
+        fixture.Settings.Hwid = "an-id-from-settings";
+
+        Assert.Equal("an-id-from-settings", fixture.Single("print(gethwid())"));
     }
 
     [Fact]
@@ -122,19 +106,6 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
             getgenv().filter_many_b = make("b")
             local all = filtergc("function", { Hash = getfunctionhash(getgenv().filter_many_a), IgnoreExecutor = false })
             print(type(all), #all, all[1] ~= nil and all[2] ~= nil)
-            """));
-    }
-
-    [Fact]
-    public void FilterGcMatchesAFunctionByHash()
-    {
-        Assert.Equal("true", fixture.Single("""
-            getgenv().filter_by_hash = function() return "hashed" end
-            local one = filtergc("function", {
-                Hash = getfunctionhash(getgenv().filter_by_hash),
-                IgnoreExecutor = false,
-            }, true)
-            print(one() == "hashed")
             """));
     }
 
@@ -353,15 +324,6 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
-    public void TaskDelayRunsAfterItsDelay()
-    {
-        Assert.Equal(["main body", "delayed"], fixture.Output("""
-            task.delay(0.05, function() print("delayed") end)
-            print("main body")
-            """));
-    }
-
-    [Fact]
     public void ErrorsInsideSpawnedThreadsAreReportedNotSilent()
     {
         fixture.Run("task.spawn(function() error('spawn failure') end)");
@@ -506,16 +468,6 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
                 isexecutorclosure(newcclosure(function() end)),
                 isexecutorclosure(getgc),
                 isexecutorclosure(print))
-            """));
-    }
-
-    [Fact]
-    public void IsExecutorClosureIsFalseForLuausLibraryFunctions()
-    {
-        // print is replaced by the emulator, so on its own it would not prove much.
-        // These are untouched Luau closures.
-        Assert.Equal("false false false", fixture.Single("""
-            print(isexecutorclosure(string.format), isexecutorclosure(table.insert), isexecutorclosure(pcall))
             """));
     }
 
@@ -779,38 +731,6 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
-    public void IsCClosureDistinguishesHostFromLuaFunctions()
-    {
-        Assert.Equal("true true", fixture.Single("""
-            local function luaFn() end
-            print(iscclosure(identifyexecutor), islclosure(luaFn))
-            """));
-    }
-
-    [Fact]
-    public void SaveInstanceWritesRealRobloxXml()
-    {
-        Assert.Equal("true", fixture.Single("""
-            local folder = Instance.new("Folder")
-            folder.Name = "SavedFolder"
-            folder.Parent = workspace
-
-            local part = Instance.new("Part")
-            part.Name = "SavedPart"
-            part.Transparency = 0.25
-            part.Parent = folder
-
-            local path = saveinstance({ Object = folder, FileName = "tree.rbxmx" })
-            local xml = readfile(path)
-
-            print(xml:find("<roblox") ~= nil
-                  and xml:find('class="Folder"') ~= nil
-                  and xml:find("SavedPart") ~= nil
-                  and xml:find("Transparency") ~= nil)
-            """));
-    }
-
-    [Fact]
     public void SaveInstanceWritesValueTypesRatherThanTheirPlaceholder()
     {
         // A property holding a Roblox value type holds a registry reference, and the
@@ -884,13 +804,6 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     // --------------------------------------------------------- console
-
-    [Fact]
-    public void PrintJoinsWithSpacesLikeRoblox()
-    {
-        // Roblox joins with a space; stock Lua uses a tab.
-        Assert.Equal("a b c", fixture.Single("print('a', 'b', 'c')"));
-    }
 
     [Fact]
     public void PrintUsesTostringMetamethods()

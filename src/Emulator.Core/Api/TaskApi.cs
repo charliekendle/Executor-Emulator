@@ -62,6 +62,8 @@ public sealed class TaskApi : IApiModule
         L.CreateTable(0, 5);
         int taskIdx = L.AbsIndex(-1);
 
+        context.Vm.HostFunctionScope = "task";
+
         L.SetHostFunction(taskIdx, "wait", lua => Wait(lua, context));
         L.SetHostFunction(taskIdx, "spawn", lua => Spawn(lua, context));
         L.SetHostFunction(taskIdx, "defer", Defer);
@@ -69,6 +71,8 @@ public sealed class TaskApi : IApiModule
         L.SetHostFunction(taskIdx, "cancel", Cancel);
         L.SetHostFunction(taskIdx, "desynchronize", _ => 0);
         L.SetHostFunction(taskIdx, "synchronize", _ => 0);
+
+        context.Vm.HostFunctionScope = null;
 
         L.SetGlobal("task");
 
@@ -100,8 +104,29 @@ public sealed class TaskApi : IApiModule
     /// has to be raised rather than returned from quietly: nothing here is a VM safepoint,
     /// so a script that waits in a loop would otherwise only find out between waits.
     /// </returns>
+    /// <summary>
+    /// How many times this run let time pass - a <c>task.wait</c>, or a block on a signal.
+    /// </summary>
+    /// <remarks>
+    /// A script that goes quiet gives a reader nothing to go on: no output, no request, no
+    /// error, and a run that ends only when Stop is pressed. The count separates the two
+    /// shapes that produces. Thousands of waits is a poll loop turning over, waiting for a
+    /// condition that never comes true; none at all is a run blocked somewhere that never
+    /// reaches a wait. Reported on the run summary, so it costs nothing to look at.
+    /// </remarks>
+    public int Waits { get; private set; }
+
+    /// <summary>
+    /// Clears the wait count for a new run. Deliberately not part of <see cref="Reset"/>,
+    /// which also runs in <c>Execute</c>'s finally - zeroing it there would wipe the count
+    /// before anything could read it, which is what the test caught.
+    /// </summary>
+    public void BeginRun() => Waits = 0;
+
     private string? PassTime(Lua L, ExecutorContext context, double until, Func<bool>? finished = null)
     {
+        Waits++;
+
         // Slept in slices so that Stop takes effect promptly. A single long sleep would
         // keep the script thread parked past a stop request, making the Stop button feel
         // broken on a script that waits for minutes.
@@ -387,6 +412,7 @@ public sealed class TaskApi : IApiModule
     /// <summary>Drops every queued callback, releasing their registry references.</summary>
     public void Reset()
     {
+
         if (_vm is null)
             return;
 

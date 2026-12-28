@@ -13,7 +13,7 @@ namespace Emulator.Core.Api;
 /// space (not a tab, as stock Lua does) and each is converted with <c>tostring</c> so
 /// that <c>__tostring</c> on emulated Roblox objects is honoured.
 /// </remarks>
-public sealed class BaseApi : IApiModule
+public sealed partial class BaseApi : IApiModule
 {
     public string Name => "base";
 
@@ -101,6 +101,9 @@ public sealed class BaseApi : IApiModule
             lua.PushNumber(Lua.Clock());
             return 1;
         });
+
+        // The rest of the engine's own globals, and the utf8 members Roblox adds.
+        InstallEngineGlobals(L, context);
     }
 
     /// <summary>

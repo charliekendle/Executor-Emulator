@@ -35,6 +35,26 @@ public readonly unsafe struct Lua(IntPtr state)
 
     public static int UpvalueIndex(int i) => GlobalsIndex - i;
 
+    /// <summary>
+    /// The index of upvalue <paramref name="i"/> of the host function now running,
+    /// counting the ones its caller pushed from 1.
+    /// </summary>
+    /// <remarks>
+    /// Not <see cref="UpvalueIndex"/>, which is Luau's own numbering. Every host function
+    /// is the one native trampoline, and <c>lh_pushhostfunction</c> slides the managed
+    /// function's id in underneath as Luau upvalue 1 so the trampoline can read it without
+    /// knowing how many the caller pushed - so the caller's first upvalue is Luau's
+    /// second.
+    ///
+    /// Getting this wrong hands back the id, which is a light userdata, and a release
+    /// build of Luau checks no types (landmine 14): <c>lua_rawgetfield</c> on it reads the
+    /// light userdata's pointer as a table and takes the process down with 0xC0000005.
+    /// That is exactly what happened the first time <see cref="PushHostFunction"/>'s
+    /// upvalue parameter was used, in the twenty-ninth round - it had had no caller until
+    /// then. Check the upvalue's type before indexing it even so.
+    /// </remarks>
+    public static int HostUpvalueIndex(int i) => UpvalueIndex(i + 1);
+
     public static string NativeVersion => Marshal.PtrToStringAnsi(LuauNative.Version()) ?? "unknown";
 
     public static double Clock() => LuauNative.Clock();
@@ -236,6 +256,22 @@ public readonly unsafe struct Lua(IntPtr state)
         {
             LuauNative.PushLString(State, p, (nuint)bytes.Length);
         }
+    }
+
+    public void PushBuffer(ReadOnlySpan<byte> bytes)
+    {
+        byte* p = LuauNative.NewBuffer(State, (nuint)bytes.Length);
+        bytes.CopyTo(new Span<byte>(p, bytes.Length));
+    }
+
+    /// <summary>A copy of a buffer's bytes, or null if the value is not a buffer.</summary>
+    public byte[]? ToBufferBytes(int idx)
+    {
+        byte* p = LuauNative.ToBuffer(State, idx, out nuint len);
+        if (p is null)
+            return null;
+
+        return new ReadOnlySpan<byte>(p, (int)len).ToArray();
     }
 
     public IntPtr NewUserdata(int size, int tag = 0) =>
@@ -653,6 +689,60 @@ public readonly unsafe struct Lua(IntPtr state)
 
         source = Marshal.PtrToStringUTF8((IntPtr)src) ?? "";
         name = Marshal.PtrToStringUTF8((IntPtr)nm) ?? "";
+        return true;
+    }
+
+    /// <summary>
+    /// The innermost Lua closure at or above <paramref name="level"/>, as an identity
+    /// only. <see cref="IntPtr.Zero"/> when the stack holds no Lua closure there.
+    /// </summary>
+    /// <remarks>
+    /// Pushes nothing, which is the whole point: the environment log's tracer runs inside
+    /// host frames, where a pushed value shifts results the host function has already
+    /// counted (landmine 22). The pointer is an identity to compare, never dereferenced
+    /// on this side.
+    ///
+    /// Level numbering is <c>lua_getinfo</c>'s: 0 is the running function, which inside a
+    /// host function is the native trampoline, so 1 means "whoever called in".
+    /// </remarks>
+    public IntPtr EnclosingLuaClosure(int level) => LuauNative.EnclosingLuaClosure(State, level);
+
+    /// <summary>
+    /// Everything <c>lua_Debug</c> carries about one function, for <c>debug.getinfo</c>.
+    /// </summary>
+    /// <remarks>
+    /// A negative <paramref name="level"/> is a stack index holding a function, which is
+    /// how <c>lua_getinfo</c> accepts a function rather than a frame; -1 is the top of the
+    /// stack. A C closure is described rather than refused - it answers "C" for
+    /// <c>what</c>, 0 parameters and variadic, which is what the VM says about one.
+    /// </remarks>
+    public bool GetInfoEx(int level, out LuaFunctionInfo info)
+    {
+        byte* src = stackalloc byte[512];
+        byte* shortSrc = stackalloc byte[256];
+        byte* nm = stackalloc byte[128];
+        byte* what = stackalloc byte[16];
+
+        int ok = LuauNative.GetInfoEx(
+            State, level, src, 512, shortSrc, 256, nm, 128, what, 16,
+            out int currentLine, out int upvalues, out int parameters, out int isVararg);
+
+        if (ok == 0)
+        {
+            info = default;
+            return false;
+        }
+
+        info = new LuaFunctionInfo(
+            Marshal.PtrToStringUTF8((IntPtr)src) ?? "",
+            Marshal.PtrToStringUTF8((IntPtr)shortSrc) ?? "",
+            Marshal.PtrToStringUTF8((IntPtr)nm) ?? "",
+            Marshal.PtrToStringUTF8((IntPtr)what) ?? "",
+            currentLine,
+            upvalues,
+            parameters,
+            isVararg != 0);
+
         return true;
     }
 

@@ -13,6 +13,12 @@ public enum HttpApiSource
     HttpService,
 
     /// <summary>
+    /// <c>ContentProvider:PreloadAsync</c> fetching what a script named. An engine fetch, so
+    /// it identifies as the client, but the script chose it, so it stays in the Inspector.
+    /// </summary>
+    ContentProvider,
+
+    /// <summary>
     /// The emulator's own request, not a script's: the place lookup behind the Resolve
     /// button and the icon fetch that follows it.
     /// </summary>

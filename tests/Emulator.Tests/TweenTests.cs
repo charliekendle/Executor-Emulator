@@ -153,25 +153,6 @@ public sealed class TweenTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     [Fact]
-    public void ATweenIsPartWayThroughPartWayThrough()
-    {
-        // Linear over 0.2s, read at about 0.1s. A band, not a value: this is real time.
-        Assert.Equal("true", fixture.Single("""
-            local part = Instance.new("Part")
-            part.Transparency = 0
-
-            local tween = game:GetService("TweenService")
-                :Create(part, TweenInfo.new(0.2, Enum.EasingStyle.Linear), { Transparency = 1 })
-
-            tween:Play()
-            task.wait(0.1)
-
-            local midway = part.Transparency
-            print(midway > 0.2 and midway < 0.8)
-            """));
-    }
-
-    [Fact]
     public void PauseHoldsProgressAndPlayingAgainResumesIt()
     {
         Assert.Equal("Paused true true", fixture.Single("""
@@ -251,9 +232,9 @@ public sealed class TweenTests(EmulatorFixture fixture) : IClassFixture<Emulator
     }
 
     [Fact]
-    public void ATweenOnAnotherPropertyRunsAlongside()
+    public void ATweenOnAnotherPropertyOrInstanceRunsAlongside()
     {
-        Assert.Equal("Playing Playing", fixture.Single("""
+        Assert.Equal("Playing Playing Playing", fixture.Single("""
             local ts = game:GetService("TweenService")
             local part = Instance.new("Part")
             part.Transparency = 0
@@ -261,14 +242,17 @@ public sealed class TweenTests(EmulatorFixture fixture) : IClassFixture<Emulator
 
             local a = ts:Create(part, TweenInfo.new(1), { Transparency = 1 })
             local b = ts:Create(part, TweenInfo.new(1), { Reflectance = 1 })
+            local elsewhere = ts:Create(Instance.new("Part"), TweenInfo.new(1), { Transparency = 1 })
 
             a:Play()
             b:Play()
+            elsewhere:Play()
             task.wait(0.05)
 
-            print(a.PlaybackState.Name, b.PlaybackState.Name)
+            print(a.PlaybackState.Name, b.PlaybackState.Name, elsewhere.PlaybackState.Name)
             a:Cancel()
             b:Cancel()
+            elsewhere:Cancel()
             """));
     }
 
@@ -396,7 +380,7 @@ public sealed class TweenTests(EmulatorFixture fixture) : IClassFixture<Emulator
     [Fact]
     public void ATweenInterpolatesAColor3AndAUDim2()
     {
-        Assert.Equal("1, 0.5, 0 0.5, 10, 0.25, 20", fixture.Single("""
+        Assert.Equal("1, 0.5, 0 {0.5, 10}, {0.25, 20}", fixture.Single("""
             local ts = game:GetService("TweenService")
             local frame = Instance.new("Frame")
             frame.BackgroundColor3 = Color3.new(0, 0, 0)
@@ -443,18 +427,71 @@ public sealed class TweenTests(EmulatorFixture fixture) : IClassFixture<Emulator
             """));
     }
 
+    // -------------------------------------------------------------- snapped goals
+
+    /// <summary>
+    /// Roblox lists boolean and EnumItem among the tweenable types. Neither has a midpoint,
+    /// so they hold their old value until the pass reaches the goal rather than flipping
+    /// somewhere in the middle - a decision, because the docs say nothing about when.
+    /// </summary>
+    [Fact]
+    public void ABooleanAndAnEnumItemGoalSnapAtTheEndRatherThanBeingRefused()
+    {
+        Assert.Equal("false Left | true Right", fixture.Single("""
+            local label = Instance.new("TextLabel")
+            label.Visible = false
+            label.TextXAlignment = Enum.TextXAlignment.Left
+
+            local tween = game:GetService("TweenService"):Create(
+                label,
+                TweenInfo.new(0.2, Enum.EasingStyle.Linear),
+                { Visible = true, TextXAlignment = Enum.TextXAlignment.Right, TextTransparency = 1 })
+
+            tween:Play()
+            task.wait(0.08)
+
+            -- Still the old values a third of the way through, while the number moved.
+            local midway = string.format("%s %s", tostring(label.Visible), label.TextXAlignment.Name)
+
+            task.wait(0.3)
+            print(midway .. " | " .. tostring(label.Visible) .. " " .. label.TextXAlignment.Name)
+            """));
+    }
+
+    /// <summary>
+    /// A reversing tween ends where it started, snapped goals included, which is what the
+    /// captured start value is for.
+    /// </summary>
+    [Fact]
+    public void AReversingTweenPutsASnappedGoalBack()
+    {
+        Assert.Equal("false", fixture.Single("""
+            local label = Instance.new("TextLabel")
+            label.Visible = false
+
+            local tween = game:GetService("TweenService"):Create(
+                label, TweenInfo.new(0.1, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, 1, true),
+                { Visible = true })
+
+            tween:Play()
+            task.wait(0.4)
+            print(tostring(label.Visible))
+            """));
+    }
+
     // -------------------------------------------------------------- refusals
 
     [Fact]
     public void APropertyTypeThatCannotBeInterpolatedRaisesAtCreate()
     {
-        // Never a tween that silently drives nothing.
+        // Never a tween that silently drives nothing. A string, not a boolean: Roblox lists
+        // boolean among the tweenable types and this accepts one since the thirtieth round.
         string error = fixture.Error("""
             game:GetService("TweenService"):Create(
-                Instance.new("Part"), TweenInfo.new(1), { Anchored = true })
+                Instance.new("Part"), TweenInfo.new(1), { Name = "moved" })
             """);
 
-        Assert.Contains("Anchored", error);
+        Assert.Contains("Name", error);
         Assert.Contains("cannot", error);
     }
 

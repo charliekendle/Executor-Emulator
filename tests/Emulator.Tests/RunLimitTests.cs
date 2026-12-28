@@ -112,5 +112,24 @@ public sealed class RunLimitTests
         Assert.Equal(["ok"], fixture.Output("for i = 1, 1e5 do end print('ok')"));
     }
 
+    [Fact]
+    public async Task TheRunSummaryCountsWhatTheScriptWaitedOn()
+    {
+        // A script that goes quiet and only ends on Stop gives a reader nothing. The count
+        // is what separates a poll loop turning over from a run parked without waiting.
+        using var fixture = new EmulatorFixture();
+
+        ScriptRunCompleted polled = await fixture.Host
+            .ExecuteAsync("for i = 1, 5 do task.wait() end", "Test")
+            .WaitAsync(Patience);
+
+        ScriptRunCompleted busy = await fixture.Host
+            .ExecuteAsync("local n = 0 for i = 1, 1e5 do n += i end", "Test")
+            .WaitAsync(Patience);
+
+        Assert.Equal(5, polled.Waits);
+        Assert.Equal(0, busy.Waits);
+    }
+
     private sealed record LuauStatusProbe(LuaStatus Status, string? Text);
 }

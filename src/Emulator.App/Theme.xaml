@@ -151,6 +151,16 @@
         <Setter Property="SelectionBrush" Value="{StaticResource Accent}" />
     </Style>
 
+    <Style TargetType="PasswordBox">
+        <Setter Property="Background" Value="{StaticResource Background}" />
+        <Setter Property="Foreground" Value="{StaticResource Foreground}" />
+        <Setter Property="BorderBrush" Value="{StaticResource BorderBrushColor}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="5,3" />
+        <Setter Property="CaretBrush" Value="{StaticResource Foreground}" />
+        <Setter Property="SelectionBrush" Value="{StaticResource Accent}" />
+    </Style>
+
     <Style TargetType="CheckBox">
         <Setter Property="Foreground" Value="{StaticResource Foreground}" />
         <Setter Property="Margin" Value="0,4" />

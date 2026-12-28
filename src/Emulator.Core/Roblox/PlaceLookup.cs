@@ -7,14 +7,11 @@ namespace Emulator.Core.Roblox;
 /// Fills in a <see cref="GameIdentity"/> from a place id using Roblox's public API.
 /// </summary>
 /// <remarks>
-/// Optional, and it goes through <see cref="HttpInterceptor"/> like any other request,
-/// so these lookups appear in the HTTP Inspector too. Hiding the emulator's own traffic
-/// while showing the script's would make the inspector misleading.
-///
-/// They are the one source that does not write a completion line to the console, and the
-/// one that skips the per-host prompt for Roblox's own hosts - both because the user
-/// pressing Resolve, or typing an id, has already asked for exactly these four requests.
-/// Neither changes what the inspector holds, which is the part this paragraph is about.
+/// Optional, and it goes through <see cref="HttpInterceptor"/> like any other request, so
+/// it obeys the HTTP switch and the block list. These lookups write no completion line to
+/// the console, skip the per-host prompt for Roblox's own hosts and are left out of the HTTP
+/// Inspector: the user pressing Resolve, or typing an id, has already asked for exactly
+/// these four requests, and the inspector is for what a script did.
 ///
 /// Both endpoints are public and unauthenticated. A private or deleted place returns
 /// 404 and the identity is left with just the place id the user typed, which is still
@@ -168,8 +165,7 @@ public sealed class PlaceLookup(HttpInterceptor http, PlaceLookup.Endpoints? end
     /// image itself.
     /// </summary>
     /// <remarks>
-    /// Two requests, both through the interceptor, so both appear in the HTTP Inspector
-    /// like every other request the emulator makes. Neither prompts: an
+    /// Two requests, both through the interceptor. Neither prompts: an
     /// <see cref="HttpApiSource.Emulator"/> request to a Roblox host is pre-approved,
     /// which is what stopped one place lookup from asking about four hosts in a row.
     /// <para>

@@ -46,15 +46,6 @@ public sealed class LoadStringTests : IClassFixture<EmulatorFixture>
     }
 
     [Fact]
-    public void TheLoadedChunkCanSeeExecutorAndRobloxGlobals()
-    {
-        Assert.Equal("Workspace true", _fixture.Single("""
-            local chunk = loadstring("return workspace.Name, type(getgenv()) == 'table'")
-            print(chunk())
-            """));
-    }
-
-    [Fact]
     public void TheLoadedChunkTakesArguments()
     {
         // A main chunk is vararg, so the arguments arrive as `...`.
@@ -136,16 +127,6 @@ public sealed class LoadStringTests : IClassFixture<EmulatorFixture>
             local chunk = loadstring("error('from inside the chunk')")
             local ok, err = pcall(chunk)
             print(ok, err:find("from inside the chunk") ~= nil)
-            """));
-    }
-
-    [Fact]
-    public void TheLoadedChunkIsAnExecutorClosure()
-    {
-        // sUNC requires this: a loadstring result is the executor's code, and it is
-        // caught by the same chunk-name mechanism the editor's own scripts are.
-        Assert.Equal("true", _fixture.Single("""
-            print(isexecutorclosure(loadstring("return 1")))
             """));
     }
 

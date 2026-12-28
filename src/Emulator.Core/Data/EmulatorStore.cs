@@ -207,7 +207,12 @@ public sealed class EmulatorStore : IDisposable
         SetSetting("scriptTimeout", settings.ScriptTimeout.TotalSeconds.ToString("R"));
         SetSetting("warnDangerous", settings.WarnOnDangerousCalls ? "1" : "0");
         SetSetting("allowLoadstring", settings.AllowLoadstring ? "1" : "0");
+        SetSetting("logEnvironment", settings.LogEnvironment ? "1" : "0");
+        SetSetting("logDefinedGlobalReads", settings.LogDefinedGlobalReads ? "1" : "0");
+        SetSetting("logReturns", settings.LogReturns ? "1" : "0");
         SetSetting("executorName", settings.ExecutorName);
+        SetSetting("hwid", settings.Hwid);
+        SetSetting("userIdentifier", settings.UserIdentifier);
 
         // The emulator's own version is never saved, or an upgrade would go on reporting the
         // version it replaced.
@@ -255,11 +260,32 @@ public sealed class EmulatorStore : IDisposable
         if (GetSetting("allowLoadstring") is { } allowLoadstring)
             settings.AllowLoadstring = allowLoadstring == "1";
 
+        if (GetSetting("logEnvironment") is { } logEnvironment)
+            settings.LogEnvironment = logEnvironment == "1";
+
+        if (GetSetting("logDefinedGlobalReads") is { } logReads)
+            settings.LogDefinedGlobalReads = logReads == "1";
+
+        if (GetSetting("logReturns") is { } logReturns)
+            settings.LogReturns = logReturns == "1";
+
         if (GetSetting("executorName") is { Length: > 0 } executorName)
             settings.ExecutorName = executorName;
 
         if (GetSetting("executorVersion") is { Length: > 0 } executorVersion)
             settings.ExecutorVersion = executorVersion;
+
+        // Saved the first time it is needed, or it would be a different machine every launch
+        // until the user happened to change some other setting.
+        if (GetSetting("hwid") is { Length: > 0 } hwid)
+            settings.Hwid = hwid;
+        else
+            SetSetting("hwid", settings.Hwid);
+
+        if (GetSetting("userIdentifier") is { Length: > 0 } userIdentifier)
+            settings.UserIdentifier = userIdentifier;
+        else
+            SetSetting("userIdentifier", settings.UserIdentifier);
 
         if (GetSetting("placeId") is { } placeId && long.TryParse(placeId, out long pid))
             identity.PlaceId = pid;

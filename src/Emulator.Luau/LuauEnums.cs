@@ -111,3 +111,20 @@ public enum ScriptOutcome
     TimedOut,
     Stopped,
 }
+
+/// <summary>
+/// What <c>lua_Debug</c> says about one function, as <c>debug.getinfo</c> reports it.
+/// </summary>
+/// <remarks>
+/// <paramref name="What"/> is the VM's own word - "Lua" or "C" - rather than anything
+/// decided here, and <paramref name="Source"/> for a C closure is "=[C]".
+/// </remarks>
+public readonly record struct LuaFunctionInfo(
+    string Source,
+    string ShortSource,
+    string Name,
+    string What,
+    int CurrentLine,
+    int Upvalues,
+    int Parameters,
+    bool IsVararg);

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Emulator.Core.Http;
+using Emulator.Core.Logging;
 using Emulator.Core.Roblox;
 using Emulator.Luau;
 
@@ -30,6 +31,8 @@ public sealed class ScriptHost : IDisposable
     private Exception? _startupFailure;
     private volatile bool _disposed;
     private volatile bool _running;
+    private volatile bool _handlingInput;
+    private int _inputPosted;
 
     private sealed record WorkItem(Action<ExecutorEnvironment> Work, TaskCompletionSource Completion);
 
@@ -43,6 +46,12 @@ public sealed class ScriptHost : IDisposable
 
     /// <summary>True while a script is executing.</summary>
     public bool IsRunning => _running;
+
+    /// <summary>
+    /// True while a finished script's handlers are running because of the mouse.
+    /// <see cref="Stop"/> ends them, and so does starting a run.
+    /// </summary>
+    public bool IsHandlingInput => _handlingInput;
 
     public event Action<ScriptRunCompleted>? RunCompleted;
 
@@ -166,17 +175,26 @@ public sealed class ScriptHost : IDisposable
         _running = true;
         RunStarted?.Invoke();
 
+        // A handler may be in a loop of its own, and the run would wait for it. If it has just
+        // finished instead, the run clears the request before it starts.
+        if (_handlingInput)
+            Stop();
+
         long startedAt = Stopwatch.GetTimestamp();
 
         try
         {
-            ScriptResult result = await InvokeAsync(env =>
+            (ScriptResult result, int waits) = await InvokeAsync(env =>
             {
                 env.ResetRunState();
-                return env.Execute(source, chunkName, Settings.ScriptTimeout);
+                ScriptResult outcome = env.Execute(source, chunkName, Settings.ScriptTimeout);
+
+                // Read on the VM thread, before anything else can reset it.
+                return (outcome, env.Tasks.Waits);
             }).ConfigureAwait(false);
 
-            var completed = new ScriptRunCompleted(result, chunkName, Stopwatch.GetElapsedTime(startedAt));
+            var completed = new ScriptRunCompleted(
+                result, chunkName, Stopwatch.GetElapsedTime(startedAt), waits);
             RunCompleted?.Invoke(completed);
             return completed;
         }
@@ -193,6 +211,75 @@ public sealed class ScriptHost : IDisposable
     public void Stop()
     {
         _environment?.Stop();
+    }
+
+    /// <summary>
+    /// The last picture of the emulated screen, or null. Unlike <see cref="QueryAsync"/> this
+    /// does not wait for a running script.
+    /// </summary>
+    public GuiScene? Scene => _environment?.Roblox.Scene;
+
+    /// <summary>
+    /// The environment log. Like <see cref="Scene"/> this does not wait for a running
+    /// script: the log is written by the VM thread and drained by the UI, so reading it
+    /// here is the point rather than a shortcut.
+    /// </summary>
+    public EnvironmentLog? Log => _environment?.Log;
+
+    /// <summary>
+    /// Turns the environment log on or off.
+    /// </summary>
+    /// <remarks>
+    /// Queued onto the VM thread rather than written across threads, because attaching a
+    /// tracer touches the Luau state. It therefore waits for a running script, so a switch
+    /// flipped mid-run takes effect at the next one.
+    /// </remarks>
+    public Task SetEnvironmentLogging(bool recording)
+    {
+        Settings.LogEnvironment = recording;
+        return InvokeAsync(env => env.LogEnvironment = recording);
+    }
+
+    /// <summary>
+    /// Passes on something the mouse did over the emulated screen. A running script gets it at
+    /// its next frame; otherwise its handlers run by themselves.
+    /// </summary>
+    public Task SendPointer(PointerInput input)
+    {
+        if (_disposed || _environment is not { } environment)
+            return Task.CompletedTask;
+
+        environment.Roblox.QueuePointer(input);
+
+        // One at a time is enough, as it takes everything queued by then. Posted during a run
+        // too, for what arrives after the run's last frame.
+        if (Interlocked.Exchange(ref _inputPosted, 1) == 1)
+            return Task.CompletedTask;
+
+        return InvokeAsync(env =>
+        {
+            Interlocked.Exchange(ref _inputPosted, 0);
+            _handlingInput = true;
+
+            try
+            {
+                env.HandleInput(Settings.ScriptTimeout);
+            }
+            finally
+            {
+                _handlingInput = false;
+            }
+        });
+    }
+
+    /// <summary>Whether to keep <see cref="Scene"/> up to date while scripts run.</summary>
+    public bool SceneWanted
+    {
+        set
+        {
+            if (_environment is { } environment)
+                environment.Roblox.SceneWanted = value;
+        }
     }
 
     /// <summary>Reads something out of the environment, such as the instance tree.</summary>
@@ -220,4 +307,4 @@ public sealed class ScriptHost : IDisposable
 }
 
 /// <summary>The outcome of one script run, with the wall-clock time the host measured.</summary>
-public sealed record ScriptRunCompleted(ScriptResult Result, string ChunkName, TimeSpan Duration);
+public sealed record ScriptRunCompleted(ScriptResult Result, string ChunkName, TimeSpan Duration, int Waits = 0);
