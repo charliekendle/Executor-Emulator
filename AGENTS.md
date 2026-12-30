@@ -4,6 +4,10 @@ Guidance for a coding agent working in this repository. If you are an agent, rea
 before changing anything in `native/` or `src/Emulator.Luau/`: the landmines below each cost
 real debugging time and none of them is obvious from the code.
 
+[`docs/ai-handbook.md`](docs/ai-handbook.md) is the map for a session with no earlier context:
+state, architecture, recipes, external documentation, known bugs and the backlog. Read it first if
+you are new here, then this file.
+
 ## What this is
 
 A standalone WPF app that runs Luau scripts on the real Luau VM (0.751, built from source
@@ -278,6 +282,52 @@ of these sites explaining it; this is the index.
     (`GroupZ`). The items' own `Opacity` leaves the group's out; multiplying it back in is the
     old per-object fade, which darkens where two children overlap.
 
+33. **`type` is the emulator's own, and the prelude must not use it on itself unawares.** Prelude
+    value types are tables, and the global `type` answers "userdata" for any table whose metatable
+    was passed to `host.markOpaque`. The prelude's own `type` is a local taken before that. A new
+    value type needs its metatable in the loop at the end of `Prelude.luau`, or it says "table".
+    Two traps on the way: `luaL_typename` honours `__type`, so it answers "Instance" where
+    `lua_typename(lua_type())` answers "userdata"; and `table.freeze` refuses a table whose
+    metatable is protected, which is why sealing goes through `host.seal`.
+34. **A Vector3 is Luau's `vector`, not a table.** Its constant `.X` never reaches a metatable,
+    `RawGetField` on one reads a number as a table pointer (landmine 14), and it is single
+    precision, so code that compares or snaps needs a tolerance. `ReadValueAt` handles both kinds.
+35. **State that is not a property goes in `RobloxInstance.State`**, which `Clone` copies. Curve
+    keys and path points are there. Held in a dictionary on `RobloxApi` they would be lost by Clone.
+
+36. **The window's sound player starts late, so the engine must not wait for it or cut it off.** WPF
+    takes 0.1 to 0.6 s to open a file, longer than most effects last, so a sound that ends stays in
+    the published voices for a while (`PlayerDelay`) for the window to finish. A voice carries the
+    position it *began* at: handing over the current one made the player jump to the end, silently,
+    with every test green. A new `VoiceKey` is what restarts playback, so change it only for a jump.
+    Any property of a Sound goes through `WriteProperty`; `TimePosition` is worked out from the clock.
+37. **A Sound in the game is the only thing a script can do that spends the Open Cloud key without the
+    Viewport.** `SoundDownloads` takes a number, sends the key to Open Cloud alone, and names each
+    asset in the console, because its requests have the `Emulator` source and so no prompt and no
+    Inspector entry. The user agreed to that for audio. `PreloadAsync` must go on never starting one.
+38. **A callback member is not a property.** `OnInvoke`, `ProcessReceipt` and the rest live in
+    `RobloxInstance.Callbacks`, apart from `Properties` and from landmine 35's `State`, because a
+    real client never reads one back, fires no `Changed` for it and drops it on `Clone`. Code that
+    calls one reads `Callbacks`; a script reads one only through `getcallbackvalue`.
+39. **`PushInstance` can push nil for an instance that exists.** It asks whether the thread it is
+    pushing onto may see it, so a list built with it gets holes (use `RobloxBridge.PushInstanceList`)
+    and engine work that borrows a waiting script's thread would be judged by that script's identity.
+    Arguments on their way to a handler are therefore pushed unchecked and checked against the
+    *handler's* thread in `StartCallback`. A new way to take an instance from a script needs
+    `CheckInstance`, or `ToInstance` and then `CheckAccess`; a new restricted method needs
+    `CallRefusal`, unless it goes through `CustomMethod`, which adds it. All of these are off until a
+    script first lowers an identity (`IdentitiesDiffer`), so a test that never calls
+    `setthreadidentity` proves nothing about them. The identity is in the thread's native tag, next to
+    the `checkcaller` mark: carry `GetThreadData()` with a stored handler, not a bool.
+
+40. **Never lower a closure's `nupvalues`.** The comment in `lh_hookfunction` said "shrinking is safe" for
+    forty-six rounds, and it is not: Luau computes a closure's size from that count when it frees it, so a
+    shrunk one goes back to the wrong size class, and `DUPCLOSURE` steps over that many `CAPTURE`
+    instructions. It also made `restorefunction` refuse whenever the hook had fewer upvalues than the
+    original. Unused slots are set to nil. Next to it: a `newcclosure` finds its function by its **own
+    identity** in a side table, so any code that copies its body to another closure (a clone, a hook) must
+    bind the copy too (`lh_cclosure_bind`), or the first call says it is "no longer registered".
+
 Also: keep the stack-balance assertion in `ExecutorEnvironment`. It has caught a real leak.
 
 
@@ -363,6 +413,10 @@ Also: keep the stack-balance assertion in `ExecutorEnvironment`. It has caught a
   `next` order follows insertion order, and a search over insertion orders found an exact
   match in a tenth of a second. Before writing that something is unobservable, say what the
   experiment would be and why it is impossible.
+- **A script keyed on the environment tells you which reading was wrong.** Spaoy's strings only
+  decode while every answer so far is right. In a scratch copy, log each decoded string and each
+  block's result: the last block that decodes is the one with the wrong answer, and it can be
+  run on its own. Fix what the engine should have said, never the script's case.
 - **When a payload fails inside its own VM, read the environment log, do not reason.** A
   protected script's error names its own decrypt routine and nothing else - `buffer access
   out of bounds` at a line in a 400-state dispatch loop, because a key built from hundreds of
@@ -454,7 +508,8 @@ Also: keep the stack-balance assertion in `ExecutorEnvironment`. It has caught a
   save it with `RenderTargetBitmap`; a popup is a separate visual and is saved separately. Use a
   plain `Application` with `Theme.xaml` merged in, because `App` opens a second window through
   `StartupUri`, and replace `_store` first or the check writes to the user's real settings.
-- **A scratch harness keeps its own copy of the DLLs.** The screenshot project above, and any
+- **A scratch harness keeps its own copy of the DLLs.** (And MSBuild prefers any
+  other copy lying in the project's folder to the `HintPath`, without a word.) The screenshot project above, and any
   probe app that references `Emulator.Core`, link against a *copy* in their own output folder.
   Rebuilding the library and re-running the harness therefore tests the old code, and the fix
   you just made looks like it did nothing. Rebuild the harness, not the library. This is the
@@ -479,7 +534,7 @@ after and not when asked:
 |---|---|---|
 | `HANDOFF.md` | no (gitignored) | A new round section at the top: a table of what changed and where, the new test count, the decisions worth not reversing, what you verified against unfixed code, and anything you got wrong and corrected. Also update the "Current state" block and the "Next work" list. |
 | `NEW_PROMPT.md` | no (gitignored) | Rewritten for whoever picks the project up next: current state, test count, what the last round did so they do not redo it, the task list re-prioritised, and anything newly ruled out. It is a prompt, so it is addressed to them, not a changelog. |
-| `docs/` | **yes** | The detail. New APIs get a row or a section in `api.md`; "Not implemented" and the limits are in `fidelity.md`; `security.md` and `roadmap.md` cover the rest. Any claim this round made false gets fixed. |
+| `docs/` | **yes** | `ai-handbook.md` holds the project's state, known bugs and backlog: update its sections 2, 18 and 19. The rest is the detail. New APIs get a row or a section in `api.md`; "Not implemented" and the limits are in `fidelity.md`; `security.md` and `roadmap.md` cover the rest. Any claim this round made false gets fixed. |
 | `README.md` | **yes** | The short front page. Change it only when something on it becomes false or a headline feature lands. **Do not add API detail or a test count to it**: it had grown to 1,074 lines that way and was cut back on purpose. |
 | `AGENTS.md` | **yes** | This file. A new landmine if the work found one, and the house rules if the work changed how to work here. |
 
@@ -543,10 +598,11 @@ member". So a new member does not need a refusal of its own to stop reading as a
 it does if the reason is more than "not built" - that is what `UnreachableMemberReason` is
 for. This is also the place to go the next time something is missing from rbx-dom.
 
-The one thing the database cannot answer is thread identity: rbx-dom folds Roblox's security
-levels into one scriptability field, so it cannot tell "not bound to Luau" from "needs a
-higher identity". `setthreadidentity` therefore records an identity rather than enforcing
-one, and says so at runtime.
+rbx-dom cannot answer thread identity: it folds Roblox's security levels into one scriptability
+field, so it cannot tell "not bound to Luau" from "needs a higher identity". The API dump can, and
+`setthreadidentity` enforces it from there (landmine 39). Which services are hidden and which
+classes cannot be created are in neither, so those two lists in `ThreadIdentity.cs` are
+measurements, and are the exception to the rule above.
 
 ## Layout
 

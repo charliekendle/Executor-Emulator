@@ -1506,4 +1506,16 @@ public sealed class RobloxModelTests(EmulatorFixture fixture) : IClassFixture<Em
             game:GetService("MaterialService"):SetBaseMaterialOverride(Enum.KeyCode.A, "x")
             """));
     }
+
+    [Fact]
+    public void GetPlayerByUserIdFindsTheLocalPlayerAndNobodyElse()
+    {
+        Assert.Equal("true true", fixture.Single("""
+            local players = game:GetService("Players")
+            local me = players.LocalPlayer
+            print(players:GetPlayerByUserId(me.UserId) == me, players:GetPlayerByUserId(me.UserId + 1) == nil)
+            """));
+
+        Assert.Contains("Argument 1 missing or nil", fixture.Error("game.Players:GetPlayerByUserId()"));
+    }
 }

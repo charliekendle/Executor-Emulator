@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Emulator.Core.Api;
 using Emulator.Luau;
 
 namespace Emulator.Core.Roblox;
@@ -19,9 +20,8 @@ namespace Emulator.Core.Roblox;
 /// <c>5, true</c> because that is what the engine would answer, not because 5 was typed
 /// in here.
 ///
-/// The one thing the database cannot support is enforcement. It records scriptability
-/// but not Roblox's security levels, so <c>setthreadidentity</c> records an identity
-/// rather than gating anything on it, and says so through the emulation notes.
+/// What that database cannot say is which thread identity a member needs. Roblox's own API
+/// dump does, and <see cref="ThreadIdentity"/> says what each identity has.
 /// </remarks>
 public sealed partial class RobloxApi
 {
@@ -36,18 +36,6 @@ public sealed partial class RobloxApi
     /// </remarks>
     private readonly Dictionary<string, bool> _scriptableOverrides = new(StringComparer.Ordinal);
 
-    /// <summary>Thread identity, per Luau thread.</summary>
-    private readonly Dictionary<IntPtr, int> _threadIdentities = [];
-
-    /// <summary>
-    /// What a thread reports before anything sets it.
-    /// </summary>
-    /// <remarks>
-    /// 8 is the identity executors conventionally run at, and the one sUNC's own example
-    /// uses as the elevated case. Nothing here enforces it.
-    /// </remarks>
-    private const int DefaultThreadIdentity = 8;
-
     private void InstallReflectionGlobals(Lua L, ExecutorContext context)
     {
         L.SetGlobalHostFunction("gethiddenproperty", GetHiddenProperty);
@@ -57,30 +45,80 @@ public sealed partial class RobloxApi
 
         L.SetGlobalHostFunction("getthreadidentity", lua =>
         {
-            lua.PushInteger(ThreadIdentity(lua));
+            lua.PushInteger(ThreadTagger.IdentityOf(lua));
             return 1;
         });
 
         L.SetGlobalHostFunction("setthreadidentity", lua =>
         {
             int identity = lua.CheckInteger(1);
-            _threadIdentities[lua.State] = identity;
 
-            // Said once per run rather than silently: in Roblox the identity decides what
-            // a thread may touch, and here it decides nothing. A script that lowers its
-            // identity expecting to lose access keeps it.
-            context.NoteApproximated(
-                "setthreadidentity",
-                "the identity is recorded and reported back, but nothing is gated on it: " +
-                "the emulator has no security context to enforce, and the reflection " +
-                "database it uses does not carry Roblox's security levels.");
+            if (!ThreadIdentity.IsKnown(identity))
+            {
+                return lua.RaiseError(
+                    $"setthreadidentity: {identity} is not a thread identity this emulator knows. " +
+                    $"Roblox's are {ThreadIdentity.Lowest} to {ThreadIdentity.Highest}, and what a thread " +
+                    "could reach at any other is not documented");
+            }
+
+            ThreadTagger.SetIdentity(lua, identity);
+
+            if (ThreadIdentity.CapabilitiesOf(identity) != ThreadCapabilities.All)
+                _bridge.IdentitiesDiffer = true;
 
             return 0;
         });
     }
 
-    private int ThreadIdentity(Lua L) =>
-        _threadIdentities.TryGetValue(L.State, out int identity) ? identity : DefaultThreadIdentity;
+    // -------------------------------------------------- identity enforcement
+    //
+    // Each of these answers with Roblox's error if the thread's identity is too low, or null
+    // if it may go ahead. Which operation is refused was measured, and it is not always the
+    // first one: a restricted method can be read and an event indexed, and only the call or
+    // the Connect fails.
+
+    private string? ReadRefusal(Lua L, RobloxInstance self, string key) =>
+        _bridge.IdentitiesDiffer
+        && RobloxReflection.Member(self.ClassName, key) is { Kind: ApiMemberKind.Property } member
+            ? Refusal(L, "read", key, member.Security)
+            : null;
+
+    private string? WriteRefusal(Lua L, RobloxInstance self, string key)
+    {
+        if (!_bridge.IdentitiesDiffer)
+            return null;
+
+        // These two carry no security level in the dump; the engine checks them by hand.
+        if (self.ClassName == "Player" && key is "Name" or "UserId")
+        {
+            ThreadCapabilities missing = _bridge.Missing(L, ThreadCapabilities.WritePlayer);
+
+            return missing == ThreadCapabilities.None
+                ? null
+                : ThreadIdentity.Refusal("set", key == "Name" ? "Player's name" : "Player's ID", missing);
+        }
+
+        return RobloxReflection.Member(self.ClassName, key) switch
+        {
+            { Kind: ApiMemberKind.Property } property => Refusal(L, "write", key, property.WriteSecurity),
+            { Kind: ApiMemberKind.Callback } callback => Refusal(L, "assign", key, callback.Security),
+            _ => null,
+        };
+    }
+
+    private string? CallRefusal(Lua L, string className, string method) =>
+        _bridge.IdentitiesDiffer && RobloxReflection.Member(className, method) is { } member
+            ? Refusal(L, "call", method, member.Security)
+            : null;
+
+    private string? ConnectRefusal(Lua L, RobloxSignal signal) =>
+        Refusal(L, "connect", signal.EventName, signal.Security);
+
+    private string? Refusal(Lua L, string action, string member, string security)
+    {
+        ThreadCapabilities missing = _bridge.Missing(L, ThreadIdentity.Required(security));
+        return missing == ThreadCapabilities.None ? null : ThreadIdentity.Refusal(action, member, missing);
+    }
 
     /// <summary>
     /// Resolves argument 1 and 2 to an instance and a property descriptor.
@@ -272,17 +310,40 @@ public sealed partial class RobloxApi
     {
         PropertyDescriptor? property = RobloxReflection.FindProperty(self.ClassName, key);
 
-        if (property is null || property.Scriptability is not (Scriptability.ReadWrite or Scriptability.Read))
+        if (property is null)
             return null;
+
+        if (property.Scriptability is not (Scriptability.ReadWrite or Scriptability.Read)
+            && !IsRestrictedWithDefault(self, property))
+        {
+            return null;
+        }
 
         return PushPropertyValue(L, self, property) is { } failure
             ? L.RaiseError($"{key}: {failure}")
             : 1;
     }
 
+    /// <summary>
+    /// Whether a property rbx-dom calls unscriptable is really one that a thread with the right
+    /// capability reads, and has a default to read.
+    /// </summary>
+    /// <remarks>
+    /// rbx-dom folds "not bound to Luau" and "needs a higher identity" into one value, and only
+    /// the API dump tells them apart: it leaves the first kind out. The thread's identity has
+    /// been checked by the time this is asked. One with no recorded default goes on to say it is
+    /// not implemented, and so do the two kinds of data whose recorded default is not the value
+    /// a script would see: an id of the instance's own, and undecoded bytes.
+    /// </remarks>
+    private static bool IsRestrictedWithDefault(RobloxInstance self, PropertyDescriptor property) =>
+        property is { Scriptability: Scriptability.None, DataType: not ("UniqueId" or "BinaryString") }
+        && RobloxReflection.Member(self.ClassName, property.Name)
+            is { Kind: ApiMemberKind.Property, Security: not "None" }
+        && RobloxReflection.DefaultValue(self.ClassName, property.CanonicalName) is not null;
+
     private string? PushPropertyValue(Lua L, RobloxInstance instance, PropertyDescriptor property)
     {
-        if (PushLayoutProperty(L, instance, property.CanonicalName))
+        if (PushLayoutProperty(L, instance, property.CanonicalName) || PushSoundProperty(L, instance, property.CanonicalName))
             return null;
 
         // The value lives under the canonical name whichever alias was asked for.

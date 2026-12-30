@@ -55,8 +55,11 @@ public enum ApiMemberKind
     Callback,
 }
 
-/// <summary>A member Roblox's API dump declares, with the security level it reads at.</summary>
-public readonly record struct ApiMember(ApiMemberKind Kind, string Security);
+/// <summary>
+/// A member Roblox's API dump declares, with the security level it needs. Only a property has a
+/// level of its own for writing; for the rest the two are the same.
+/// </summary>
+public readonly record struct ApiMember(ApiMemberKind Kind, string Security, string WriteSecurity);
 
 /// <summary>One class, as Roblox describes it.</summary>
 public sealed class ClassDescriptor
@@ -195,8 +198,8 @@ public static class RobloxReflection
     /// rbx-dom carries only properties that serialise, so the members come from Roblox's own
     /// API dump of the same build (see <c>RobloxApiDump.md</c>). A class the dump lacks but
     /// rbx-dom has answers with its nearest ancestor that the dump knows, so it never has fewer
-    /// members than its superclass. The security level is recorded and not enforced, as thread
-    /// identity is not.
+    /// members than its superclass. <see cref="ThreadIdentity"/> says which threads have the
+    /// security level.
     /// </remarks>
     public static ApiMember? Member(string className, string memberName)
     {
@@ -251,7 +254,11 @@ public static class RobloxReflection
             foreach ((string field, ApiMemberKind kind) in kinds)
             {
                 foreach (JsonProperty item in entry.Value.GetProperty(field).EnumerateObject())
-                    members[item.Name] = new ApiMember(kind, item.Value.GetString()!);
+                {
+                    // "Read", or "Read/Write" where a property's two levels differ.
+                    string[] levels = item.Value.GetString()!.Split('/');
+                    members[item.Name] = new ApiMember(kind, levels[0], levels[^1]);
+                }
             }
 
             own[entry.Name] = members;

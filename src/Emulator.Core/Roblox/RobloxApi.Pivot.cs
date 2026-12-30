@@ -365,6 +365,24 @@ public sealed partial class RobloxApi
     /// What to call the value at <paramref name="idx"/> in a cast error: the Roblox value
     /// type where it is one, and the Luau type otherwise.
     /// </summary>
-    private string ValueTypeName(Lua L, int idx) =>
-        _bridge.ReadValueAt(L, idx)?.TypeName ?? L.TypeName(idx);
+    private string ValueTypeName(Lua L, int idx)
+    {
+        if (_bridge.ReadValueAt(L, idx) is { } known)
+            return known.TypeName;
+
+        int top = L.Top;
+
+        try
+        {
+            // The rest of the value types name themselves in their metatable, read raw so that
+            // nothing of a script's runs.
+            return L.GetMetatable(idx) && L.RawGetField(-1, "__type") == LuaType.String
+                ? L.ToStringValue(-1)!
+                : L.TypeName(idx);
+        }
+        finally
+        {
+            L.Pop(L.Top - top);
+        }
+    }
 }

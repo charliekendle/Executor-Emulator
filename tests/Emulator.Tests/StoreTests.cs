@@ -166,12 +166,20 @@ public sealed class StoreTests : IDisposable
         {
             AllowHttp = true,
             AllowLoadstring = true,
+            PlaySounds = false,
             ExecutorName = "TestExecutor",
             ExecutorVersion = "7.8.9",
             ScriptTimeout = TimeSpan.FromSeconds(45),
         };
 
-        var identity = new GameIdentity { PlaceId = 1234567890, PlaceName = "A Place" };
+        var identity = new GameIdentity
+        {
+            PlaceId = 1234567890,
+            PlaceName = "A Place",
+            CreatorId = 943135088,
+            CreatorName = "A Studio",
+            CreatorType = "Group",
+        };
 
         using (EmulatorStore writer = NewStore())
             writer.SaveSettings(settings, identity);
@@ -184,11 +192,15 @@ public sealed class StoreTests : IDisposable
 
         Assert.True(restored.AllowHttp);
         Assert.True(restored.AllowLoadstring);
+        Assert.False(restored.PlaySounds);
         Assert.Equal("TestExecutor", restored.ExecutorName);
         Assert.Equal("7.8.9", restored.ExecutorVersion);
         Assert.Equal(TimeSpan.FromSeconds(45), restored.ScriptTimeout);
         Assert.Equal(1234567890, restoredIdentity.PlaceId);
         Assert.Equal("A Place", restoredIdentity.PlaceName);
+        Assert.Equal(943135088, restoredIdentity.CreatorId);
+        Assert.Equal("A Studio", restoredIdentity.CreatorName);
+        Assert.Equal("Group", restoredIdentity.CreatorType);
     }
 
     /// <summary>A launch that changes no setting must not come back as another machine.</summary>

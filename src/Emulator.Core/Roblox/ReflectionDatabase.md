@@ -56,9 +56,8 @@ rbx-dom collapses Roblox's security levels into its `Scriptability` field: it tr
 elevated thread identity", and this file cannot tell them apart.
 
 That is fine for the reflection getters, because both kinds need reflection to reach.
-It is not enough to make thread identity actually gate anything, which is why
-`setthreadidentity` records an identity rather than enforcing one. Doing that properly
-would mean also carrying the `Security` field from Roblox's own API dump.
+It is not enough to make thread identity gate anything. The security levels for that come
+from Roblox's own API dump, [`RobloxApiDump.md`](RobloxApiDump.md).
 
 ## Licence
 

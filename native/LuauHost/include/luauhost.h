@@ -81,6 +81,18 @@ LH_API int32_t LH_CALL lh_getcclosuretarget(lua_State* L, int32_t idx);
 // unit can recognise a closure the emulator created without reaching across files.
 LH_API void* LH_CALL lh_trampoline_address(void);
 
+// Pushes a `type` that answers "userdata" for a table whose metatable lh_markopaque marked.
+// Roblox's value types are userdata, and this emulator's are tables.
+LH_API void LH_CALL lh_pushtypefunction(lua_State* L);
+
+// Pushes seal(table, metatable), for the prelude alone: a script could use it to change the
+// metatable of a table that has a protected one.
+LH_API void LH_CALL lh_pushsealfunction(lua_State* L);
+
+// Marks the metatable at `idx`, which must be a table that is not read-only: nothing here
+// checks (landmine 14).
+LH_API void LH_CALL lh_markopaque(lua_State* L, int32_t idx);
+
 // 1 if the C closure at `idx` is a newcclosure wrapper. 0 for anything else.
 LH_API int32_t LH_CALL lh_isexecutorcclosure(lua_State* L, int32_t idx);
 
@@ -123,7 +135,7 @@ LH_API int32_t LH_CALL lh_proto_pushproto(lua_State* L, int32_t idx, int32_t n);
 // walk - a prototype does not record which closures were built from it.
 LH_API int32_t LH_CALL lh_proto_pushactive(lua_State* L, int32_t idx, int32_t n);
 // The prototype's upvalue count, which is what bounds lh_getupvalue. Distinct from
-// lh_nupvalues, which reports the closure's own count and can have been shrunk by a hook.
+// lh_nupvalues, which reports the closure's own count: after a hook that can be more.
 LH_API int32_t LH_CALL lh_proto_nups(lua_State* L, int32_t idx);
 // The innermost Lua closure at or above `level`, as an opaque identity, pushing nothing.
 LH_API const void* LH_CALL lh_enclosingluaclosure(lua_State* L, int32_t level);

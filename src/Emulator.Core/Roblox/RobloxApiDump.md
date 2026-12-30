@@ -1,7 +1,7 @@
 # RobloxApiDump.json.gz
 
-Every class's events, functions, properties and callbacks, with the security level each is
-read at, from Roblox's own API dump. It exists because `ReflectionDatabase.json.gz` cannot
+Every class's events, functions, properties and callbacks, with the security level each
+needs, from Roblox's own API dump. It exists because `ReflectionDatabase.json.gz` cannot
 answer this: rbx-dom catalogues properties that serialise and records no events or methods
 at all. Until the events arrived (as `RobloxEvents.json.gz`, the thirty-seventh round), they
 were a hand-written list that answered for every class alike, so a `Frame` had `Touched` and a
@@ -12,9 +12,8 @@ thirty-eighth round, from the same dump, and the file renamed.
 instance resolves exactly the events its class has, its ancestors' included. A function,
 property or callback the dump lists and the emulator does not build answers "is not
 implemented", because it is real; only a name the dump does not list falls through to "is
-not a valid member", as it does in Roblox. The security level is recorded and **not
-enforced**, for the same reason `setthreadidentity` records an identity rather than
-enforcing one.
+not a valid member", as it does in Roblox. `ThreadIdentity.cs` says which thread
+identities have each security level, and `setthreadidentity` enforces it.
 
 Members tagged `NotScriptable` are left out: a script cannot index them in Roblox, and
 reflection (`gethiddenproperty`) reads them from `ReflectionDatabase.json.gz` instead.
@@ -37,7 +36,11 @@ description of its own API, and only the event names and their security levels a
 here.
 
 Stored as `{"Version", "Classes": {name: {"Superclass", "Events", "Functions", "Properties",
-"Callbacks"}}}`, each kind a `{member: security}` map, minified with sorted keys and gzipped
+"Callbacks"}}}`, each kind a `{member: security}` map. A property whose levels for reading and
+writing differ has both, as `None/PluginSecurity`. `PluginOrOpenCloud` is not one of the dump's
+security levels: it is in the dump's separate `Capabilities` list, on members whose `Security`
+is `None`, and is recorded here in its place because a game script is refused those too. The rest
+of that list is not kept. The file is minified with sorted keys and gzipped
 (364 KB of JSON becomes 62 KB). The dump's own
 superclass chain is kept, because `Changed` is declared on `Object`, a class rbx-dom does not
 have. A class rbx-dom has and the dump lacks answers with its nearest ancestor the dump knows.
@@ -53,7 +56,12 @@ $raw = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/$com
 py -c @"
 import json, gzip, urllib.request, sys
 d = json.loads(urllib.request.urlopen(sys.argv[1]).read())
-def sec(m): return m['Security'] if isinstance(m['Security'], str) else m['Security']['Read']
+def sec(m):
+    s, caps = m['Security'], m.get('Capabilities') or []
+    if isinstance(s, str): s = {'Read': s, 'Write': s}
+    if not isinstance(caps, dict): caps = {'Read': caps, 'Write': caps}
+    r, w = ('PluginOrOpenCloud' if s[k] == 'None' and 'PluginOrOpenCloud' in (caps.get(k) or []) else s[k] for k in ('Read', 'Write'))
+    return r if r == w or m['MemberType'] != 'Property' else r + '/' + w
 kinds = {'Event': 'Events', 'Function': 'Functions', 'Property': 'Properties', 'Callback': 'Callbacks'}
 classes = {}
 for c in d['Classes']:

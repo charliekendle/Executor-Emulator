@@ -43,6 +43,7 @@ There is no 3D world, and most Roblox services exist without working members.
 | [Fidelity and known limits](docs/fidelity.md) | How the hard parts work, and what is not implemented |
 | [Security model](docs/security.md) | What a script can and cannot reach |
 | [Roadmap](docs/roadmap.md) | Planned, but not built |
+| [AI handbook](docs/ai-handbook.md) | Everything a coding agent needs to take the project over |
 
 ## Using it
 
@@ -156,7 +157,8 @@ procedure are in
 [`ReflectionDatabase.md`](src/Emulator.Core/Roblox/ReflectionDatabase.md).
 
 The other runtime dependencies are AvalonEdit (MIT), the script editor, and Microsoft's
-System.Security.Cryptography.ProtectedData (MIT), which encrypts a saved Open Cloud key, and
+System.Security.Cryptography.ProtectedData (MIT), which encrypts a saved Open Cloud key,
+NVorbis (MIT), which decodes OGG sounds, and
 ZstdSharp.Port (MIT), which `HttpService:JSONDecode` uses to read a compressed buffer. The
 test project additionally uses xUnit and Microsoft.NET.Test.Sdk.
 

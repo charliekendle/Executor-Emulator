@@ -85,7 +85,7 @@ public sealed partial class RobloxApi
     private sealed record BoundAction(
         string Name,
         int HandlerRef,
-        bool OnExecutorThread,
+        IntPtr ThreadTag,
         int Priority,
         int Sequence,
         bool CreateTouchButton,
@@ -496,7 +496,7 @@ public sealed partial class RobloxApi
         _boundActions[name] = new BoundAction(
             name,
             handlerRef,
-            ThreadTagger.IsExecutorThread(L),
+            L.GetThreadData(),
             priority.Value,
             _nextActionSequence++,
             L.ToBoolean(4),
@@ -684,7 +684,7 @@ public sealed partial class RobloxApi
             _bridge.PushInstance(L, inputObject);
 
             Lua? thread = _bridge.StartCallback(
-                L, action.HandlerRef, action.OnExecutorThread, L.Top - 2, 3, $"bound action '{action.Name}'");
+                L, action.HandlerRef, action.ThreadTag, L.Top - 2, 3, $"bound action '{action.Name}'");
 
             if (thread is not { } finished)
                 return BoundActionResult.Pass;

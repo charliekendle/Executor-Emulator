@@ -368,6 +368,9 @@ public sealed class GuiCanvas : FrameworkElement
                 dc.DrawGeometry(fill, null, Outline(item.Box, item.Corners, 0));
         }
 
+        if (item.Shape is { Points.Count: > 1 } shape)
+            DrawShape(dc, item, shape);
+
         if (item.Picture is { } picture)
             DrawPicture(dc, item, picture);
 
@@ -395,6 +398,26 @@ public sealed class GuiCanvas : FrameworkElement
             null,
             PenFor(stroke, stroke.Thickness, item.Box),
             Outline(item.Box, item.Corners, stroke.Offset));
+
+    private static void DrawShape(DrawingContext dc, GuiItem item, GuiShape shape)
+    {
+        var geometry = new StreamGeometry();
+
+        using (StreamGeometryContext context = geometry.Open())
+        {
+            context.BeginFigure(new Point(shape.Points[0].X, shape.Points[0].Y), shape.Filled, shape.Closed);
+            context.PolyLineTo([.. shape.Points.Skip(1).Select(point => new Point(point.X, point.Y))], true, true);
+        }
+
+        geometry.Freeze();
+
+        dc.DrawGeometry(
+            shape.Filled ? Frozen(ToColor(shape.Color, shape.Opacity)) : null,
+            shape.Thickness > 0
+                ? PenFor(new GuiStroke(shape.Color, shape.Opacity, shape.Thickness, 0, "Miter"), shape.Thickness, item.Box)
+                : null,
+            geometry);
+    }
 
     private static Pen PenFor(GuiStroke stroke, double thickness, GuiBox box)
     {

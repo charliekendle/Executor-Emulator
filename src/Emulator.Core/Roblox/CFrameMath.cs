@@ -107,6 +107,17 @@ internal static class CFrameMath
     public static double[] FromRotation(double x, double y, double z) =>
         Multiply(AboutX(Radians(x)), Multiply(AboutY(Radians(y)), AboutZ(Radians(z))));
 
+    /// <summary><c>CFrame.fromEulerAngles</c>: radians, in the order an Enum.RotationOrder names.</summary>
+    public static double[] FromEuler(double x, double y, double z, string order)
+    {
+        double[] result = Identity;
+
+        foreach (char axis in order)
+            result = Multiply(result, axis == 'X' ? AboutX(x) : axis == 'Y' ? AboutY(y) : AboutZ(z));
+
+        return result;
+    }
+
     private static double[] AboutX(double angle) =>
         [0, 0, 0, 1, 0, 0, 0, Math.Cos(angle), -Math.Sin(angle), 0, Math.Sin(angle), Math.Cos(angle)];
 

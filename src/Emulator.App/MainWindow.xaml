@@ -27,7 +27,7 @@
                         Click="OnExecute" ToolTip="Run the current editor contents (F5)">Run</Button>
                 <Button x:Name="StopButton" DockPanel.Dock="Left" Style="{StaticResource ToolButton}"
                         Click="OnStop" MinWidth="62"
-                        IsEnabled="False" ToolTip="Interrupt the running script (Shift+F5)">Stop</Button>
+                        IsEnabled="False" ToolTip="Interrupt the running script and silence its sounds (Shift+F5)">Stop</Button>
 
                 <Separator DockPanel.Dock="Left" Margin="8,0" Background="{StaticResource BorderBrushColor}" />
 
@@ -612,6 +612,10 @@
                                     </Grid>
                                     <CheckBox x:Name="WarnDangerousBox" Margin="0,10,0,0"
                                               Content="Report filesystem writes and other sensitive calls in the console"
+                                              Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
+
+                                    <CheckBox x:Name="PlaySoundsBox" Margin="0,10,0,0"
+                                              Content="Play the sounds a script starts (MP3, OGG and WAV)"
                                               Checked="OnSettingsChanged" Unchecked="OnSettingsChanged" />
 
                                     <CheckBox x:Name="AllowLoadstringBox" Margin="0,10,0,0"

@@ -82,6 +82,7 @@ public sealed partial class RobloxApi : IApiModule
             running |= StepTweens(lua);
             running |= StepWheelScrolls(lua);
             running |= StepPages(lua);
+            running |= StepSounds();
 
             // After the tweens, because RunService's frame signals are what a script uses
             // to observe a frame's results and the tween step is part of the frame's work.
@@ -97,7 +98,11 @@ public sealed partial class RobloxApi : IApiModule
             return running;
         };
 
-        context.ResetFrameClock = ResetFrameClock;
+        context.ResetFrameClock = () =>
+        {
+            ResetFrameClock();
+            _runStartedAt = Lua.Clock();
+        };
 
         _bridge.EnumItemPusher = PushEnumItem;
         context.DataModel = DataModel;
@@ -108,6 +113,10 @@ public sealed partial class RobloxApi : IApiModule
         InstallPlayerMethods(L);
         InstallTextBoxMethods(L);
         InstallPageMethods(L);
+        InstallCurveMethods(L);
+        InstallPathMethods(L);
+        InstallSoundMethods(L);
+        InstallSpatialMethods(L);
         InstallEnums(L);
         InstallGlobals(L);
     }
@@ -156,7 +165,25 @@ public sealed partial class RobloxApi : IApiModule
             throw new InvalidOperationException($"the Roblox prelude failed to install: {message}");
         }
 
+        L.RawGetField(baseTop + 1, "managed");
+        _preludeFunctionsRef = L.Ref(-1);
+
         L.Top = baseTop;
+    }
+
+    private int _preludeFunctionsRef = -1;
+
+    /// <summary>
+    /// Calls one of the prelude's functions for managed code with the arguments on top of the
+    /// stack. False leaves the error there instead of the results, for the caller to return -1.
+    /// </summary>
+    private bool CallPrelude(Lua L, string function, int arguments, int results)
+    {
+        L.GetRef(_preludeFunctionsRef);
+        L.RawGetField(-1, function);
+        L.Remove(-2);
+        L.Insert(-(arguments + 1));
+        return L.PCall(arguments, results) == LuaStatus.Ok;
     }
 
     /// <summary>
@@ -169,9 +196,42 @@ public sealed partial class RobloxApi : IApiModule
     /// </remarks>
     private void PushPreludeHost(Lua L)
     {
-        L.CreateTable(0, 5);
+        L.CreateTable(0, 10);
 
         L.SetHostFunction(-1, "typeOf", TypeOf);
+
+        // Every Vector3 is Luau's own vector, and a vector has no metatable of its own: the
+        // whole type has one, which setmetatable refuses to touch from Luau.
+        L.SetHostFunction(-1, "setVectorMetatable", lua =>
+        {
+            lua.CheckTable(1);
+            lua.PushVector(0, 0, 0);
+            lua.PushValue(1);
+            lua.SetMetatable(-2);
+            return 0;
+        });
+
+        L.PushSealFunction();
+        L.SetField(-2, "seal");
+
+        L.SetHostFunction(-1, "markOpaque", lua =>
+        {
+            lua.MarkOpaque(1);
+            return 0;
+        });
+
+        L.SetHostFunction(-1, "materialPhysics", lua =>
+        {
+            if (MaterialPhysics.For(lua.CheckString(1)) is not { } material)
+                return 0;
+
+            lua.PushNumber(material.Density);
+            lua.PushNumber(material.Elasticity);
+            lua.PushNumber(material.ElasticityWeight);
+            lua.PushNumber(material.Friction);
+            lua.PushNumber(material.FrictionWeight);
+            return 5;
+        });
 
         // The seed of a Random made without one. math.random would do, except that drawing
         // from it would move a sequence the script had seeded with math.randomseed.
@@ -250,7 +310,11 @@ public sealed partial class RobloxApi : IApiModule
     private void BuildDataModel()
     {
         DataModel = new RobloxInstance("DataModel", _identity.PlaceName) { IsService = true };
-        DataModel.SubtreeChanged = FireTagSignalsForSubtree;
+        DataModel.SubtreeChanged = (moved, entered) =>
+        {
+            FireTagSignalsForSubtree(moved, entered);
+            SoundsMoved(moved, entered);
+        };
         _bridge.DataModel = DataModel;
 
         RobloxInstance workspace = AddService("Workspace");
@@ -261,7 +325,7 @@ public sealed partial class RobloxApi : IApiModule
         AddService("StarterGui");
         AddService("StarterPack");
         AddService("StarterPlayer");
-        AddService("SoundService");
+        ConfigureSoundService(AddService("SoundService"));
         AddService("Teams");
         AddService("Chat");
         AddService("TextChatService");
@@ -300,6 +364,7 @@ public sealed partial class RobloxApi : IApiModule
         ConfigureTextService(AddService("TextService"));
         ConfigureMaterialService(AddService("MaterialService"));
         ConfigureContentProvider(AddService("ContentProvider"));
+        ConfigureEncodingService(AddService("EncodingService"));
         ConfigureDataModelMembers();
     }
 
@@ -460,6 +525,18 @@ public sealed partial class RobloxApi : IApiModule
                 $"rbxthumb://type={kind}&id={userId}&w={pixels.Groups[1].Value}&h={pixels.Groups[2].Value}"));
             lua.PushBoolean(true);
             return 2;
+        });
+
+        CustomMethod(players, "GetPlayerByUserId", lua =>
+        {
+            if (lua.IsNoneOrNil(2))
+                return lua.RaiseError("Argument 1 missing or nil");
+
+            double userId = lua.CheckNumber(2);
+            bool isLocal = _localPlayer.Properties["UserId"] is { } own && Convert.ToDouble(own) == userId;
+
+            _bridge.PushInstance(lua, isLocal ? _localPlayer : null);
+            return 1;
         });
 
         CustomMethod(players, "GetPlayerFromCharacter", lua =>
@@ -770,7 +847,7 @@ public sealed partial class RobloxApi : IApiModule
                 ? []
                 : [.. DataModel.GetDescendants().Where(instance => instance.Tags.Contains(tag))];
 
-            PushInstanceList(lua, tagged);
+            _bridge.PushInstanceList(lua, tagged);
             return 1;
         });
 
@@ -1013,6 +1090,21 @@ public sealed partial class RobloxApi : IApiModule
             _customMethods[instance] = methods;
         }
 
+        // Asked when it is called and not when it is read, as in Roblox: a thread may hold a
+        // method it cannot use. Wrapped here so that both a:b() and a.b(a) are covered. The
+        // DataModel's HTTP methods are the executor's own, which its identity does not touch.
+        bool restricted = instance != DataModel || !name.StartsWith("Http", StringComparison.Ordinal);
+
+        if (restricted
+            && RobloxReflection.Member(instance.ClassName, name) is { Kind: ApiMemberKind.Function } member
+            && member.Security != "None")
+        {
+            methods[name] = lua => CallRefusal(lua, instance.ClassName, name) is { } refusal
+                ? lua.RaiseError(refusal)
+                : function(lua);
+            return;
+        }
+
         methods[name] = function;
     }
 
@@ -1162,6 +1254,7 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(-1, "__tostring", lua =>
         {
             RobloxInstance? instance = _bridge.ToInstance(lua, 1);
+            _bridge.CheckAccess(lua, instance);
             lua.PushString(instance?.Name ?? "Instance");
             return 1;
         });
@@ -1252,30 +1345,14 @@ public sealed partial class RobloxApi : IApiModule
         L.SetHostFunction(-1, "GetChildren", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
-            IReadOnlyList<RobloxInstance> children = self.Children;
-
-            lua.CreateTable(children.Count, 0);
-            for (int i = 0; i < children.Count; i++)
-            {
-                _bridge.PushInstance(lua, children[i]);
-                lua.RawSetI(-2, i + 1);
-            }
-
+            _bridge.PushInstanceList(lua, self.Children);
             return 1;
         });
 
         L.SetHostFunction(-1, "GetDescendants", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
-
-            lua.CreateTable(16, 0);
-            int index = 0;
-            foreach (RobloxInstance descendant in self.GetDescendants())
-            {
-                _bridge.PushInstance(lua, descendant);
-                lua.RawSetI(-2, ++index);
-            }
-
+            _bridge.PushInstanceList(lua, self.GetDescendants());
             return 1;
         });
 
@@ -1290,6 +1367,7 @@ public sealed partial class RobloxApi : IApiModule
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             RobloxInstance? target = _bridge.ToInstance(lua, 2);
+            _bridge.CheckAccess(lua, target);
 
             bool found = false;
             for (RobloxInstance? current = self.Parent; current is not null; current = current.Parent)
@@ -1367,6 +1445,9 @@ public sealed partial class RobloxApi : IApiModule
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string attribute = lua.CheckString(2);
 
+            if (!lua.IsNoneOrNil(3) && ValueTypeName(lua, 3) is var type && !AttributeTypes.Contains(type))
+                return lua.RaiseError($"{type} is not a supported attribute type");
+
             if (_bridge.StoreValue(lua, self.Attributes, attribute, 3))
                 self.RaiseAttributeChanged(attribute);
 
@@ -1391,6 +1472,10 @@ public sealed partial class RobloxApi : IApiModule
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string property = lua.CheckString(2);
+
+            if (ReadRefusal(lua, self, property) is { } refusal)
+                return lua.RaiseError(refusal);
+
             _bridge.PushSignal(lua, self.GetOrCreateSignal($"Changed:{property}"));
             return 1;
         });
@@ -1452,6 +1537,7 @@ public sealed partial class RobloxApi : IApiModule
         if (self is null)
             return L.RaiseError("attempt to index a destroyed or invalid Instance");
 
+        _bridge.CheckAccess(L, self);
         return ResolveMember(L, self, L.CheckString(2));
     }
 
@@ -1467,6 +1553,9 @@ public sealed partial class RobloxApi : IApiModule
     /// </remarks>
     private int ResolveMember(Lua L, RobloxInstance self, string key)
     {
+        if (ReadRefusal(L, self, key) is { } refusal)
+            return L.RaiseError(refusal);
+
         // Before anything else, because setscriptable can go both ways: it can expose a
         // property that is normally unreachable, and it can hide one - including Name,
         // which is resolved intrinsically just below.
@@ -1542,6 +1631,38 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
+        if (IsCurveMethod(self, key))
+        {
+            L.GetRef(_curveMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
+        if (IsPathMethod(self, key))
+        {
+            L.GetRef(_pathMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
+        if (IsSoundMethod(self, key))
+        {
+            L.GetRef(_soundMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
+        if (IsSpatialMethod(self, key))
+        {
+            L.GetRef(_spatialMethodsRef);
+            L.RawGetField(-1, key);
+            L.Remove(-2);
+            return 1;
+        }
+
         L.GetRef(_methodsTableRef);
         if (L.GetField(-1, key) != LuaType.Nil)
         {
@@ -1551,7 +1672,8 @@ public sealed partial class RobloxApi : IApiModule
 
         L.Pop(2);
 
-        if (PushLayoutProperty(L, self, key))
+        // Before the stored ones, as the position moves without being stored.
+        if (PushLayoutProperty(L, self, key) || PushSoundProperty(L, self, key))
             return 1;
 
         if (self.Properties.TryGetValue(key, out object? value))
@@ -1576,6 +1698,13 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
+        // Set or not, and before the children: a child named OnInvoke does not hide it.
+        if (IsCallback(self, key))
+        {
+            return L.RaiseError(
+                $"{key} is a callback member of {self.ClassName}; you can only set the callback value, get is not available");
+        }
+
         RobloxInstance? child = self.FindFirstChild(key);
         if (child is not null)
         {
@@ -1583,8 +1712,11 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         }
 
-        if (PushTextBoxProperty(L, self, key) || PushGuiState(L, self, key) || PushPageProperty(L, self, key))
+        if (PushTextBoxProperty(L, self, key) || PushGuiState(L, self, key) || PushPageProperty(L, self, key)
+            || PushCurveProperty(L, self, key) || PushMassProperty(L, self, key))
+        {
             return 1;
+        }
 
         if (DatabaseDefault(L, self, key) is { } fromDatabase)
             return fromDatabase;
@@ -1613,12 +1745,16 @@ public sealed partial class RobloxApi : IApiModule
         if (UnreachableMemberReason(self, key) is { } reason)
         {
             string api = $"{self.ClassName}:{key}";
+            string className = self.ClassName;
 
             // Pushed as a function rather than raised here, because the member genuinely
             // exists: `remote.FireServer` is a function in Roblox, and the thing that cannot
             // happen is the call. Erroring on the read would misreport which step is missing.
             L.PushHostFunction(key, lua =>
             {
+                if (CallRefusal(lua, className, key) is { } refusal)
+                    return lua.RaiseError(refusal);
+
                 _context.NoteApproximated(api, $"not supported: {reason}");
                 return lua.RaiseError($"{api} is not supported by this emulator: {reason}");
             });
@@ -1653,16 +1789,15 @@ public sealed partial class RobloxApi : IApiModule
                 // a script often stores or hooks one long before it calls it.
                 L.PushHostFunction(key, lua =>
                 {
+                    if (CallRefusal(lua, self.ClassName, key) is { } refusal)
+                        return lua.RaiseError(refusal);
+
                     _context.NoteApproximated(api, "not implemented");
                     return lua.RaiseError(
                         $"{api} is not implemented: it is a real member of {self.ClassName} in " +
                         $"Roblox's API dump, and this emulator does not build it.{restricted}");
                 });
                 return 1;
-
-            case ApiMemberKind.Callback:
-                return L.RaiseError(
-                    $"{key} is a callback member of {self.ClassName}; you can only set the callback value, get is not available");
 
             default:
                 _context.NoteApproximated(api, "not implemented");
@@ -1706,22 +1841,6 @@ public sealed partial class RobloxApi : IApiModule
             return NoServer;
         }
 
-        // WorldRoot's spatial queries. RaycastParams and OverlapParams are real, so a script
-        // gets as far as the query itself.
-        if (RobloxClassHierarchy.IsA(self.ClassName, "WorldRoot")
-            && key is "Raycast" or "Blockcast" or "Spherecast" or "Shapecast"
-                or "GetPartBoundsInBox" or "GetPartBoundsInRadius" or "GetPartsInPart"
-                or "ArePartsTouchingOthers" or "IsRegion3Empty" or "IsRegion3EmptyWithIgnoreList"
-                or "FindPartOnRay" or "findPartOnRay"
-                or "FindPartOnRayWithIgnoreList" or "FindPartOnRayWithWhitelist"
-                or "FindPartsInRegion3" or "findPartsInRegion3"
-                or "FindPartsInRegion3WithIgnoreList" or "FindPartsInRegion3WithWhiteList")
-        {
-            return "it is answered from the 3D world, and this emulator has no geometry or " +
-                "physics to search. An empty result would say that nothing was hit, which is " +
-                "not known";
-        }
-
         if (self.ClassName == "GuiService" && GuiServiceMethods.Contains(key))
             return "it reads or drives Roblox's own interface, and this emulator has none";
 
@@ -1757,6 +1876,8 @@ public sealed partial class RobloxApi : IApiModule
         if (self is null)
             return L.RaiseError("attempt to call a method on a destroyed or invalid Instance");
 
+        _bridge.CheckAccess(L, self);
+
         string? method = L.NamecallMethod();
         if (method is null)
             return L.RaiseError("__namecall was invoked without a method name");
@@ -1788,13 +1909,30 @@ public sealed partial class RobloxApi : IApiModule
         return L.Top;
     }
 
+    /// <summary>
+    /// The types the creator documentation lists for attributes, and EnumItem, which it does
+    /// not list and which this emulator took before it checked at all.
+    /// </summary>
+    private static readonly HashSet<string> AttributeTypes = new(StringComparer.Ordinal)
+    {
+        "string", "boolean", "number", "UDim", "UDim2", "BrickColor", "Color3", "Vector2", "Vector3",
+        "CFrame", "NumberSequence", "ColorSequence", "NumberRange", "Rect", "Font", "EnumItem",
+    };
+
     private int InstanceNewIndex(Lua L)
     {
         RobloxInstance? self = _bridge.ToInstance(L, 1);
         if (self is null)
             return L.RaiseError("attempt to assign to a destroyed or invalid Instance");
 
+        _bridge.CheckAccess(L, self);
+
         string key = L.CheckString(2);
+
+        if (WriteRefusal(L, self, key) is { } refusal)
+            return L.RaiseError(refusal);
+
+        _bridge.CheckAccess(L, _bridge.ToInstance(L, 3));
 
         switch (key)
         {
@@ -1829,6 +1967,14 @@ public sealed partial class RobloxApi : IApiModule
                 break;
         }
 
+        // Any value is taken, as in a real client: one that cannot be called fails when the
+        // callback is, not here. Not through WriteProperty, because Changed does not fire.
+        if (IsCallback(self, key))
+        {
+            _bridge.StoreValue(L, self.Callbacks, key, 3);
+            return 0;
+        }
+
         // Position, Orientation, Rotation and WorldPivot are views on the CFrame, so a
         // write to one of them is a write to that.
         if (IsDerivedFromCFrame(self, key))
@@ -1843,7 +1989,8 @@ public sealed partial class RobloxApi : IApiModule
             return 0;
         }
 
-        if (IsComputedByLayout(self, key))
+        // Every property Roblox marks read-only, from the reflection database.
+        if (RobloxReflection.FindProperty(self.ClassName, key)?.Scriptability == Scriptability.Read)
             return L.RaiseError($"{key} is a read-only property");
 
         WriteProperty(L, self, key, 3);
@@ -1869,7 +2016,7 @@ public sealed partial class RobloxApi : IApiModule
 
         try
         {
-            if (!_bridge.StoreValue(L, self.Properties, key, value))
+            if (!PrepareSoundWrite(L, self, ref key, ref value) || !_bridge.StoreValue(L, self.Properties, key, value))
                 return false;
         }
         finally
@@ -1881,6 +2028,7 @@ public sealed partial class RobloxApi : IApiModule
         InvalidateLayout(self, key);
         InvalidateScene(self);
         self.RaiseChanged(key);
+        SoundWritten(L, self, key);
 
         if (key == "Interactable")
             RefreshGuiStates([self]);
@@ -1967,6 +2115,9 @@ public sealed partial class RobloxApi : IApiModule
         if (signal is null)
             return L.RaiseError("attempt to connect to something that is not a signal");
 
+        if (ConnectRefusal(L, signal) is { } refusal)
+            return L.RaiseError(refusal);
+
         if (!L.IsFunction(2))
             return L.RaiseError("Connect expects a function");
 
@@ -1982,7 +2133,7 @@ public sealed partial class RobloxApi : IApiModule
 
         RobloxSignal.Connection connection = signal.Connect(new RobloxSignal.Connection(handlerRef, once, threadRef)
         {
-            OnExecutorThread = ThreadTagger.IsExecutorThread(L),
+            ThreadTag = L.GetThreadData(),
         });
 
         int handle = _bridge.RegisterConnection(connection);
@@ -2007,6 +2158,9 @@ public sealed partial class RobloxApi : IApiModule
         RobloxSignal? signal = _bridge.ToSignal(L, 1);
         if (signal is null)
             return L.RaiseError("attempt to wait on something that is not a signal");
+
+        if (ConnectRefusal(L, signal) is { } refusal)
+            return L.RaiseError(refusal);
 
         int[]? arguments = null;
         bool waiting = true;
@@ -2047,6 +2201,13 @@ public sealed partial class RobloxApi : IApiModule
         {
             L.GetRef(argument);
             L.Unref(argument);
+
+            // The waiter was given these on the thread that pumps events.
+            if (_bridge.MissingToSee(L, _bridge.ToInstance(L, -1)) != ThreadCapabilities.None)
+            {
+                L.Pop();
+                L.PushNil();
+            }
         }
 
         return arguments.Length;
@@ -2057,6 +2218,7 @@ public sealed partial class RobloxApi : IApiModule
         _context.HasRunnableTasks!() ||
         _bridge.HasDispatchableEvents ||
         _running.Any(tween => tween.IsRunning) ||
+        CanASoundFire() ||
         HasFrameListeners;
 
     private unsafe void PushConnection(Lua L, RobloxSignal signal, RobloxSignal.Connection connection, int handle)
@@ -2107,6 +2269,7 @@ public sealed partial class RobloxApi : IApiModule
 
         L.PushString("RBXScriptConnection");
         L.SetField(-2, "__type");
+        L.MarkOpaque(-1);
 
         L.SetMetatable(-2);
     }
@@ -2149,6 +2312,12 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
         L.SetField(-2, "__index");
+        SealEnumMetatable(L, "Enums");
+        L.SetHostFunction(-1, "__tostring", static lua =>
+        {
+            lua.PushString("Enums");
+            return 1;
+        });
         L.SetMetatable(enumRootIdx);
 
         foreach (KeyValuePair<string, RobloxEnumItem[]> definition in RobloxEnums.Definitions)
@@ -2214,6 +2383,7 @@ public sealed partial class RobloxApi : IApiModule
             L.PushString(enumName);
             L.SetField(-2, EnumNameKey);
 
+            SealEnumMetatable(L, "Enum");
             L.SetMetatable(enumIdx);
 
             L.SetField(enumRootIdx, enumName);
@@ -2224,6 +2394,21 @@ public sealed partial class RobloxApi : IApiModule
         L.Pop();
 
         L.SetGlobal("Enum");
+    }
+
+    /// <summary>
+    /// What <c>typeof</c>, <c>type</c> and <c>getmetatable</c> say of what the metatable on top
+    /// of the stack is for: the name given, "userdata" and nothing.
+    /// </summary>
+    private static void SealEnumMetatable(Lua L, string typeName)
+    {
+        L.PushString(typeName);
+        L.SetField(-2, "__type");
+
+        L.PushString("The metatable is locked");
+        L.SetField(-2, "__metatable");
+
+        L.MarkOpaque(-1);
     }
 
     /// <summary>
@@ -2251,8 +2436,7 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.PushString("EnumItem");
-        L.SetField(-2, "__type");
+        SealEnumMetatable(L, "EnumItem");
 
         L.PushValue(-1);
         _enumItemMetatableRef = L.Ref(-1);
@@ -2379,11 +2563,15 @@ public sealed partial class RobloxApi : IApiModule
         InstallInstanceFireGlobals(L);
         InstallSignalGlobals(L);
         InstallReflectionGlobals(L, _context);
+        InstallDrawing(L);
         _context.Vm.HostFunctionsAreExecutorApi = false;
 
         // A plain Roblox client has require, so it is the client's rather than the
         // executor's and isexecutorclosure must report it as such.
         InstallRequire(L);
+
+        L.PushTypeFunction();
+        L.SetGlobal("type");
 
         L.SetGlobalHostFunction("typeof", lua => TypeOf(lua));
         L.SetGlobalHostFunction("gcinfo", lua =>
@@ -2431,7 +2619,7 @@ public sealed partial class RobloxApi : IApiModule
 
         L.SetGlobalHostFunction("getinstances", lua =>
         {
-            PushInstanceList(lua, _bridge.KnownInstances);
+            _bridge.PushInstanceList(lua, _bridge.KnownInstances);
             return 1;
         });
 
@@ -2439,7 +2627,7 @@ public sealed partial class RobloxApi : IApiModule
         {
             // "Currently unparented, and no longer part of the DataModel hierarchy." The
             // DataModel itself has no parent but is the hierarchy, so it is excluded.
-            PushInstanceList(
+            _bridge.PushInstanceList(
                 lua,
                 [.. _bridge.KnownInstances.Where(i => i.Parent is null && !ReferenceEquals(i, DataModel))]);
 
@@ -2459,7 +2647,7 @@ public sealed partial class RobloxApi : IApiModule
         // getrunningscripts, which is not implemented for exactly that reason.
         L.SetGlobalHostFunction("getscripts", lua =>
         {
-            PushInstanceList(
+            _bridge.PushInstanceList(
                 lua,
                 [.. _bridge.KnownInstances.Where(i =>
                     RobloxClassHierarchy.IsA(i.ClassName, "LuaSourceContainer"))]);
@@ -2483,7 +2671,7 @@ public sealed partial class RobloxApi : IApiModule
         // have been while require did not exist.
         L.SetGlobalHostFunction("getloadedmodules", lua =>
         {
-            PushInstanceList(lua, _loadedModuleOrder);
+            _bridge.PushInstanceList(lua, _loadedModuleOrder);
             return 1;
         });
 
@@ -2541,17 +2729,6 @@ public sealed partial class RobloxApi : IApiModule
         };
 
         return _hiddenUi;
-    }
-
-    private void PushInstanceList(Lua L, IReadOnlyList<RobloxInstance> instances)
-    {
-        L.CreateTable(instances.Count, 0);
-
-        for (int i = 0; i < instances.Count; i++)
-        {
-            _bridge.PushInstance(L, instances[i]);
-            L.RawSetI(-2, i + 1);
-        }
     }
 
     // ------------------------------------------------------- signal globals
@@ -2789,6 +2966,11 @@ public sealed partial class RobloxApi : IApiModule
                     "Roblox's reflection database does not define that class");
             }
 
+            ThreadCapabilities missing = _bridge.Missing(lua, ThreadIdentity.RequiredToCreate(className));
+
+            if (missing != ThreadCapabilities.None)
+                return lua.RaiseError(ThreadIdentity.Refusal("create", className, missing));
+
             if (descriptor.Tags.Contains("NotCreatable"))
             {
                 return lua.RaiseError(
@@ -2805,6 +2987,7 @@ public sealed partial class RobloxApi : IApiModule
                 if (parent is null)
                     return lua.RaiseError("Instance.new: the second argument must be an Instance or nil");
 
+                _bridge.CheckAccess(lua, parent);
                 instance.Parent = parent;
             }
 

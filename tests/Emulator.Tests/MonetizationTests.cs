@@ -282,6 +282,32 @@ public sealed class MonetizationTests(EmulatorFixture fixture) : IClassFixture<E
             Assert.Single(fixture.Http.History).Url);
     }
 
+    /// <summary>
+    /// The web endpoint gives a group's legacy agent id; since July 2026 the engine gives 0.
+    /// </summary>
+    [Fact]
+    public void AGroupCreatorsIdIsZeroAndAUsersIsKept()
+    {
+        static System.Text.Json.JsonElement Answer(string json) => System.Text.Json.JsonDocument.Parse(
+            Emulator.Core.Roblox.RobloxApi.ProductInfoAsTheEngineAnswers(
+                System.Text.Encoding.UTF8.GetBytes(json))).RootElement;
+
+        System.Text.Json.JsonElement group = Answer(
+            """{"Name":"Snipe é","PriceInRobux":null,"Creator":{"Id":11997589283,"CreatorType":"Group","CreatorTargetId":943135088}}""");
+
+        Assert.Equal(0, group.GetProperty("Creator").GetProperty("Id").GetInt64());
+        Assert.Equal(943135088, group.GetProperty("Creator").GetProperty("CreatorTargetId").GetInt64());
+        Assert.Equal("Snipe é", group.GetProperty("Name").GetString());
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, group.GetProperty("PriceInRobux").ValueKind);
+
+        System.Text.Json.JsonElement user = Answer(
+            """{"Creator":{"Id":156,"CreatorType":"User","CreatorTargetId":156}}""");
+
+        Assert.Equal(156, user.GetProperty("Creator").GetProperty("Id").GetInt64());
+
+        Assert.Equal("not json", Emulator.Core.Roblox.RobloxApi.ProductInfoAsTheEngineAnswers("not json"u8.ToArray()));
+    }
+
     [Theory]
     [InlineData("Product")]
     [InlineData("Subscription")]

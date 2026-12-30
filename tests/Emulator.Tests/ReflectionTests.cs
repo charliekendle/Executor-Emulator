@@ -163,47 +163,12 @@ public sealed class ReflectionTests(EmulatorFixture fixture) : IClassFixture<Emu
     [Fact]
     public void ThreadIdentityIsReportedAndCanBeSet()
     {
+        // What it gates is in ThreadIdentityTests.
         Assert.Equal("8 3", fixture.Single("""
             local before = getthreadidentity()
             setthreadidentity(3)
             print(before, getthreadidentity())
             """));
-    }
-
-    /// <summary>
-    /// Identity is per thread, which is what the documented example turns on.
-    /// </summary>
-    [Fact]
-    public void ThreadIdentityIsPerThread()
-    {
-        // task.spawn resumes the new thread immediately, so both identities are read
-        // while both threads are live. task.defer would not run until the chunk returned.
-        Assert.Equal(["2", "3"], fixture.Output("""
-            setthreadidentity(3)
-
-            task.spawn(function()
-                setthreadidentity(2)
-                print(getthreadidentity())
-            end)
-
-            print(getthreadidentity())
-            """));
-    }
-
-    /// <summary>
-    /// Setting an identity is recorded as an approximation, because nothing enforces it.
-    /// </summary>
-    [Fact]
-    public void SettingThreadIdentityIsReportedAsNotEnforced()
-    {
-        // Its own emulator: the note is raised once per run, and another test in this
-        // class will already have spent the shared fixture's.
-        using var isolated = new EmulatorFixture();
-        isolated.Run("setthreadidentity(2)");
-
-        Assert.Contains(
-            isolated.Diagnostics,
-            entry => entry.Text.Contains("setthreadidentity") && entry.Text.Contains("nothing is gated"));
     }
 
     // ------------------------------------------------------ property defaults
@@ -419,15 +384,12 @@ public sealed class ReflectionTests(EmulatorFixture fixture) : IClassFixture<Emu
     }
 
     [Fact]
-    public void PhysicalPropertiesAndFontRefuseTheConstructorsTheyCannotAnswer()
+    public void FontRefusesTheEnumItCannotAnswer()
     {
-        // The material physics figures are published nowhere this emulator reads, and
-        // Roblox's Enum.Font table leaves Arial out. Neither invents an answer.
-        Assert.Equal("false true false true", fixture.Single("""
-            local okMaterial, materialErr = pcall(PhysicalProperties.new, Enum.Material.Plastic)
+        // Roblox's Enum.Font table leaves Arial out, and this does not invent an answer.
+        Assert.Equal("false true", fixture.Single("""
             local okFont, fontErr = pcall(Font.fromEnum, Enum.Font.Arial)
-            print(okMaterial, materialErr:find("not implemented") ~= nil,
-                  okFont, fontErr:find("not implemented") ~= nil)
+            print(okFont, fontErr:find("not implemented") ~= nil)
             """));
     }
 

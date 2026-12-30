@@ -678,6 +678,86 @@ public sealed class ExecutorApiTests(EmulatorFixture fixture) : IClassFixture<Em
     }
 
     [Fact]
+    public void ANewCClosureWorksAsAHook()
+    {
+        // The wrapper finds its target by its own identity, and a hook copies its body into
+        // another closure, so the hooked one needs its own entry. The first call used to raise
+        // "the wrapped function is no longer registered".
+        Assert.Equal(
+            [
+                "function hooked a", "function restored",
+                "twice 2 1 x", "twice restored x",
+                "metamethod Place blocked", "metamethod restored false",
+                "yields 5 done",
+                "wrapper new old", "wrapper restored old",
+            ],
+            fixture.Output("""
+                local captured, old = identifyexecutor, nil
+                old = hookfunction(identifyexecutor, newcclosure(function(a)
+                    return type(old()) == "string" and "hooked " .. a
+                end))
+                print("function", captured("a"))
+                restorefunction(identifyexecutor)
+                print("function", type(captured()) == "string" and "restored")
+
+                -- Two hooks deep, each reaching the one below, then back to the first.
+                local target = newcclosure(function(...) return ... end)
+                local first, second
+                first = hookfunction(target, newcclosure(function(...) return 1, first(...) end))
+                second = hookfunction(target, newcclosure(function(...) return 2, second(...) end))
+                print("twice", target("x"))
+                restorefunction(target)
+                print("twice restored", target("x"))
+
+                local meta = getrawmetatable(game)
+                local before
+                before = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                    if getnamecallmethod() == "Kick" and checkcaller() then return "blocked" end
+                    return before(self, ...)
+                end))
+                print("metamethod", game:GetFullName(), game:GetService("Players").LocalPlayer:Kick("no"))
+                restorefunction(meta.__namecall)
+                print("metamethod restored", (pcall(function() return game:NoSuchMethod() end)))
+
+                -- The continuation has to come across too, or the hook could not yield.
+                hookfunction(getexecutorname, newcclosure(function() return coroutine.yield(5) end))
+                local co = coroutine.create(getexecutorname)
+                local _, yielded = coroutine.resume(co)
+                local _, finished = coroutine.resume(co, "done")
+                restorefunction(getexecutorname)
+                print("yields", yielded, finished)
+
+                -- And the other way round: a wrapper has no upvalue slot, but it has the table.
+                local wrapped = newcclosure(function() return "old" end)
+                local original = hookfunction(wrapped, function() return "new" end)
+                print("wrapper", wrapped(), original())
+                restorefunction(wrapped)
+                print("wrapper restored", wrapped())
+                """));
+    }
+
+    [Fact]
+    public void AHookedFunctionKeepsItsUpvalueSlots()
+    {
+        // Luau frees a closure by the size its upvalue count gives, so a hook that lowered the
+        // count sent the block back to the wrong size class. Keeping it also lets the original
+        // back in, however few upvalues the hook in between had.
+        Assert.Equal("hooked 6 hooked 6", fixture.Single("""
+            local function make(a, b, c) return function() return a + b + c end end
+            local lua = make(1, 2, 3)
+            hookfunction(lua, function() return "hooked" end)
+            local whileHooked = lua()
+            restorefunction(lua)
+
+            local first = lua()
+            hookfunction(lua, function() return "hooked" end)
+            local again = lua()
+            restorefunction(lua)
+            print(whileHooked, first, again, lua())
+            """));
+    }
+
+    [Fact]
     public void CloneFunctionKeepsACClosureACClosure()
     {
         Assert.Equal("true true", fixture.Single("""

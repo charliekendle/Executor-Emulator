@@ -96,7 +96,6 @@ public sealed class ExecutorEnvironment : IDisposable
         _modules.Add(Environment);
         _modules.Add(new HookApi());
         _modules.Add(new DebugApi());
-        _modules.Add(new DrawingApi());
         _modules.Add(Roblox);
 
         Lua L = Vm.Main;

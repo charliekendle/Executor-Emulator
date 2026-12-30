@@ -16,6 +16,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Ogg Vorbis, which Windows' player does not open. Pure C#, MIT. -->
+    <PackageReference Include="NVorbis" Version="0.10.5" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Emulator.Core\Emulator.Core.csproj" />
   </ItemGroup>
 

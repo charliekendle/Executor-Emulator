@@ -20,6 +20,15 @@ public sealed class RobloxSignal(string name)
 
     public string Name { get; } = name;
 
+    /// <summary>The event's own name, without the instance's, which is how an error names it.</summary>
+    public string EventName { get; init; } = name;
+
+    /// <summary>
+    /// The security level Roblox declares for the event. Reading one is always allowed;
+    /// connecting to it is what needs the capability.
+    /// </summary>
+    public string Security { get; init; } = "None";
+
     /// <summary>
     /// Called when a firing is queued, so the dispatcher knows this signal has work.
     /// </summary>
@@ -50,10 +59,10 @@ public sealed class RobloxSignal(string name)
         public int ThreadRef { get; private set; } = threadRef;
 
         /// <summary>
-        /// Whether an executor thread made the connection, so that <c>checkcaller</c>
-        /// answers the same inside the handler as it did outside it.
+        /// The tag of the thread that made the connection, so that <c>checkcaller</c> and the
+        /// thread identity are the same inside the handler as they were outside it.
         /// </summary>
-        public bool OnExecutorThread { get; init; }
+        public IntPtr ThreadTag { get; init; }
 
         /// <summary>
         /// What a <c>Wait</c> does with the arguments, given where they are on the stack

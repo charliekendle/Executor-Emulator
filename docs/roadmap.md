@@ -144,30 +144,23 @@ control flow and will never read like a source file.
 
 ## Smaller known gaps
 
-- [ ] **`Path2D`'s curve methods** — the instance accepts control points as a property but
-
-      has no `SetControlPoints`, `GetControlPoints`, `Closed`, `GetLength`,
-      `GetPositionOnCurve`, `GetTangentOnCurve` or their two `ArcLength` variants. The
-      datatype `Path2DControlPoint` is real; what is absent is the curve itself, which is
-      cubic Hermite over UDim2 points plus an arc-length reparameterisation for the last
-      two. Worth more than its size suggests: it is obscure engine maths, which makes it
-      exactly what an anti-tamper routine measures an environment with.
-- [ ] **`FloatCurve` and `RotationCurve` keys** — `SetKeys`, `GetKeys`, `InsertKey`,
-      `RemoveKeyAtIndex` and `GetValueAtTime` are all absent. Three interpolation modes,
-      and the rotation one interpolates CFrames.
+- [x] **A `newcclosure` as a hook's replacement**, and as the function that is hooked.
+- [ ] **`WebSocket.connect`**, the one sUNC entry that is neither built nor refused. It needs the same
+      HTTP switch, host approval and Inspector record as every other request.
+- [x] **`Path2D`'s curve methods**, by parameter and by arc length, and `GetSegmentCount`.
+- [ ] **`Path2D` drawn in the Viewport.**
+- [x] **The four animation curves**, keys and interpolation.
+- [x] **`Sound` playback** of local files and asset ids, OGG included, and `SoundService:PlayLocalSound`.
+- [x] **Spatial queries** against parts, and mass from the material.
+- [x] **`EncodingService`.**
 - [ ] **`TweenService:SmoothDamp`** — a documented formula, Vector3 in and out.
 - [ ] **`LuauVm._loadedChunks` grows without bound** — every loadstring chunk name is
       retained because `isexecutorclosure` answers from that set. Bounded in practice by
       the script timeout. Capping it would make `isexecutorclosure` answer wrongly, which
       is worse, so it needs a better idea rather than a cap.
-- [ ] **`restorefunction` cannot restore a C closure** allocated with more than one upvalue
-      slot. It refuses with a reason; host functions have exactly one, so the common case
-      works.
-- [ ] **Drawing library** — depends on the viewport above. Even with a renderer the
-      objection that there is nothing to draw over still stands, so this stays a question
-      rather than a commitment. The group now *refuses by name* rather than being absent,
-      which is a different thing from being implemented: see
-      [Not implemented](fidelity.md#not-implemented).
+- [x] **`restorefunction` after a hook with fewer upvalues** than the original.
+- [x] **Drawing library**, drawn over the GUI in the Viewport.
+- [ ] **32-bit storage in `Color3`, `UDim` and the keypoints.**
 
 ## Decisions still open
 

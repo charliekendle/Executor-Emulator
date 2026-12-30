@@ -39,6 +39,64 @@ static int lh_trampoline(lua_State* L)
     return r;
 }
 
+// The key marking a metatable whose tables `type` calls userdata. Its address, so no script
+// can make an equal one.
+static char lh_opaque_key;
+
+// Luau's `type`, except that a table marked by lh_markopaque answers "userdata". Native,
+// because a script reads `type` constantly, and may ask where it is defined.
+static int lh_type(lua_State* L)
+{
+    luaL_checkany(L, 1);
+
+    if (lua_type(L, 1) == LUA_TTABLE && lua_getmetatable(L, 1))
+    {
+        lua_pushlightuserdata(L, &lh_opaque_key);
+        lua_rawget(L, -2);
+
+        if (!lua_isnil(L, -1))
+        {
+            lua_pushstring(L, "userdata");
+            return 1;
+        }
+    }
+
+    // Not luaL_typename, which answers with a __type.
+    lua_pushstring(L, lua_typename(L, lua_type(L, 1)));
+    return 1;
+}
+
+LH_API void LH_CALL lh_pushtypefunction(lua_State* L)
+{
+    lua_pushcfunction(L, lh_type, "type");
+}
+
+// Gives a new table its metatable and makes it read-only, returning it. table.freeze refuses
+// a table whose metatable is protected, and setmetatable refuses one that is read-only.
+static int lh_seal(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    lua_settop(L, 2);
+    lua_setmetatable(L, 1);
+    lua_setreadonly(L, 1, 1);
+    return 1;
+}
+
+LH_API void LH_CALL lh_pushsealfunction(lua_State* L)
+{
+    lua_pushcfunction(L, lh_seal, "seal");
+}
+
+LH_API void LH_CALL lh_markopaque(lua_State* L, int32_t idx)
+{
+    int absolute = lua_absindex(L, idx);
+
+    lua_pushlightuserdata(L, &lh_opaque_key);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, absolute);
+}
+
 LH_API void* LH_CALL lh_trampoline_address(void)
 {
     return (void*)lh_trampoline;

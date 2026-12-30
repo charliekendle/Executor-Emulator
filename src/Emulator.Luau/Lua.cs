@@ -466,7 +466,7 @@ public readonly unsafe struct Lua(IntPtr state)
     /// </summary>
     /// <remarks>
     /// Distinct from <see cref="UpvalueCount"/>, which reports the closure's own count -
-    /// a hook can have shrunk that.
+    /// after a hook that can be more than the prototype uses.
     /// </remarks>
     public int ProtoUpvalueCount(int idx) => LuauNative.ProtoNUps(State, idx);
 
@@ -611,6 +611,25 @@ public readonly unsafe struct Lua(IntPtr state)
     public bool GetMetatable(int idx) => LuauNative.GetMetatable(State, idx) != 0;
 
     public bool SetMetatable(int idx) => ThrowIfRaised(LuauNative.SetMetatable(State, idx)) != 0;
+
+    /// <summary>
+    /// Marks the metatable at <paramref name="idx"/> as belonging to a type a script must see
+    /// as userdata, which is what <see cref="PushTypeFunction"/>'s <c>type</c> then calls it.
+    /// </summary>
+    public void MarkOpaque(int idx)
+    {
+        CheckTable(idx);
+        LuauNative.MarkOpaque(State, idx);
+    }
+
+    /// <summary>Pushes the <c>type</c> that knows about <see cref="MarkOpaque"/>.</summary>
+    public void PushTypeFunction() => LuauNative.PushTypeFunction(State);
+
+    /// <summary>
+    /// Pushes <c>seal(table, metatable)</c>, which sets the metatable and makes the table
+    /// read-only. For the prelude alone.
+    /// </summary>
+    public void PushSealFunction() => LuauNative.PushSealFunction(State);
 
     public void SetReadOnly(int idx, bool enabled) => LuauNative.SetReadOnly(State, idx, enabled ? 1 : 0);
 

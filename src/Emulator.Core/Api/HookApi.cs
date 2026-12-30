@@ -1,3 +1,4 @@
+using Emulator.Core.Roblox;
 using Emulator.Luau;
 
 namespace Emulator.Core.Api;
@@ -228,6 +229,7 @@ public sealed class HookApi : IApiModule
 
         int originalIndex = L.Top;
 
+        int needed = L.UpvalueCount(replArg);
         HookResult outcome = L.HookFunction(targetArg, replArg);
 
         if (outcome == HookResult.NeedsLuaWrapper)
@@ -239,6 +241,8 @@ public sealed class HookApi : IApiModule
             if (WrapCallableRaw(L) != 0)
                 return L.RaiseError("hookfunction: the replacement could not be wrapped");
 
+            // The wrapper's count, not the replacement's: it is what has to fit.
+            needed = L.UpvalueCount(L.Top);
             outcome = L.HookFunction(targetArg, L.Top);
             L.Pop();
         }
@@ -248,7 +252,7 @@ public sealed class HookApi : IApiModule
             string reason = outcome switch
             {
                 HookResult.TooManyUpvalues =>
-                    $"the replacement needs {L.UpvalueCount(replArg)} upvalue(s) but the target was allocated with " +
+                    $"the replacement needs {needed} upvalue(s) but the target was allocated with " +
                     $"{L.UpvalueCount(targetArg)}. A Luau closure's upvalue array is fixed when it is created, so a " +
                     "body needing more has nowhere to store them. Wrap the replacement in a function that captures less.",
                 HookResult.NoUpvalueSlot =>
@@ -328,9 +332,8 @@ public sealed class HookApi : IApiModule
         {
             L.Pop(2);
 
-            // The one case this hits in practice is a C closure that was allocated with
-            // more upvalue slots than the hook left it reporting; say so rather than
-            // claiming the function was restored.
+            // A hook leaves the upvalue count alone, so the original always fits. Say so
+            // rather than claiming the function was restored, should that ever change.
             return L.RaiseError(
                 $"restorefunction: the original could not be put back ({outcome}). " +
                 "A Luau closure's upvalue array is fixed when it is created, so an original " +
@@ -473,13 +476,36 @@ public sealed class HookApi : IApiModule
 /// </remarks>
 public static class ThreadTagger
 {
-    // Any non-null, process-unique value works; the address of a static field is the
-    // cheapest way to get one that cannot collide with another subsystem's tag.
-    private static readonly IntPtr ExecutorTag = (IntPtr)0x4558_4543; // "EXEC"
+    // The whole tag lives in the pointer Luau copies to every thread a thread makes, so a
+    // coroutine starts with its creator's origin and identity, and nothing has to be cleaned
+    // up when one is collected. A table keyed by thread address did have to be: addresses are
+    // reused, and a new coroutine could start with a dead one's identity.
+    private const long Marker = 0x4558_4543; // "EXEC", so no other subsystem's tag is mistaken for one
+    private const int MarkerShift = 16;
+    private const long ExecutorBit = 1 << 8;
+    private const long IdentityMask = 0xFF;
 
-    public static void MarkExecutorThread(Lua L) => L.SetThreadData(ExecutorTag);
+    public static void MarkExecutorThread(Lua L) => L.SetThreadData(Tag(true, ThreadIdentity.Default));
 
-    public static void ClearTag(Lua L) => L.SetThreadData(IntPtr.Zero);
+    public static bool IsExecutorThread(Lua L) => IsExecutorTag(L.GetThreadData());
 
-    public static bool IsExecutorThread(Lua L) => L.GetThreadData() == ExecutorTag;
+    public static bool IsExecutorTag(IntPtr tag) => IsTag(tag) && (tag & ExecutorBit) != 0;
+
+    /// <summary>
+    /// The thread's identity. A thread with no tag is the emulated engine's own, which nothing
+    /// is kept from.
+    /// </summary>
+    public static int IdentityOf(Lua L)
+    {
+        IntPtr tag = L.GetThreadData();
+        return IsTag(tag) ? (int)(tag & IdentityMask) : ThreadIdentity.Default;
+    }
+
+    public static void SetIdentity(Lua L, int identity) =>
+        L.SetThreadData(Tag(IsExecutorThread(L), identity));
+
+    private static bool IsTag(IntPtr tag) => (long)tag >> MarkerShift == Marker;
+
+    private static IntPtr Tag(bool executor, int identity) =>
+        (IntPtr)((Marker << MarkerShift) | (executor ? ExecutorBit : 0) | (long)identity);
 }

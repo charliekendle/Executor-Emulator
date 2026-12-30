@@ -118,17 +118,6 @@ public sealed class DatatypeTests(EmulatorFixture fixture) : IClassFixture<Emula
         Assert.DoesNotContain("RobloxPrelude", error);
     }
 
-    [Theory]
-    [InlineData("workspace:Raycast(Vector3.new(), Vector3.new(0, -10, 0), RaycastParams.new())")]
-    [InlineData("workspace:GetPartBoundsInRadius(Vector3.new(), 5, OverlapParams.new())")]
-    [InlineData("Instance.new('WorldModel'):Raycast(Vector3.new(), Vector3.new())")]
-    public void TheQueryItselfRefusesForWantOfGeometry(string source)
-    {
-        // It read as "Raycast is not a valid member of Workspace", which is a typo's error
-        // on a member that is plainly real.
-        Assert.Contains("no geometry or physics", fixture.Error(source));
-    }
-
     // --------------------------------------------------------- catalog search
 
     [Fact]

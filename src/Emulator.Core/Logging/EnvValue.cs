@@ -121,7 +121,7 @@ public abstract record EnvValue
     public sealed record Vector(float X, float Y, float Z) : EnvValue
     {
         public override string Line =>
-            $"vector({Number.Format(X)}, {Number.Format(Y)}, {Number.Format(Z)})";
+            $"Vector3.new({Number.Format(X)}, {Number.Format(Y)}, {Number.Format(Z)})";
     }
 
     /// <param name="Entries">Key/value pairs in the order the raw traversal found them.</param>

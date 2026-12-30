@@ -101,6 +101,9 @@ public sealed partial class RobloxApi
         AddScreens(L, items, _localPlayer.FindFirstChildOfClass("PlayerGui"), placed => ReadItem(L, placed));
         AddScreens(L, items, DataModel.FindFirstChildOfClass("CoreGui"), placed => ReadItem(L, placed));
 
+        // Over everything Roblox draws, its own interface included.
+        AddDrawings(items);
+
         var scene = new GuiScene(ScreenSize.X, ScreenSize.Y, items, [.. _notDrawn.Order(StringComparer.Ordinal)])
         {
             TextFocused = HasTextFocus,

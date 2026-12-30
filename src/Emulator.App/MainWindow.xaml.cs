@@ -37,6 +37,8 @@ public partial class MainWindow : Window
     private ImageAssets _images = null!;
     private int _imagesShown = -1;
     private ExecutorList _executorList = null!;
+    private readonly SoundPlayer _sounds;
+    private SoundDownloads _soundDownloads = null!;
     private IReadOnlyList<ExecutorList.Executor> _executors = [];
     private bool _fetchingExecutorNames;
 
@@ -72,6 +74,7 @@ public partial class MainWindow : Window
         InitializeComponent();
 
         _store.LoadSettings(_settings, _identity);
+        _sounds = new SoundPlayer(_console.Warning) { Muted = !_settings.PlaySounds };
         _openCloudKey = new OpenCloudKeyStore(_store.StorePath);
 
         BuildEnvironment();
@@ -125,9 +128,12 @@ public partial class MainWindow : Window
         _images = new ImageAssets(_http, LoadOpenCloudKey);
         Viewport.Images = _images;
         _imagesShown = -1;
+        _soundDownloads = new SoundDownloads(_http, LoadOpenCloudKey, message => _console.Info($"Sound: {message}"));
         _executorList = new ExecutorList(_http);
 
         _host = new ScriptHost(_settings, _workspace, _console, _http, _identity);
+        ScriptHost host = _host;
+        _sounds.Owner = host;
         _host.RunStarted += () => Dispatcher.Invoke(() => SetRunning(true));
         _host.RunCompleted += OnRunCompleted;
 
@@ -140,6 +146,10 @@ public partial class MainWindow : Window
             env.Roblox.TextMeasurer = GuiTextLayout.Measure;
             env.Roblox.TextCaretLocator = GuiTextLayout.Carets;
             env.Roblox.Images = _images;
+            env.Roblox.SoundDownloads = _soundDownloads;
+
+            // Posted and not waited for: this is the VM's thread.
+            env.Roblox.SoundOutput = voices => Dispatcher.BeginInvoke(() => _sounds.Show(host, voices));
         });
     }
 
@@ -234,6 +244,7 @@ public partial class MainWindow : Window
 
         _notes.Clear();
         _images.BeginRun();
+        _soundDownloads.Reset();
 
         // Watching the GUI appear is what the Viewport is for, so a run from there stays there.
         if (MainTabs.SelectedItem != ViewportTab)
@@ -257,6 +268,9 @@ public partial class MainWindow : Window
 
     private void OnStop(object sender, RoutedEventArgs e)
     {
+        // Music goes on after the script that started it, as a GUI does.
+        _sounds.Silence();
+
         if (!_host.IsRunning && !_host.IsHandlingInput)
             return;
 
@@ -327,7 +341,7 @@ public partial class MainWindow : Window
     private void SetRunning(bool running)
     {
         ExecuteButton.IsEnabled = !running;
-        StopButton.IsEnabled = running;
+        StopButton.IsEnabled = running || _sounds.IsPlaying;
 
         if (running)
         {
@@ -344,7 +358,7 @@ public partial class MainWindow : Window
     private void ShowInputHandling()
     {
         bool handling = _host.IsHandlingInput;
-        StopButton.IsEnabled = _host.IsRunning || (handling && _wasHandlingInput);
+        StopButton.IsEnabled = _host.IsRunning || (handling && _wasHandlingInput) || _sounds.IsPlaying;
         _wasHandlingInput = handling;
     }
 
@@ -1145,6 +1159,7 @@ public partial class MainWindow : Window
             FollowRedirectsBox.IsChecked = _settings.FollowRedirects;
             WarnDangerousBox.IsChecked = _settings.WarnOnDangerousCalls;
             AllowLoadstringBox.IsChecked = _settings.AllowLoadstring;
+            PlaySoundsBox.IsChecked = _settings.PlaySounds;
 
             EnvLogRecordBox.IsChecked = _settings.LogEnvironment;
             EnvLogReturnsBox.IsChecked = _settings.LogReturns;
@@ -1191,6 +1206,8 @@ public partial class MainWindow : Window
         _settings.FollowRedirects = FollowRedirectsBox.IsChecked == true;
         _settings.WarnOnDangerousCalls = WarnDangerousBox.IsChecked == true;
         _settings.AllowLoadstring = AllowLoadstringBox.IsChecked == true;
+        _settings.PlaySounds = PlaySoundsBox.IsChecked == true;
+        _sounds.Muted = !_settings.PlaySounds;
 
         if (double.TryParse(HttpTimeoutBox.Text, out double httpTimeout) && httpTimeout > 0)
             _settings.HttpTimeout = TimeSpan.FromSeconds(httpTimeout);
@@ -1297,6 +1314,7 @@ public partial class MainWindow : Window
         // Cleared rather than left as dots: once saved, the window never holds the key again.
         OpenCloudKeyBox.Clear();
         _images.KeyChanged();
+        _soundDownloads.Reset();
         OpenCloudKeyStatus.Text = "Key saved. Test it on an image someone else uploaded to see what it can reach.";
         UpdateOpenCloudKeyButtons();
     }
@@ -1536,6 +1554,7 @@ public partial class MainWindow : Window
         _host.RunCompleted -= OnRunCompleted;
         _host.Dispose();
         _http.Dispose();
+        _sounds.Dispose();
         _store.Dispose();
 
         base.OnClosing(e);

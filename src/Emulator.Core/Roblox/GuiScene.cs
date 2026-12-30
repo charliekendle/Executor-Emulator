@@ -68,6 +68,9 @@ public sealed record GuiItem(
 
     public GuiPicture? Picture { get; init; }
 
+    /// <summary>Lines and corners rather than a box: what the Drawing library makes.</summary>
+    public GuiShape? Shape { get; init; }
+
     /// <summary>What to write in the box standing in for something never drawn, or null.</summary>
     public string? Placeholder { get; init; }
 
@@ -83,6 +86,11 @@ public sealed record GuiItem(
 
     public double ScrollBarOpacity { get; init; }
 }
+
+/// <param name="Points">In screen pixels.</param>
+/// <param name="Thickness">Of the line, which a filled shape has none of.</param>
+public sealed record GuiShape(
+    IReadOnlyList<GuiVector> Points, bool Closed, bool Filled, GuiColor Color, double Opacity, double Thickness);
 
 /// <param name="Id">The same for every object in one CanvasGroup, and different from every other group's.</param>
 public readonly record struct GuiLayer(int Id, double Opacity);

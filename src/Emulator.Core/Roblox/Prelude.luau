@@ -18,6 +18,9 @@ local Prelude = {}
 -- change what these types accept), the clock in milliseconds, and the local time zone.
 local host = ...
 
+-- Luau's own. The one scripts get answers "userdata" for the tables made in this file.
+local type = type
+
 -- Forward declarations so the types can refer to one another.
 local Vector3, Vector2, CFrame, Color3, UDim, UDim2
 
@@ -94,7 +97,7 @@ local aliasOf = host.cloneFunction
 -- stack and shift the blame to this file, which is exactly what aliasOf above is about.
 local function sealFields(meta, members)
     meta.__newindex = function(self, key, _)
-        if rawget(self, key) ~= nil or members[key] ~= nil or rawget(meta, key) ~= nil then
+        if (type(self) == "table" and rawget(self, key) ~= nil) or members[key] ~= nil or rawget(meta, key) ~= nil then
             error(string.format("%s.%s is read-only", meta.__type, tostring(key)), 2)
         end
 
@@ -106,9 +109,7 @@ end
 -- components stay as plain fields under their real names because the managed side reads
 -- them with the raw getters and must keep doing so - landmines 17 and 22 - so hiding them
 -- behind the metatable was never an option.
-local function sealed(value, meta)
-    return table.freeze(setmetatable(value, meta))
-end
+local sealed = host.seal
 
 -- ---------------------------------------------------------------------------
 -- Vector3
@@ -117,62 +118,32 @@ end
 -- Every value type's metatable carries __type, which is what `typeof` reports. Without
 -- it the only thing left to go on is the shape of the fields, and two types can share a
 -- shape - a UDim2's X and Y against a Vector2's.
-local Vector3Meta = { __type = "Vector3" }
-Vector3Meta.__index = Vector3Meta
+--
+-- A Vector3 is not a table like the rest: it is Luau's own `vector`, as it is in Roblox. So
+-- `type` answers "vector", the components are single precision, two equal ones are the same
+-- value to rawequal and to a table key, and the arithmetic is the VM's. The metatable belongs
+-- to the whole type, and the VM asks it only for what it does not do itself: a name that is not a
+-- constant X, Y or Z, a write, a tostring.
+local Vector3Meta = { __type = "Vector3", __metatable = "The metatable is locked" }
+
+-- A copy, so that a script replacing the global does not change what a Vector3 answers.
+local vectorLibrary = table.clone(vector)
+local createVector = vectorLibrary.create
+
+-- What is not a number counts as 0, nil included.
+local function component(value): number
+    return type(value) == "string" and tonumber(value) or 0
+end
 
 local function newVector3(x: number, y: number, z: number)
-    return sealed({ X = x or 0, Y = y or 0, Z = z or 0 }, Vector3Meta)
+    return createVector(
+        type(x) == "number" and x or component(x),
+        type(y) == "number" and y or component(y),
+        type(z) == "number" and z or component(z))
 end
 
 local function isVector3(v)
-    return type(v) == "table" and getmetatable(v) == Vector3Meta
-end
-
-function Vector3Meta.__add(a, b)
-    return newVector3(a.X + b.X, a.Y + b.Y, a.Z + b.Z)
-end
-
-function Vector3Meta.__sub(a, b)
-    return newVector3(a.X - b.X, a.Y - b.Y, a.Z - b.Z)
-end
-
-function Vector3Meta.__mul(a, b)
-    -- Roblox allows Vector3 * number, number * Vector3 and componentwise Vector3 * Vector3.
-    if type(a) == "number" then
-        return newVector3(a * b.X, a * b.Y, a * b.Z)
-    elseif type(b) == "number" then
-        return newVector3(a.X * b, a.Y * b, a.Z * b)
-    else
-        return newVector3(a.X * b.X, a.Y * b.Y, a.Z * b.Z)
-    end
-end
-
-function Vector3Meta.__div(a, b)
-    if type(b) == "number" then
-        return newVector3(a.X / b, a.Y / b, a.Z / b)
-    elseif type(a) == "number" then
-        return newVector3(a / b.X, a / b.Y, a / b.Z)
-    else
-        return newVector3(a.X / b.X, a.Y / b.Y, a.Z / b.Z)
-    end
-end
-
-function Vector3Meta.__idiv(a, b)
-    if type(b) == "number" then
-        return newVector3(a.X // b, a.Y // b, a.Z // b)
-    elseif type(a) == "number" then
-        return newVector3(a // b.X, a // b.Y, a // b.Z)
-    else
-        return newVector3(a.X // b.X, a.Y // b.Y, a.Z // b.Z)
-    end
-end
-
-function Vector3Meta.__unm(a)
-    return newVector3(-a.X, -a.Y, -a.Z)
-end
-
-function Vector3Meta.__eq(a, b)
-    return a.X == b.X and a.Y == b.Y and a.Z == b.Z
+    return type(v) == "vector"
 end
 
 function Vector3Meta.__tostring(a)
@@ -182,24 +153,23 @@ end
 -- Deprecated in Roblox and still present.
 local Vector3Aliases = { x = "X", y = "Y", z = "Z", magnitude = "Magnitude", unit = "Unit" }
 
--- Magnitude and Unit are properties in Roblox, not methods, so they are resolved here
--- rather than stored - storing them would go stale the moment a component changed.
+-- Magnitude and Unit are properties in Roblox, not methods. The unit of a zero vector has nan
+-- components there, which is what vector.normalize answers too.
 function Vector3Meta.__index(self, key)
-    if key == "Magnitude" then
-        return math.sqrt(self.X * self.X + self.Y * self.Y + self.Z * self.Z)
-    elseif key == "Unit" then
-        local m = math.sqrt(self.X * self.X + self.Y * self.Y + self.Z * self.Z)
-        if m == 0 then
-            -- Roblox yields nan components for the unit of a zero vector; match that
-            -- rather than silently returning the zero vector.
-            return newVector3(0 / 0, 0 / 0, 0 / 0)
-        end
-        return newVector3(self.X / m, self.Y / m, self.Z / m)
-    end
+    key = Vector3Aliases[key] or key
 
-    local alias = Vector3Aliases[key]
-    if alias then
-        return self[alias]
+    if key == "Magnitude" then
+        return vectorLibrary.magnitude(self)
+    elseif key == "Unit" then
+        return vectorLibrary.normalize(self)
+    elseif key == "X" then
+        -- The VM answers `v.X` itself, but only where the name is a constant in the code:
+        -- `v[axis]` comes here. These three reads are the first kind.
+        return self.X
+    elseif key == "Y" then
+        return self.Y
+    elseif key == "Z" then
+        return self.Z
     end
 
     local member = rawget(Vector3Meta, key)
@@ -211,28 +181,20 @@ function Vector3Meta.__index(self, key)
 end
 
 sealFields(Vector3Meta, {
-    Magnitude = true, Unit = true,
+    X = true, Y = true, Z = true, Magnitude = true, Unit = true,
     x = true, y = true, z = true, magnitude = true, unit = true,
 })
 
 function Vector3Meta:Dot(other)
-    return self.X * other.X + self.Y * other.Y + self.Z * other.Z
+    return vectorLibrary.dot(self, other)
 end
 
 function Vector3Meta:Cross(other)
-    return newVector3(
-        self.Y * other.Z - self.Z * other.Y,
-        self.Z * other.X - self.X * other.Z,
-        self.X * other.Y - self.Y * other.X
-    )
+    return vectorLibrary.cross(self, other)
 end
 
 function Vector3Meta:Lerp(other, alpha)
-    return newVector3(
-        self.X + (other.X - self.X) * alpha,
-        self.Y + (other.Y - self.Y) * alpha,
-        self.Z + (other.Z - self.Z) * alpha
-    )
+    return self + (other - self) * alpha
 end
 
 -- "A hybrid epsilon that scales relative to the magnitude of each component", which is as
@@ -297,6 +259,8 @@ end
 
 Vector3Meta.lerp = aliasOf(Vector3Meta.Lerp)
 Vector3Meta.isClose = aliasOf(Vector3Meta.FuzzyEq)
+
+host.setVectorMetatable(Vector3Meta)
 
 Vector3 = {
     new = newVector3,
@@ -1355,7 +1319,8 @@ local NumberRange = {
         if min > max then
             error(string.format("NumberRange.new: the minimum (%g) must be less than or equal to the maximum (%g)", min, max), 2)
         end
-        return setmetatable({ Min = min, Max = max }, NumberRangeMeta)
+        -- Documented as 32-bit floats, which is what a vector's components are.
+        return setmetatable({ Min = createVector(min, 0, 0).X, Max = createVector(max, 0, 0).X }, NumberRangeMeta)
     end,
 }
 
@@ -1369,7 +1334,7 @@ local function checkedKeypoints(typeName, keypointMeta, keypoints)
 
     for index = 1, count do
         local keypoint = keypoints[index]
-        if type(keypoint) ~= "table" or getmetatable(keypoint) ~= keypointMeta then
+        if type(keypoint) ~= "table" or host.typeOf(keypoint) ~= keypointMeta.__type then
             error(string.format("%s.new: keypoint %d is a %s, not a %sKeypoint",
                 typeName, index, host.typeOf(keypoint), typeName), 3)
         elseif index > 1 and keypoint.Time < keypoints[index - 1].Time then
@@ -1419,8 +1384,8 @@ local ColorSequenceKeypoint = {
 local ColorSequence = {
     new = function(a, b)
         -- A Color3 is a table too, so the array overload is told apart by the metatable.
-        if type(a) == "table" and getmetatable(a) ~= Color3Meta then
-            local keypoints = getmetatable(a) == ColorSequenceMeta and a.Keypoints or a
+        if type(a) == "table" and host.typeOf(a) ~= "Color3" then
+            local keypoints = host.typeOf(a) == "ColorSequence" and a.Keypoints or a
             return setmetatable(
                 { Keypoints = checkedKeypoints("ColorSequence", ColorSequenceKeypointMeta, keypoints) },
                 ColorSequenceMeta
@@ -1461,11 +1426,12 @@ local Region3 = {
 }
 
 -- A bound already on the grid stays there: 0.3 / 0.1 is a hair under 3, and flooring that
--- would grow the region by a whole cell over a rounding error.
+-- would grow the region by a whole cell over a rounding error. The room is for a Vector3's
+-- single precision: its 0.3 is a hair over.
 local function snapToGrid(value, resolution, round)
     local cells = value / resolution
     local nearest = math.round(cells)
-    if math.abs(cells - nearest) <= 1e-9 * math.max(1, math.abs(cells)) then
+    if math.abs(cells - nearest) <= 1e-6 * math.max(1, math.abs(cells)) then
         return nearest * resolution
     end
     return round(cells) * resolution
@@ -1795,6 +1761,7 @@ local Font = {
 
 local PhysicalPropertiesMeta = { __type = "PhysicalProperties" }
 PhysicalPropertiesMeta.__index = PhysicalPropertiesMeta
+sealFields(PhysicalPropertiesMeta, {})
 
 function PhysicalPropertiesMeta.__eq(a, b)
     return a.Density == b.Density
@@ -1813,19 +1780,24 @@ end
 
 local PhysicalProperties = {
     new = function(a, friction, elasticity, frictionWeight, elasticityWeight, acousticAbsorption)
-        if type(a) == "table" then
-            -- The material overload. Roblox reads the material's own density, friction
-            -- and elasticity out of its physics table, which is not in the reflection
-            -- database, so this refuses rather than inventing figures that a script would
-            -- then compute with.
-            error(
-                "PhysicalProperties.new(material) is not implemented: a material's density, " ..
-                "friction and elasticity are Roblox's own physics figures and are not in the " ..
-                "reflection database this emulator reads. The numeric constructors work.",
-                2)
+        if isEnumItem(a, "Material") then
+            local density, bounce, bounceWeight, grip, gripWeight = host.materialPhysics(a.Name)
+
+            if density == nil then
+                error(string.format(
+                    "PhysicalProperties.new is not implemented for %s: Roblox's table of material " ..
+                    "physics does not list it. The numeric constructors work.", tostring(a)), 2)
+            end
+
+            a, friction, elasticity, frictionWeight, elasticityWeight =
+                density, grip, bounce, gripWeight, bounceWeight
         end
 
-        return setmetatable({
+        a = numberArgument(a, 1, "new")
+        friction = numberArgument(friction, 2, "new")
+        elasticity = numberArgument(elasticity, 3, "new")
+
+        return sealed({
             Density = math.clamp(a, 0.0001, 100),
             Friction = math.clamp(friction, 0, 2),
             Elasticity = math.clamp(elasticity, 0, 1),
@@ -1868,14 +1840,14 @@ local TweenInfo = {
         -- Frozen rather than guarded with __newindex, which a present field never
         -- reaches: Roblox's TweenInfo "cannot be written to after its creation", and a
         -- readonly table is how Luau itself says that.
-        return table.freeze(setmetatable({
+        return sealed({
             Time = time or 1,
             EasingStyle = easingStyle,
             EasingDirection = easingDirection,
             RepeatCount = repeatCount or 0,
             Reverses = reverses or false,
             DelayTime = delayTime or 0,
-        }, TweenInfoMeta))
+        }, TweenInfoMeta)
     end,
 }
 
@@ -2312,7 +2284,7 @@ function BrickColor.new(a, g, b)
         row = BrickColorsByNumber[a]
     elseif type(a) == "string" then
         row = BrickColorsByName[a]
-    elseif type(a) == "table" and getmetatable(a) == Color3Meta then
+    elseif type(a) == "table" and host.typeOf(a) == "Color3" then
         row = closestBrickColor(a.R, a.G, a.B)
     elseif a ~= nil then
         error(string.format("invalid argument #1 to 'new' (number, string or Color3 expected, got %s)",
@@ -2526,8 +2498,7 @@ local checkInstances = checkArray(isInstance, "array of Instances expected")
 -- RaycastParams and OverlapParams
 -- ---------------------------------------------------------------------------
 --
--- Parameter holders, complete as such. The queries that consume them are not emulated:
--- workspace:Raycast needs geometry, and refuses on its own account.
+-- Parameter holders. The queries that read them are in RobloxApi.Spatial.cs.
 
 local function queryFields(extra)
     local fields = {
@@ -3476,7 +3447,7 @@ local DateTimeMeta = { __type = "DateTime" }
 local DateTimeMethods = {}
 
 local function newDateTime(millis)
-    return table.freeze(setmetatable({ UnixTimestampMillis = millis }, DateTimeMeta))
+    return sealed({ UnixTimestampMillis = millis }, DateTimeMeta)
 end
 
 function DateTimeMeta.__index(self, key)
@@ -3608,6 +3579,95 @@ local DateTime = {
 -- ---------------------------------------------------------------------------
 -- Install
 -- ---------------------------------------------------------------------------
+
+-- Tables here and userdata in Roblox, so `type` says userdata and the metatable is locked.
+for _, meta in {
+    Vector2Meta, CFrameMeta, Color3Meta, UDimMeta, UDim2Meta, Path2DControlPointMeta, RayMeta,
+    NumberRangeMeta, NumberSequenceKeypointMeta, NumberSequenceMeta, ColorSequenceKeypointMeta,
+    ColorSequenceMeta, Region3Meta, RectMeta, Vector3int16Meta, AxesMeta, FacesMeta, FontMeta,
+    PhysicalPropertiesMeta, TweenInfoMeta, RandomMeta, BrickColorMeta, PathWaypointMeta,
+    DockWidgetPluginGuiInfoMeta, Vector2int16Meta, Region3int16Meta, DateTimeMeta,
+} do
+    host.markOpaque(meta)
+    meta.__metatable = "The metatable is locked"
+end
+
+-- What the managed side needs of the types above, taken now so that a script replacing a
+-- global does not change what the engine's own methods answer.
+do
+    local newKeys = {
+        FloatCurveKey = FloatCurveKey.new,
+        RotationCurveKey = RotationCurveKey.new,
+    }
+
+    local RaycastResultKind = {
+        Name = "RaycastResult",
+        Read = function(state, key)
+            local value = state[key]
+            if value == nil then
+                error(string.format("%s is not a valid member of RaycastResult", tostring(key)), 3)
+            end
+            return value
+        end,
+        Write = function(state, key)
+            error(string.format(state[key] == nil and "%s is not a valid member of RaycastResult"
+                or "RaycastResult.%s is read-only", tostring(key)), 3)
+        end,
+        Describe = function(state)
+            return string.format("RaycastResult{%s @ %s; normal = %s; material = %s}",
+                tostring(state.Instance), tostring(state.Position), tostring(state.Normal), tostring(state.Material))
+        end,
+    }
+
+    Prelude.managed = {
+        -- The key's five fields, or nothing for a value that is not that type of key.
+        readKey = function(value, typeName)
+            local state = stateOf(value, typeName)
+            if state then
+                return state.Time, state.Value, state.Interpolation.Name, state.LeftTangent, state.RightTangent
+            end
+            return nil
+        end,
+
+        newKey = function(typeName, time, value, interpolation, left, right)
+            local key = newKeys[typeName](time, value, interpolation)
+            key.LeftTangent = left
+            if right ~= nil then
+                key.RightTangent = right
+            end
+            return key
+        end,
+
+        lerpCFrame = CFrameMeta.Lerp,
+
+        readPoint = function(value)
+            if host.typeOf(value) ~= "Path2DControlPoint" then
+                return nil
+            end
+            local p, l, r = value.Position, value.LeftTangent, value.RightTangent
+            return p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset,
+                l.X.Scale, l.X.Offset, l.Y.Scale, l.Y.Offset,
+                r.X.Scale, r.X.Offset, r.Y.Scale, r.Y.Offset
+        end,
+
+        newPoint = function(px, pX, py, pY, lx, lX, ly, lY, rx, rX, ry, rY)
+            return newPath2DControlPoint(
+                newUDim2(px, pX, py, pY), newUDim2(lx, lX, ly, lY), newUDim2(rx, rX, ry, rY))
+        end,
+
+        -- The raw state rather than the object, so that no array is copied to be read once.
+        readQuery = function(value, typeName)
+            return stateOf(value, typeName)
+        end,
+
+        newRaycastResult = function(instance, position, normal, material, distance)
+            return newObject(RaycastResultKind, {
+                Instance = instance, Position = position, Normal = normal,
+                Material = material, Distance = distance,
+            })
+        end,
+    }
+end
 
 function Prelude.install(env)
     env.Vector3 = Vector3

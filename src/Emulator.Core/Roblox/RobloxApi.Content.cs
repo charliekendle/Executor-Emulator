@@ -13,8 +13,8 @@ namespace Emulator.Core.Roblox;
 /// Cloud key is never sent. A Roblox thumbnail is therefore what decides Success for an
 /// asset id: it says the asset exists and is an image, which is all a script can observe.
 /// <para>
-/// Everything else - a sound, an animation, a mesh, a video - reports Failure, because this
-/// emulator loads images and nothing else. That is the true answer about this client, and the
+/// A sound that is a local file is loaded too. Everything else - a sound with an asset id, an
+/// animation, a mesh, a video - reports Failure, because this emulator does not load it. That is the true answer about this client, and the
 /// console and Emulation Notes say why. With no image loader (the tests, a headless harness)
 /// every asset fails, saying so.
 /// </para>
@@ -335,7 +335,10 @@ public sealed partial class RobloxApi
         if (fetch.Status != "Loading")
             return true;
 
-        return fetch.Image && Images is { } images && images.Get(id, HttpApiSource.ContentProvider).State != ImageAssetState.Loading;
+        if (!fetch.Image)
+            return !IsArriving(id);
+
+        return Images is { } images && images.Get(id, HttpApiSource.ContentProvider).State != ImageAssetState.Loading;
     }
 
     private void CallPreloadCallback(Lua L, string id, string status)
@@ -378,12 +381,26 @@ public sealed partial class RobloxApi
 
         var fetch = new AssetFetch(image);
 
-        if (!image)
+        // Only a sound's address finds an audio file here.
+        if (!image && id.StartsWith("rbxasset://", StringComparison.OrdinalIgnoreCase) && LoadSound(id) is not null)
+        {
+            fetch.Status = "Success";
+        }
+        else if (!image && IsArriving(id))
+        {
+            // A Sound in the game is already fetching it. A preload waits for that, and never
+            // starts one, because it never spends the Open Cloud key.
+        }
+        else if (!image && _soundAssets.ContainsKey(NormalSoundId(id)))
+        {
+            fetch.Status = "Success";
+        }
+        else if (!image)
         {
             fetch.Status = "Failure";
-            fetch.Reason = "this emulator loads images only, and this is a sound, animation, mesh or video";
+            fetch.Reason = "this emulator loads images and local audio files only, and this is another sound, an animation, a mesh or a video";
             _context.NoteApproximated("ContentProvider:PreloadAsync",
-                "a sound, animation, mesh or video reports Failure: only images are loaded");
+                "an animation, mesh, video or sound with an asset id reports Failure: only images and local audio files are loaded");
         }
         else if (!IsContentAddress(id))
         {
@@ -401,7 +418,7 @@ public sealed partial class RobloxApi
         string previous = FetchStatusOf(id);
         _assetFetches[id] = fetch;
 
-        if (fetch.Status == "Loading")
+        if (fetch.Status == "Loading" && image)
             Images!.Get(id, HttpApiSource.ContentProvider);
 
         FireFetchChanged(L, contentProvider, id, fetch.Status, previous);
@@ -410,12 +427,16 @@ public sealed partial class RobloxApi
     /// <summary>Takes in what the image loader has finished since it was last asked.</summary>
     private void RefreshAssetFetches(Lua L, RobloxInstance contentProvider)
     {
-        if (Images is not { } images)
-            return;
-
         foreach ((string id, AssetFetch fetch) in _assetFetches.ToList())
         {
-            if (fetch.Status != "Loading" || !fetch.Image)
+            if (fetch.Status == "Loading" && !fetch.Image && !IsArriving(id))
+            {
+                fetch.Status = _soundAssets.ContainsKey(NormalSoundId(id)) ? "Success" : "Failure";
+                fetch.Reason = "the sound could not be downloaded";
+                FireFetchChanged(L, contentProvider, id, fetch.Status, "Loading");
+            }
+
+            if (fetch.Status != "Loading" || !fetch.Image || Images is not { } images)
                 continue;
 
             ImageAsset asset = images.Get(id, HttpApiSource.ContentProvider);

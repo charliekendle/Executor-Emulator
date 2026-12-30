@@ -39,6 +39,16 @@
   file inside the installed Roblox's content folders, a copy `getcustomasset` took of a workspace
   file (held in memory, written nowhere), or a number to ask Roblox about, and nothing else. While the Viewport tab is showing, with HTTP on, such a number is looked up without a
   prompt, using your key if one is saved. The number, size and dimensions are limited.
+- **A script can make the emulator download audio with your Open Cloud key**, if you saved one and
+  HTTP is on. That was the user's call, as Roblox serves audio no other way. The script chooses an
+  asset number and nothing else: the key goes to `apis.roblox.com` only, the file comes only from a
+  Roblox host and without the key, and a run may ask for 100 at most. There is no prompt and no
+  Inspector entry; the console names each asset. Remove the key or turn HTTP off to prevent it.
+- **A script can make sound**, from those, a file in the installed Roblox's content folders or a copy
+  `getcustomasset` took. OGG is decoded by NVorbis, in this process, to at most 20 minutes. Windows' player opens files and not memory,
+  so each sound played is written to `%TEMP%\ExecutorEmulator-sounds` under a name the emulator
+  chooses, and deleted when the window closes or the next time one is played. Stop silences
+  everything and Settings turns sound off.
 - **`ContentProvider:PreloadAsync` fetches from Roblox without a prompt, and never with your
   key.** A script names an asset number, never a URL. The emulator asks Roblox's thumbnail
   service and downloads only from the Roblox address it answers with, so the hosts are always

@@ -76,7 +76,7 @@ public sealed partial class RobloxApi
     private bool _frameClockAnchored;
 
     /// <summary>One <c>BindToRenderStep</c>.</summary>
-    private sealed record RenderStepBinding(string Name, int Priority, int HandlerRef, bool OnExecutorThread);
+    private sealed record RenderStepBinding(string Name, int Priority, int HandlerRef, IntPtr ThreadTag);
 
     private readonly List<RenderStepBinding> _renderStepBindings = [];
 
@@ -204,7 +204,7 @@ public sealed partial class RobloxApi
 
             L.PushNumber(delta);
             _bridge.StartCallback(
-                L, binding.HandlerRef, binding.OnExecutorThread, L.Top, 1, $"render step '{binding.Name}'");
+                L, binding.HandlerRef, binding.ThreadTag, L.Top, 1, $"render step '{binding.Name}'");
 
             L.Top = baseTop;
         }
@@ -251,7 +251,7 @@ public sealed partial class RobloxApi
             RemoveRenderStepBinding(lua, name);
 
             _renderStepBindings.Add(new RenderStepBinding(
-                name, priority, handlerRef, ThreadTagger.IsExecutorThread(lua)));
+                name, priority, handlerRef, lua.GetThreadData()));
             return 0;
         });
 

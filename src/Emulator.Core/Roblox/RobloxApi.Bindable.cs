@@ -37,9 +37,11 @@ public sealed partial class RobloxApi
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
 
             NoteSharedTables(lua, "BindableFunction:Invoke");
-            _bridge.PushValue(lua, self.Properties.GetValueOrDefault("OnInvoke"));
+            _bridge.PushValue(lua, self.Callbacks.GetValueOrDefault("OnInvoke"));
 
-            if (!lua.IsFunction(-1))
+            // Only nil waits. Anything else is called, so a callable table works and a number
+            // fails with Luau's own error, both as in a real client.
+            if (lua.IsNil(-1))
             {
                 return lua.RaiseError(
                     $"{self.GetFullName()}:Invoke() would yield forever: Roblox waits for OnInvoke to be " +

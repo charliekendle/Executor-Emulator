@@ -236,7 +236,7 @@ and not the other gates nothing. A missing file or a syntax error comes back as
 `rbxasset://customassets/<n>/<name>`, numbered so that a file written again is a new picture. An
 `ImageLabel` given it draws the file in the Viewport, by the same size and format checks as any
 other image. Nothing is written to the installed Roblox, and the copies are kept in memory only.
-Sounds and meshes are not played or drawn here, so for those the id is as inert as any other.
+A `Sound` given one [plays it](#sound). Meshes are not drawn, so for those the id is inert.
 
 ## Environment
 
@@ -273,6 +273,7 @@ so `isexecutorclosure` reports false for all of them.
 | `collectgarbage` | Full — `"count"` and nothing else, which is Roblox's own restriction, with Roblox's own wording for the refusal |
 | `gcinfo` | Full — the heap in KB, rounded, which is a different figure from `collectgarbage("count")` as it is in Roblox |
 | `utf8.nfcnormalize`, `utf8.nfdnormalize` | Full — Unicode's own normalization, checked against Roblox's byte-for-byte vectors |
+| `printidentity` | Full — see [Thread identity](#thread-identity) |
 | `utf8.graphemes` | Full — an iterator over extended grapheme clusters, yielding each cluster's first and last byte position. `i` and `j` default to 1 and -1, which the page does not say and Luau's other `utf8` functions do |
 
 **Each name of a pair is its own function.** Roblox registers every alias separately, so
@@ -285,7 +286,7 @@ and treats equality as proof of a faked environment. See
 
 | API | Status |
 |---|---|
-| `hookfunction` / `replaceclosure` | Full — replaces the body in place, returns a working original |
+| `hookfunction` / `replaceclosure` | Full — replaces the body in place, returns a working original; the replacement can be a `newcclosure` |
 | `hookmetamethod` | Full |
 | `restorefunction` | Full — returns to the *first* original however many times it was hooked |
 | `newcclosure` | Full — a real C closure: no upvalues, yieldable, not coroutine-based |
@@ -385,7 +386,7 @@ value under its serialised name `size_xml` does not. These reach them anyway.
 | `isscriptable` | Full — nil when there is no such property |
 | `setscriptable` | Full — exposes or hides a property for ordinary indexing |
 | `getthreadidentity` | Full |
-| `setthreadidentity` | **Recorded, not enforced** — see below |
+| `setthreadidentity` | Full — identities 1 to 13, and the identity decides what the thread can reach; see [below](#thread-identity) |
 
 The answers come from Roblox's own reflection database, vendored from
 [rbx-dom](https://github.com/rojo-rbx/rbx-dom) at a pinned commit and embedded compressed
@@ -396,11 +397,39 @@ to 5 — not because a number was typed into a table. See
 [`ReflectionDatabase.md`](../src/Emulator.Core/Roblox/ReflectionDatabase.md) for provenance,
 licence and how to refresh it.
 
-`setthreadidentity` is the exception and says so out loud: it records a per-thread
-identity and reports it back, but nothing is gated on it, and every run that calls it logs
-an emulation note explaining why. rbx-dom folds Roblox's security levels into one
-scriptability field, so the database cannot tell "not bound to Luau" from "needs a higher
-identity". Enforcing would need Roblox's own API dump as well.
+### Thread identity
+
+A script's threads start at identity 8, which may do everything, so a script that never calls
+`setthreadidentity` sees no difference. Below that, what a thread lacks is refused with Roblox's
+own error, `The current thread cannot read 'DataCost' (lacking capability LocalUser)`:
+
+| Identity | Has |
+|---|---|
+| 2, 12 | Nothing: an ordinary game script |
+| 5 | Plugin, PluginOrOpenCloud |
+| 1, 4, 10 | Those and LocalUser |
+| 3, 6 | Those and RobloxScript |
+| 7, 8 | Everything |
+| 9, 13 | WritePlayer, RobloxScript |
+| 11 | PluginOrOpenCloud |
+
+- **What is checked:** reading and writing a property, calling a method, connecting to an event,
+  assigning a callback, `GetPropertyChangedSignal`, `Instance.new` for 14 classes, and a
+  `Player`'s `Name` and `UserId`. Each member's level is from Roblox's API dump. Reading a restricted
+  *method* or *event* is allowed, as in Roblox; the call or the `Connect` is what fails.
+- **CoreGui, and 20 other services, are nil** to a thread that cannot see them, by any route:
+  `GetService`, `game.CoreGui`, `FindFirstChild`, an `ObjectValue`, an event's argument.
+  `GetChildren` and `GetDescendants` leave them out. That includes `gethui()`, whose container is
+  in CoreGui. A reference taken *before* lowering the identity stays a value, and using it raises
+  `The current thread cannot access 'Instance' (lacking capability Plugin)`.
+- **A new thread starts with its creator's identity**, and an event handler with the one its
+  connection was made at. After that each thread's is its own.
+- An identity outside 1 to 13 raises. `game:HttpGet` and its relatives are the executor's, so
+  they work at any identity.
+- `printidentity([prefix])` is Roblox's own: `Current identity is 8`.
+
+What was measured and what was not is in
+[Fidelity](fidelity.md#thread-identity-measured).
 
 ## Instances and signals
 
@@ -419,7 +448,7 @@ identity". Enforcing would need Roblox's own API dump as well.
 | `fireclickdetector` | Full — `MouseClick`, `RightMouseClick`, `MouseHoverEnter`, `MouseHoverLeave`, each passing the player |
 | `fireproximityprompt` | Full — fires `Triggered`; the hold events are not raised, because the call is specified to skip the hold |
 | `firetouchinterest` | Full — `Touched` / `TouchEnded` on part2 with part1 as the argument, by boolean or by `0`/`1` |
-| `getcallbackvalue` | Refuses, naming the reason: an emulated instance has no write-only property to bypass, and the reflection database records no callbacks |
+| `getcallbackvalue` | Full — the value assigned to a callback member such as `OnInvoke`, `OnClientInvoke` or `ProcessReceipt`, the same object and not a wrapper; `nil` when it is unset. Raises for a name that is not a callback of the class |
 | `replicatesignal` | Refuses, naming the reason: there is no server for a replicated signal to reach |
 | `saveinstance` | Full — Roblox XML that opens in Studio |
 
@@ -477,8 +506,9 @@ loader and calls the callback with `(contentId, Enum.AssetFetchStatus)` once per
 real client does. From an instance, it and its descendants contribute exactly the properties
 Studio was measured to read: `Image`, `Texture`, mesh and sound ids, Sky's six faces,
 clothing templates and so on, but not `HoverImage`, cursor icons or PBR maps. The table and
-its measurement are in `RobloxApi.Content.cs`. Only images can load, so
-a sound, animation, mesh or video reports `Failure`, and says so in the console and in
+its measurement are in `RobloxApi.Content.cs`. Only images and
+local audio files can load, so an animation, a mesh, a video or a sound with an
+asset id that no Sound in the game has fetched reports `Failure`, and says so in the console and in
 Emulation Notes. Without the window (the tests, a headless harness) everything fails. The
 requests go to Roblox's hosts without a prompt and are left out of the Inspector, as the
 Viewport's are (see [security](security.md)). They **never carry the Open Cloud key**, so an
@@ -513,8 +543,8 @@ The same dump says which **functions, properties and callbacks** are real, so a 
 Roblox defines and the emulator does not build is never reported as a typo. Reading such a
 function gives a function, as in Roblox, and calling it raises "`TextBox:CaptureFocus` is not
 implemented", naming the security level when Roblox restricts it. Reading such a property
-raises "is not implemented" at once, and reading a callback raises Roblox's "you can only set
-the callback value". Only a name the dump does not list on that class, its ancestors
+raises "is not implemented" at once, and reading a callback, set or not, raises Roblox's "you can only set
+the callback value"; `getcallbackvalue` is the way to read one. Only a name the dump does not list on that class, its ancestors
 included, raises "is not a valid member". This holds on a bare service too: a real member of
 one says that the service is not emulated, and a misspelt one is the typo.
 
@@ -575,9 +605,10 @@ Every global datatype constructor in Roblox's reference is now installed. Some l
   derived property such as `Unit`, or a name the type does not have is named instead.
 - **`EnumItem.EnumType` is the Enum**, as Roblox documents it, not the enum's name:
   `Enum.KeyCode.E.EnumType == Enum.KeyCode`. `tostring` on an enum gives `Enum.KeyCode`.
-- **`RaycastParams` and `OverlapParams` are real; the queries that take them are not.**
-  `workspace:Raycast` and the other spatial queries refuse, because there is no geometry to
-  search and an empty result would claim nothing was hit.
+- **`Vector3` is Luau's own `vector`**, as in Roblox: single precision, `type` answers "vector",
+  and two equal ones are the same table key. Every other value type is a "userdata" to `type`.
+- **`PhysicalProperties.new(material)`** uses the creator documentation's table. Air and Water
+  are refused by name.
 - **`DateTime`** covers years 1400 to 9999 and every documented format token. Month names,
   day names and AM/PM work for English and `zh-cn`; the composite tokens (`LT`, `LL` and the
   rest) for `en`, `en-us` and `zh-cn`, the locales whose forms Roblox documents. Other
@@ -603,6 +634,51 @@ documented rotation order, and a spherical `Lerp`.
 `BrickColor` carries Roblox's published table of 208 colours and its 128-colour palette, and
 `Font.fromEnum` its published font table. The behaviour of these types comes from Roblox's
 documentation and has not been compared with a running client.
+
+### Engine members beyond the instance tree
+
+| Members | What they do here |
+|---|---|
+| `EncodingService` | All seven: Base64, Zstandard, and MD5, SHA-1, SHA-256, BLAKE2b-256 and BLAKE3 |
+| `Raycast` `Spherecast` `Blockcast` `Shapecast` `GetPartBoundsInBox` `GetPartBoundsInRadius` `GetPartsInPart` `FindPartOnRay` and its two list forms | On `workspace` and any `WorldModel`, against the exact shape of a part. [Limits](fidelity.md#not-implemented) |
+| `Mass` `GetMass` `CurrentPhysicalProperties` | Volume times the material's density |
+| `FloatCurve` `RotationCurve` `EulerRotationCurve` `Vector3Curve` | Keys, the three interpolation modes, `Length` |
+| `Path2D` | Control points, [segment count](fidelity.md#path2dgetsegmentcount), length, position, tangent and bounds, by parameter or by arc length. Not drawn in the Viewport |
+| `Sound` | `Play`, `Pause`, `Resume`, `Stop` and every playback event. See [Sound](#sound) |
+
+A property Roblox marks read-only cannot be assigned, on any class. `SetAttribute` takes the
+types the documentation lists and EnumItem, and refuses the rest.
+
+### Sound
+
+`Play`, `Pause`, `Resume`, `Stop` and their lower-case names, `Playing`, `TimePosition`,
+`TimeLength`, `IsLoaded`, `PlaybackSpeed` / `Pitch`, `Looped`, `PlaybackRegion`, `LoopRegion`,
+`PlayOnRemove`, `SoundGroup` volume, `SoundService:PlayLocalSound`, and the events `Loaded`,
+`Played`, `Paused`, `Resumed`, `Stopped`, `Ended` and `DidLoop`. The behaviour is
+[measured](fidelity.md#sound-measured).
+
+| `SoundId` | Timed | Heard |
+|---|---|---|
+| `getcustomasset(...)` or `rbxasset://sounds/...`, MP3, OGG or WAV | Yes | Yes |
+| The same, FLAC or OGG Opus | Yes | No. The console says so |
+| `rbxassetid://` and `http://www.roblox.com/asset/?id=` | Once downloaded | The same formats. Needs HTTP on and an [Open Cloud key](security.md) in Settings that can fetch the asset |
+| Any other address | No | No |
+
+A sound that has not loaded says it is playing and does not move, as in Roblox, and the console says
+why. At most 100 assets are downloaded in one run, and each is named in the console.
+
+A sound goes on after the run that started it, as a GUI does. Stop silences it, and **Play the
+sounds a script starts** in Settings turns them all off; a script reads the same either way. A run
+stays open for a sound's end only if something is connected to `Ended` and the end comes before
+the script timeout.
+
+## The Drawing library
+
+`Drawing.new` makes a `Line`, `Text`, `Image`, `Circle`, `Square`, `Quad` or `Triangle` with
+[sUNC's](https://docs.sunc.io/Drawing/) properties. Visible ones are drawn in the Viewport over
+the GUI, by `ZIndex`, until `Destroy`, `Remove` or `cleardrawcache()`. `Transparency` is 0 for
+opaque. `getrenderproperty`, `setrenderproperty` and `isrenderobj` take the object. A value of
+the wrong type and a property the type does not have are errors that name both.
 
 ## GUI layout
 
@@ -729,7 +805,7 @@ Three things are real:
 
 | Member | What it does here |
 |---|---|
-| `GetProductInfo`, `GetProductInfoAsync` | Fetches from the same public endpoints Roblox's own implementation proxies, so an asset or a pass gets the real answer, decoded key for key. |
+| `GetProductInfo`, `GetProductInfoAsync` | Fetches from the same public endpoints Roblox's own implementation proxies, so an asset or a pass gets the real answer, decoded key for key. A group's `Creator.Id` is 0, as the engine has returned since July 2026; the endpoint still gives a legacy agent id. Use `Creator.CreatorTargetId`. |
 | `SetTeleportSetting`, `GetTeleportSetting` | A real store. These are a local store in Roblox too, so a store that lives for the session is the whole of what they do. |
 | `GetLocalPlayerTeleportData`, `GetArrivingTeleportGui` | Answer `nil` — which is what Roblox answers a player who did not arrive by teleport, and nobody arrived here. An answer, not a stub. |
 

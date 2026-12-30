@@ -263,7 +263,8 @@ public sealed partial class RobloxApi
     /// The asset and pass endpoints return the documented dictionary key for key - Name,
     /// PriceInRobux, Creator.CreatorTargetId and the rest - which is why the response is
     /// decoded straight through rather than mapped. Nothing is renamed, so nothing can be
-    /// renamed wrongly.
+    /// renamed wrongly. The one value changed is a group's <c>Creator.Id</c>: see
+    /// <see cref="ProductInfoAsTheEngineAnswers"/>.
     /// <para>
     /// Bundle is the exception: its public endpoint answers, but in a different shape
     /// (lowercase keys, the price under a nested <c>product</c>), so those keys are mapped
@@ -341,8 +342,43 @@ public sealed partial class RobloxApi
         // Decoded here rather than through BodyAsText, which substitutes a placeholder for a
         // body it reads as binary. These endpoints answer UTF-8 JSON; anything else should
         // reach JSONDecode and be reported as the parse failure it is.
-        L.PushString(System.Text.Encoding.UTF8.GetString(exchange.ResponseBody));
+        L.PushString(ProductInfoAsTheEngineAnswers(exchange.ResponseBody));
         return JsonBridge.Decode(L, L.Top);
+    }
+
+    /// <summary>
+    /// The endpoint's JSON with a group creator's <c>Id</c> set to 0, as the engine returns it.
+    /// </summary>
+    /// <remarks>
+    /// Roblox announced this for 6 July 2026 (devforum.roblox.com/t/4666671): <c>Creator.Id</c> is
+    /// the user id for a user and 0 for a group. The web endpoint still answers with the group's
+    /// legacy agent id, which matches neither <c>CreatorTargetId</c> nor <c>game.CreatorId</c>,
+    /// so passing it through gave scripts a number no client gives them.
+    /// </remarks>
+    public static string ProductInfoAsTheEngineAnswers(byte[] body)
+    {
+        string text = System.Text.Encoding.UTF8.GetString(body);
+
+        System.Text.Json.Nodes.JsonNode? root;
+        try
+        {
+            root = System.Text.Json.Nodes.JsonNode.Parse(text);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            // JSONDecode reports it, with the engine's own message.
+            return text;
+        }
+
+        if (root is not System.Text.Json.Nodes.JsonObject info ||
+            info["Creator"] is not System.Text.Json.Nodes.JsonObject creator ||
+            creator["CreatorType"]?.ToString() != "Group")
+        {
+            return text;
+        }
+
+        creator["Id"] = 0;
+        return info.ToJsonString();
     }
 
     /// <summary>
@@ -393,7 +429,21 @@ public sealed partial class RobloxApi
                 L.PushString("Creator");
                 L.CreateTable(0, 5);
 
-                CopyNumber(L, creator, "id", "Id");
+                bool isGroup = creator.TryGetProperty("type", out System.Text.Json.JsonElement type) &&
+                    type.ValueKind == System.Text.Json.JsonValueKind.String &&
+                    type.GetString() == "Group";
+
+                if (isGroup)
+                {
+                    L.PushString("Id");
+                    L.PushNumber(0);
+                    L.RawSet(-3);
+                }
+                else
+                {
+                    CopyNumber(L, creator, "id", "Id");
+                }
+
                 CopyNumber(L, creator, "id", "CreatorTargetId");
                 CopyString(L, creator, "name", "Name");
                 CopyString(L, creator, "type", "CreatorType");

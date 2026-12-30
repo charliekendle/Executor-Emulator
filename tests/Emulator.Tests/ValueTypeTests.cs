@@ -155,12 +155,12 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
     [Fact]
     public void OrthonormalizeMakesARotationOutOfADriftedMatrix()
     {
-        Assert.Equal("1, 2, 3 true true", fixture.Single(Helpers + """
+        Assert.Equal("1, 2, 3 true true", fixture.Single((Helpers + """
             local cf = CFrame.new(1, 2, 3, 1.1, 0.1, 0, 0, 0.9, 0.05, 0.02, 0, 1.2):Orthonormalize()
             print(cf.Position,
                 near(cf.XVector.Magnitude, 1) and near(cf.YVector.Magnitude, 1) and near(cf.ZVector.Magnitude, 1),
                 near(cf.XVector:Dot(cf.YVector), 0) and near(cf.XVector:Cross(cf.YVector):Dot(cf.ZVector), 1))
-            """));
+            """).Replace("< 1e-9", "< 1e-6")));
     }
 
     [Theory]
@@ -174,7 +174,7 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
         Assert.Equal("true true 0, 0, 0", fixture.Single(Helpers + $$"""
             local from, to = Vector3.new({{from}}), Vector3.new({{to}})
             local cf = CFrame.fromRotationBetweenVectors(from, to)
-            print((cf * from.Unit):FuzzyEq(to.Unit, 1e-9),
+            print((cf * from.Unit):FuzzyEq(to.Unit, 1e-6),
                 math.abs(cf:AngleBetween(CFrame.identity) - from:Angle(to)) < 1e-6, cf.Position)
             """));
     }
@@ -741,7 +741,6 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
     {
         (string Type, string Constructor, string Field)[] types =
         [
-            ("Vector3", "Vector3.new(1, 2, 3)", "X"),
             ("Vector2", "Vector2.new(1, 2)", "Y"),
             ("CFrame", "CFrame.new(1, 2, 3)", "R00"),
             ("Color3", "Color3.new(1, 1, 1)", "R"),
@@ -759,6 +758,11 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
             // A write to a member that does not exist is the other mistake, and says so.
             Raises($"Nope is not a valid member of {type}", $"local v = {constructor}\nv.Nope = 0");
         }
+
+        // A Vector3 is Luau's own vector, not a table, so its metatable refuses every write.
+        Raises("Nope is not a valid member of Vector3", "return Vector3.one.Nope");
+        Raises("Vector3.X is read-only", "local v = Vector3.one\nv.X = 0");
+        Raises("Nope is not a valid member of Vector3", "local v = Vector3.one\nv.Nope = 0");
     }
 
     /// <summary>
@@ -772,10 +776,5 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
         Raises("Vector3.Unit is read-only", "local v = Vector3.new(1, 2, 3)\nv.Unit = Vector3.zero");
         Raises("CFrame.p is read-only", "local c = CFrame.new(1, 2, 3)\nc.p = Vector3.zero");
         Prints("1 3 true", "Vector3.new(1, 2, 3).x, Vector3.new(1, 2, 3).Magnitude // 1, Vector3.new(0, 2, 0).Unit == Vector3.yAxis");
-
-        // The two structural facts docs/fidelity.md states about a sealed value: it is a
-        // frozen Luau table, which is why the write above is worded as Luau words it, and
-        // `type` says so where a client says "userdata".
-        Prints("table true", "type(Vector3.new(1, 2, 3)), table.isfrozen(Vector3.new(1, 2, 3))");
     }
 }

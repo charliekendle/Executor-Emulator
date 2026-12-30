@@ -60,6 +60,18 @@ internal static unsafe partial class LuauNative
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void OpenLibs(IntPtr L);
 
+    [LibraryImport(Library, EntryPoint = "lh_pushtypefunction")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void PushTypeFunction(IntPtr L);
+
+    [LibraryImport(Library, EntryPoint = "lh_pushsealfunction")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void PushSealFunction(IntPtr L);
+
+    [LibraryImport(Library, EntryPoint = "lh_markopaque")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void MarkOpaque(IntPtr L, int idx);
+
     [LibraryImport(Library, EntryPoint = "lh_sandbox")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void Sandbox(IntPtr L);

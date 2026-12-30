@@ -24,6 +24,7 @@ public sealed class RobloxBridge
     internal const int InstanceTag = 1;
     internal const int SignalTag = 2;
     internal const int ConnectionTag = 3;
+    internal const int DrawingTag = 4;
 
     private readonly List<RobloxInstance> _instances = [];
     private readonly Dictionary<RobloxInstance, int> _instanceHandles = new(ReferenceEqualityComparer.Instance);
@@ -104,9 +105,77 @@ public sealed class RobloxBridge
     // -------------------------------------------------------------- push
 
     /// <summary>
-    /// Pushes the Luau value for an instance, reusing the same userdata each time.
+    /// Whether any thread has an identity that is kept from something.
     /// </summary>
-    public unsafe void PushInstance(Lua L, RobloxInstance? instance)
+    /// <remarks>
+    /// Set by the first <c>setthreadidentity</c> that lowers one and never cleared. Until then
+    /// every thread may do everything, so no check has to ask which thread it is on: most
+    /// scripts never change their identity, and these checks are on every member they touch.
+    /// </remarks>
+    internal bool IdentitiesDiffer { get; set; }
+
+    /// <summary>The capability this thread lacks out of those needed, or None.</summary>
+    internal ThreadCapabilities Missing(Lua L, ThreadCapabilities required) =>
+        !IdentitiesDiffer || required == ThreadCapabilities.None
+            ? ThreadCapabilities.None
+            : required & ~ThreadIdentity.CapabilitiesOf(ThreadTagger.IdentityOf(L));
+
+    /// <summary>
+    /// The capability this thread lacks to see <paramref name="instance"/>, or None if it can.
+    /// </summary>
+    internal ThreadCapabilities MissingToSee(Lua L, RobloxInstance? instance) =>
+        !IdentitiesDiffer || instance is null
+            ? ThreadCapabilities.None
+            : Missing(L, ThreadIdentity.RequiredToSee(instance));
+
+    /// <summary>
+    /// Raises Roblox's error if this thread holds a reference to an instance it cannot see.
+    /// </summary>
+    internal void CheckAccess(Lua L, RobloxInstance? instance)
+    {
+        ThreadCapabilities missing = MissingToSee(L, instance);
+
+        if (missing != ThreadCapabilities.None)
+            throw new ThreadCapabilityException(ThreadIdentity.Refusal("access", "Instance", missing));
+    }
+
+    /// <summary>
+    /// Pushes the Luau value for an instance, or nil if this thread's identity cannot see it.
+    /// </summary>
+    /// <remarks>
+    /// nil and not an error, as measured: at identity 2 <c>game:GetService("CoreGui")</c>,
+    /// <c>game.CoreGui</c> and an ObjectValue holding it all answer nil. Using a reference that
+    /// a thread already had is what raises (<see cref="CheckAccess"/>).
+    /// </remarks>
+    public void PushInstance(Lua L, RobloxInstance? instance)
+    {
+        if (MissingToSee(L, instance) != ThreadCapabilities.None)
+            L.PushNil();
+        else
+            PushInstanceForAnyThread(L, instance);
+    }
+
+    /// <summary>Pushes a list of instances, leaving out those this thread cannot see.</summary>
+    public void PushInstanceList(Lua L, IEnumerable<RobloxInstance> instances)
+    {
+        L.CreateTable(instances.TryGetNonEnumeratedCount(out int count) ? count : 16, 0);
+        int index = 0;
+
+        foreach (RobloxInstance instance in instances)
+        {
+            if (MissingToSee(L, instance) != ThreadCapabilities.None)
+                continue;
+
+            PushInstanceForAnyThread(L, instance);
+            L.RawSetI(-2, ++index);
+        }
+    }
+
+    /// <summary>
+    /// Pushes the Luau value for an instance whatever the thread's identity, reusing the same
+    /// userdata each time.
+    /// </summary>
+    private unsafe void PushInstanceForAnyThread(Lua L, RobloxInstance? instance)
     {
         if (instance is null)
         {
@@ -208,6 +277,7 @@ public sealed class RobloxBridge
             : new LuaValueText.UserdataInfo("Instance (released)", null),
         SignalTag => new LuaValueText.UserdataInfo("RBXScriptSignal", "RBXScriptSignal"),
         ConnectionTag => new LuaValueText.UserdataInfo("RBXScriptConnection", "RBXScriptConnection"),
+        DrawingTag => new LuaValueText.UserdataInfo("Drawing", "Drawing"),
         _ => null,
     };
 
@@ -237,6 +307,7 @@ public sealed class RobloxBridge
         if (instance is null)
             throw new LuauArgumentException(idx, "Instance", L.TypeName(idx));
 
+        CheckAccess(L, instance);
         return instance;
     }
 
@@ -344,8 +415,15 @@ public sealed class RobloxBridge
 
         L.RawCheckStack(fire.Arguments.Count);
 
+        // Whichever thread is pumping, its identity is not the handler's. StartCallback asks
+        // about the handler's.
         foreach (object? argument in fire.Arguments)
-            PushValue(L, argument);
+        {
+            if (argument is RobloxInstance instance)
+                PushInstanceForAnyThread(L, instance);
+            else
+                PushValue(L, argument);
+        }
 
         CallHandler(L, signal, fire.Connection, baseTop + 1, fire.Arguments.Count);
 
@@ -375,7 +453,7 @@ public sealed class RobloxBridge
         int baseTop = L.Top;
 
         StartCallback(
-            L, connection.HandlerRef, connection.OnExecutorThread, firstArgument, count, $"{signal.Name} handler");
+            L, connection.HandlerRef, connection.ThreadTag, firstArgument, count, $"{signal.Name} handler");
 
         L.Top = baseTop;
     }
@@ -383,17 +461,17 @@ public sealed class RobloxBridge
     /// <summary>
     /// Runs a script function the emulated engine is calling back, on a thread of its own.
     /// </summary>
-    /// <param name="onExecutorThread">
-    /// Whether the function came from an executor thread. The new thread would otherwise
-    /// take after whichever one happens to be pumping events, which is not the one that
-    /// supplied the function.
+    /// <param name="threadTag">
+    /// The tag of the thread the function came from. The new thread would otherwise take
+    /// after whichever one happens to be pumping events, which is not the one that supplied
+    /// the function.
     /// </param>
     /// <returns>
     /// The thread, left on top of the stack with any results on its own, or null if the
     /// function has been released or raised an error, which is logged.
     /// </returns>
     internal Lua? StartCallback(
-        Lua L, int functionRef, bool onExecutorThread, int firstArgument, int count, string description)
+        Lua L, int functionRef, IntPtr threadTag, int firstArgument, int count, string description)
     {
         L.RawCheckStack(2);
 
@@ -402,17 +480,23 @@ public sealed class RobloxBridge
 
         int function = L.Top;
         Lua thread = L.NewThread();
-
-        if (onExecutorThread)
-            ThreadTagger.MarkExecutorThread(thread);
-        else
-            ThreadTagger.ClearTag(thread);
+        thread.SetThreadData(threadTag);
 
         thread.RawCheckStack(count + 1);
         L.XPush(thread, function);
 
         for (int i = 0; i < count; i++)
-            L.XPush(thread, firstArgument + i);
+        {
+            if (IdentitiesDiffer
+                && MissingToSee(thread, ToInstance(L, firstArgument + i)) != ThreadCapabilities.None)
+            {
+                thread.PushNil();
+            }
+            else
+            {
+                L.XPush(thread, firstArgument + i);
+            }
+        }
 
         LuaStatus status = thread.Resume(L, count);
 
@@ -558,7 +642,7 @@ public sealed class RobloxBridge
     /// managed property value and pushed back later unchanged.
     /// </summary>
     /// <remarks>
-    /// Needed because properties hold Roblox value types - a Vector3 is a Luau table
+    /// Needed because properties hold Roblox value types - a CFrame is a Luau table
     /// from the prelude, with no managed representation. Rather than converting it (and
     /// losing its metatable), the reference is held and replayed.
     /// </remarks>
@@ -632,18 +716,18 @@ public sealed class RobloxBridge
 
     private static RobloxValue? ReadValueAtIndex(Lua L, int idx)
     {
+        if (L.TryToVector(idx, out float x, out float y, out float z))
+            return new RobloxValue("Vector3", [x, y, z]);
+
         if (!L.IsTable(idx))
             return null;
 
         int table = L.AbsIndex(idx);
 
-        // CFrame before Vector3: a CFrame carries X, Y and Z as well.
+        // CFrame before Vector2: a CFrame carries X and Y as well.
         if (TryComponents(L, table, out double[] components,
                 "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22"))
             return new RobloxValue("CFrame", components);
-
-        if (TryComponents(L, table, out components, "X", "Y", "Z"))
-            return new RobloxValue("Vector3", components);
 
         if (TryComponents(L, table, out components, "R", "G", "B"))
             return new RobloxValue("Color3", components);

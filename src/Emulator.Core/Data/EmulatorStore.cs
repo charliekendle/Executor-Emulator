@@ -207,6 +207,7 @@ public sealed class EmulatorStore : IDisposable
         SetSetting("scriptTimeout", settings.ScriptTimeout.TotalSeconds.ToString("R"));
         SetSetting("warnDangerous", settings.WarnOnDangerousCalls ? "1" : "0");
         SetSetting("allowLoadstring", settings.AllowLoadstring ? "1" : "0");
+        SetSetting("playSounds", settings.PlaySounds ? "1" : "0");
         SetSetting("logEnvironment", settings.LogEnvironment ? "1" : "0");
         SetSetting("logDefinedGlobalReads", settings.LogDefinedGlobalReads ? "1" : "0");
         SetSetting("logReturns", settings.LogReturns ? "1" : "0");
@@ -222,6 +223,9 @@ public sealed class EmulatorStore : IDisposable
         SetSetting("placeId", identity.PlaceId.ToString());
         SetSetting("gameId", identity.GameId.ToString());
         SetSetting("placeName", identity.PlaceName);
+        SetSetting("creatorId", identity.CreatorId.ToString());
+        SetSetting("creatorName", identity.CreatorName);
+        SetSetting("creatorType", identity.CreatorType);
         SetSetting("localUserName", identity.LocalUserName);
         SetSetting("localUserId", identity.LocalUserId.ToString());
     }
@@ -260,6 +264,9 @@ public sealed class EmulatorStore : IDisposable
         if (GetSetting("allowLoadstring") is { } allowLoadstring)
             settings.AllowLoadstring = allowLoadstring == "1";
 
+        if (GetSetting("playSounds") is { } playSounds)
+            settings.PlaySounds = playSounds == "1";
+
         if (GetSetting("logEnvironment") is { } logEnvironment)
             settings.LogEnvironment = logEnvironment == "1";
 
@@ -295,6 +302,16 @@ public sealed class EmulatorStore : IDisposable
 
         if (GetSetting("placeName") is { Length: > 0 } placeName)
             identity.PlaceName = placeName;
+
+        // Without the creator a restored place reads CreatorId 0, which no published place has.
+        if (GetSetting("creatorId") is { } creatorId && long.TryParse(creatorId, out long cid))
+            identity.CreatorId = cid;
+
+        if (GetSetting("creatorName") is { Length: > 0 } creatorName)
+            identity.CreatorName = creatorName;
+
+        if (GetSetting("creatorType") is { Length: > 0 } creatorType)
+            identity.CreatorType = creatorType;
 
         if (GetSetting("localUserName") is { Length: > 0 } userName)
             identity.LocalUserName = userName;

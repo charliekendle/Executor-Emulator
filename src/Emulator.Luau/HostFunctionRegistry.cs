@@ -224,6 +224,12 @@ internal static unsafe class HostFunctionRegistry
             TraceError(tracer, entry, ex.Message, depth);
             return ex.PushError(L);
         }
+        catch (NotSupportedException ex)
+        {
+            // A refusal, and its message already names what is refused and why.
+            TraceError(tracer, entry, ex.Message, depth);
+            return L.RaiseError(ex.Message);
+        }
         catch (Exception ex)
         {
             // A managed bug in an emulated API must surface as a script-visible error

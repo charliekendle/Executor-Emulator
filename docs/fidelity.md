@@ -126,8 +126,10 @@ Three things they look for were genuinely missing, and all three are now right:
   does; what differs is the text. A write to a stored field reports "attempt to modify a
   readonly table", because freezing the value is the only thing that can refuse a key the
   table holds — Luau consults `__newindex` only for an absent one. Roblox's own wording for
-  that write has not been measured here, so it is not claimed. `type()` on one answers
-  "table" rather than "userdata" for the same reason the prelude exists at all.
+  that write has not been measured here, so it is not claimed. `type()` answers "userdata"
+  for one and `getmetatable` "The metatable is locked", as a client does; `table.isfrozen`
+  still takes one, where a client refuses a userdata. `Vector3` is not one of these: it is
+  Luau's own `vector`, so `type` says "vector" and two equal ones are the same table key.
 - **An enum's metatable carries one key no client has.** `__enumName` holds the enum's own
   name, because `EnumItem.EnumType` is now the Enum itself and managed code still needs the
   string in places where it must not run a script's code. It is on the metatable rather than
@@ -244,10 +246,11 @@ Roblox's zstd, so a bump of either can break it.
 `PreloadAsync`'s shape is measured: which properties an instance contributes, one callback per
 occurrence, the cast errors, and that an error in the callback stops nothing. What differs:
 
-- **Only images load.** A sound, an animation, a mesh or a video reports `Failure`, where a
+- **Only images and local audio files load.** An animation, a mesh, a video or a sound with an
+  asset id reports `Failure` (unless a Sound in the game has fetched it), where a
   real client loads it and reports `Success`. That is the true answer about this client, and
   it is said in the console and in Emulation Notes, but a script that checks for `Success` on
-  a sound will take its failure path here.
+  one of those will take its failure path here.
 - **An asset id succeeds on Roblox's public thumbnail**, because a script's preload never
   sends the Open Cloud key (see [security](security.md)). The thumbnail proves the asset
   exists and is an image, which is all a script can observe, but an id that has no thumbnail
@@ -261,6 +264,114 @@ occurrence, the cast errors, and that an error in the callback stops nothing. Wh
 - **Sky's default faces fail**, because they are `.tex` files that the image loader cannot read.
   A real client loads them.
 
+### LuaLynx 13.5, and group-owned games
+
+LuaLynx reads the place and the player at start and raises "LuaLynx: environment tamper" on any
+mismatch. It needs `PlaceId`, `GameId` and `CreatorId` to be non-zero, so it does not run with no
+place set. Two of its checks found real faults here, both fixed: the place's creator was not
+saved with the settings, so `game.CreatorId` was 0 after a restart, and
+`Players:GetPlayerByUserId` was not built.
+
+It also requires `GetProductInfo(game.PlaceId).Creator.Id == game.CreatorId`. That holds for a
+place owned by a user. For a group, Roblox
+[announced](https://devforum.roblox.com/t/4666671) that the engine returns 0 from 6 July 2026, so
+the check cannot pass in a real client either, and this emulator does not make it pass. That is
+from the announcement; it has not been measured in a client. The check is skipped when the
+request fails, so with HTTP off the script runs under a group's place too.
+
+### Spaoy fuscator 1.5.0, and the engine as a key
+
+Its decryption key is built from what about forty engine calls answer: BLAKE3 and Zstandard
+from EncodingService, curve interpolation, Path2D arc lengths, a raycast against a turned wedge,
+`type` of a Vector3, a part's mass by material, whether a read-only property can be written. One
+wrong answer and every string after it decodes to noise, which it reports as somebody reading
+its source. It runs to the end here now, with nothing in the emulator written for it.
+It uses `loadstring`, which is off until it is turned on in Settings.
+
+No Studio was open for that round, so these come from the creator documentation, published test
+vectors and what the script expects, and **not** from a measurement:
+
+- A shape that only touches a query's volume counts as overlapping it.
+- The CornerWedgePart's high corner is taken to be at +X, +Y, -Z.
+- The wording of the errors: "is a read-only property", "is not a supported attribute type", an
+  out-of-range Path2D index (a warning, not an error), `Vector3.X is read-only`.
+- `JSONDecode` refuses a trailing comma and a comment. Only the comma was asked for.
+- An EnumItem is accepted as an attribute, though the documentation's list leaves it out.
+- `Color3`, `UDim` and the keypoints still hold doubles where Roblox holds 32-bit floats;
+  `Vector3` and `NumberRange` are single precision.
+
+### Path2D:GetSegmentCount
+
+Roblox's API dump gives it no parameters and an `int`, and restricts it to
+`RobloxScriptSecurity`; the creator documentation does not mention it. Here it counts the cubic
+curves: one fewer than the control points, one each when `Closed` is set with three points or
+more, and 0 below two points. That is a reading of the name and **not** a measurement: the
+engine could instead count the straight pieces it draws a curve with. Studio's command bar
+probably cannot settle it, because it lacks that security level. An ordinary script is refused
+it, here as in a real client; an executor's identity 8 may call it.
+
+## Sound, measured
+
+In a Studio 0.751 playtest, client side, muted, with the sounds Roblox ships.
+
+- A sound is loaded only while it is in the game. Local files load at once: `IsLoaded` is true on
+  the line after `Parent` is set. Leaving the game unloads it and keeps `Playing` and the position.
+- One that is not loaded still plays: `Playing` is true, `Played` fires, `TimePosition` stays 0.
+- `Play` starts from the last `TimePosition` a script set. `Stop` resets that to 0; reaching the
+  end does not. `Play` on a playing sound jumps back and fires only `Changed`.
+- `Stop` on a sound that is paused or stopped does nothing, not even to its position.
+- Writing `Playing` raises `Changed` and none of the playback events. Those events fire only in the
+  game, with the `SoundId`; `Changed` fires anywhere.
+- Reaching the end raises `Ended` and **no** `Changed`, though `Playing` and `TimePosition` changed.
+- `DidLoop` counts from 1 again after `Stop`.
+- `PlaybackSpeed` is held to 0..20 and `Volume` to 0..10. NaN is ignored.
+- `Play` and `play` are different functions. A call with a dot says
+  `Expected ':' not '.' calling member function Play`.
+
+`TimeLength` is read from the file and matches Studio to the microsecond for ten of the eleven
+sounds in `content/sounds`. For `ouch.ogg` Studio gives `oof.ogg`'s length, 0.332290, though the
+file is 0.448979 long; the emulator gives the file's. The order in which one call's events reach
+their handlers can differ here when they are different events, because the dispatcher takes one
+signal at a time. What `PlayOnRemove` and `PlayLocalSound` sound like was not checked; only that the
+latter leaves `Playing` false.
+
+## Thread identity, measured
+
+Read in Studio 0.751 on 2026-12-30 from a LocalScript, which runs at identity 2, and from Studio's
+assistant, which runs at 10. [How it behaves here](api.md#thread-identity) follows these.
+
+| What | At identity 2 |
+|---|---|
+| A restricted property | `The current thread cannot read 'DataCost' (lacking capability LocalUser)`; `write` for a write, before the value's type is looked at |
+| A restricted method | Reads as a function. Calling it is what fails, before its arguments are looked at: `cannot call 'GetDebugId' (lacking capability Plugin)` |
+| A restricted event | Indexes as a signal. `cannot connect 'PlayerChatted' (lacking capability LocalUser)`, for `Once` too |
+| A restricted callback | `cannot assign 'SendCoreUiNotification' (lacking capability RobloxScript)` |
+| `Player.Name`, `Player.UserId` | `cannot set 'Player's name'` and `'Player's ID'`, `(lacking capability WritePlayer)` |
+| `RobloxSecurity` | Reported as `RobloxEngine` |
+| `Script.Source` | Security `None` in the dump, and still refused: `lacking capability PluginOrOpenCloud`, which is in the dump's separate capability list |
+| `game:GetService("CoreGui")` | nil, as sUNC's page shows, and so by every other route |
+| A held reference to something since moved into CoreGui | `typeof` and `==` work; all else, `tostring` included, raises `cannot access 'Instance' (lacking capability Plugin)` |
+
+None of these errors carries a script position. At 10, `Plugin`, `LocalUser` and
+`PluginOrOpenCloud` members worked and `RobloxScript`, `RobloxEngine`, `WritePlayer` and
+`NotAccessible` ones did not. A new thread, coroutine or handler had its creator's capabilities.
+
+**Not measured:**
+
+- **Which capabilities the other eleven identities have.** That is
+  [Pseudoreality/Roblox-Identities](https://github.com/Pseudoreality/Roblox-Identities)' table. The
+  two columns that were measured agree with it.
+- **`Wait` on a restricted event** is refused as `Connect` is.
+- **Four hidden services** (CoreScriptSyncService, LinkingService, RobloxPluginGuiService,
+  ScriptRegistrationService) are nil at 2, but nobody asked at 10. They are taken to need
+  RobloxScript. A sweep of every service to complete the list crashed Studio, so a service that is
+  not on it may be hidden in a real client and visible here.
+- **What an executor adds to this.** A real one may hand out `gethui()` or an instance from
+  `getinstances()` whatever the identity. Here they follow the same rule as everything else.
+- **`InternalTest`, `RemoteCommand` and `Assistant`** are not enforced. The table marks them as
+  conditional, so a member needing only one of those is never refused.
+- A real client also prints a console warning when `game.CoreGui` answers nil. This does not.
+
 ## Three things a real client answers differently, measured
 
 An anti-tamper payload reads all three in one pass and mixes the answers into a key, so
@@ -273,8 +384,7 @@ each was a fingerprint rather than a detail. All three are now right.
   "Instance". The reflection database cannot say: rbx-dom records no default for `Name`,
   because Roblox does not expose one as a property default. So every creatable class the
   database lists was passed to `Instance.new` in a real client and its name compared with
-  its class name; the 84 that differ are in `DefaultInstanceNames.cs`. This is one of the
-  two things the database cannot answer, alongside thread identity.
+  its class name; the 84 that differ are in `DefaultInstanceNames.cs`.
 - **A string property ends at its first NUL.** `part.Name = "Kc\0it"` reads back as "Kc",
   two bytes, and the same holds for `Text`, a value object's `Value` and `Decal.Texture` -
   a real client puts them through a C string. **Attributes do not**:
@@ -312,8 +422,8 @@ degrees beside a 1-stud part at (10, 0, 0); the centre of an axis-aligned box of
 extents is (3.306, 0, 0), so the box a real client uses there is itself oriented. Working out
 by what was not attempted, and guessing would be worse than saying so.
 
-One divergence found in the same pass is still open: a real client refuses `Instance.new` for
-25 classes the database calls creatable, and this emulator creates them. Measured at **plugin
+One divergence found in the same pass is partly closed: a real client refuses `Instance.new` for
+25 classes the database calls creatable. Measured at **plugin
 identity** (Studio's command bar), they are:
 
 - **Lacking the `RobloxScript` capability:** AnimationBinding, AvatarAbilityRules,
@@ -328,9 +438,9 @@ identity** (Studio's command bar), they are:
   InternalSyncItem ("Internal Permission is required for this feature.") and
   ParabolaAdornment ("may only be instantiated by CoreScripts at this time").
 
-These refusals depend on **identity**. An executor's thread usually holds more capabilities
-than a plugin's, and the database cannot say which capabilities identity 8 has, so this is
-left open on purpose rather than enforced as a list.
+The `RobloxScript` and `WritePlayer` ones are now refused to a thread without the capability,
+which an executor's identity 8 has. The other eleven are still created at any identity:
+`InternalTest` is not enforced, and the last three do not say what they depend on.
 
 
 ## A GUI checklist to compare with Studio
@@ -506,25 +616,35 @@ These are properties of Luau or of the emulator's scope, not shortcuts:
 ## Not implemented
 
 Measured against [sUNC](https://docs.sunc.io/), which is the closest thing to a standard
-for these APIs. **Every entry in its index is answered** — most
+for these APIs. **Every entry in its index but one is answered** — most
 implemented, the rest a *deliberate refusal* rather than something unbuilt. Each refusal
 raises an error naming its reason, because for each of them there is no answer a script
 could have been handed.
 
+- **`WebSocket.connect` is missing, with no refusal.** It is the one entry nobody answered: a script
+  gets "attempt to index nil with 'connect'", and the console names the undefined global.
 - **`dofile` is absent** by deliberate choice: loading and calling in one step is the thing
   the `loadstring` gate exists to make deliberate, and sUNC does not document it.
   `loadfile` is present behind that same gate.
-- **`getcallbackvalue` refuses.** An emulated instance has no write-only property for it
-  to bypass — assigning `OnInvoke` stores it where indexing reads it from — and the
-  reflection database cannot tell a callback from any other property, because it catalogues
-  properties that serialise and callbacks do not. Implementing it would be a function that
-  does nothing indexing does not, answering for every property rather than only callbacks.
+- **`getcallbackvalue` raises for a name that is not a callback of the class.** sUNC's page does
+  not say what happens there, and `nil` would read as a callback nobody set. What a callback
+  member does was measured in Studio: reading one always raises, even when it is set or a child
+  has its name; `Changed` does not fire; `Clone` leaves it behind; and any value can be assigned, so
+  a callable table works and a number fails only when `Invoke` calls it. Of the 21 callbacks in
+  the API dump, only `BindableFunction.OnInvoke` is ever called here.
 - **`replicatesignal` refuses**, because there is no server for a replicated signal to
   reach and nothing to answer it. Firing the connections locally is `firesignal`.
-- **`getcustomasset` returns a content id that only images use.** A real executor copies the
+- **`getcustomasset` returns a content id that only images and sounds use.** A real executor copies the
   file into Roblox's content folder; this one keeps a copy of the bytes in memory and the image
-  loader answers `rbxasset://customassets/...` from it, so an ImageLabel shows it. Nothing here
-  plays sound or draws meshes, so a `SoundId` set to one stays as inert as any other.
+  loader answers `rbxasset://customassets/...` from it, so an ImageLabel shows it and a Sound plays it. Nothing
+  here draws meshes, so a `MeshId` set to one is inert.
+- **Sound by asset id needs the user's Open Cloud key**, and what a key may fetch is Roblox's
+  decision. A run waits for a download only if the sound should be heard or its `Loaded` is
+  listened to. The window decodes OGG before it plays it, about 1.5 s for each 100 s of audio, so a
+  long track starts late and may lose its end; `TimePosition` does not wait. FLAC and OGG Opus are
+  timed but not heard, distance and
+  `RollOffMode` do not change the volume, `SoundEffect`s do nothing, volume above 1 is heard as 1,
+  and `PlaybackLoudness` is always 0. Between runs nothing raises `Ended` or `DidLoop`.
 - **The script APIs other than `getscripts`, `getloadedmodules` and `getscriptfromthread`
   refuse rather than answer**, because nothing here runs a Roblox script or holds its
   bytecode. Each names that reason at the call. `getscriptfromthread` is not among them: nil
@@ -535,8 +655,8 @@ could have been handed.
   resolves through Luau's require-by-string rules, and this emulator has neither a script
   hierarchy on disk nor an alias map to resolve one against. Requiring the ModuleScript
   itself is [fully supported](api.md#require).
-- **Thread identity is recorded, not enforced** — see [Reflection](api.md#reflection). The rest
-  of the reflection group is implemented against Roblox's real database.
+- **Three of the thread capabilities are not enforced**, and the list of hidden services may be
+  incomplete — see [Thread identity, measured](#thread-identity-measured).
 - **GUIs take the keyboard only into a focused text box**, and a double click does not select a
   word (see the table above for why it is not settled). UIDragDetector's Scriptable style moves
   nothing, because the functions `SetDragStyleFunction` takes are not run, and UIPageLayout does
@@ -550,11 +670,10 @@ could have been handed.
   members wired on. On the rest, a member Roblox's API dump lists raises an error saying
   it is not implemented, and a name it does not list is the typo error.
   [Roblox object model](api.md#roblox-object-model) lists the ones that work.
-- **A real member that is not built says so**, on every class, from the API dump. Three
-  things about that are unmeasured: the callback error's wording is Roblox's from memory,
-  not from a client; reading a `NotScriptable` member is assumed to be the typo error, as
-  `setscriptable`'s comment records; and a real client may word "not implemented" cases as
-  a capability error instead, where a member needs an identity a script lacks.
+- **A real member that is not built says so**, on every class, from the API dump. Two
+  things about that are worth knowing: reading a `NotScriptable` member is assumed to be the typo error, as
+  `setscriptable`'s comment records; and where the thread's identity is too low for the member, the
+  capability error comes first, as in a real client.
 - **Most of `MarketplaceService` and `TeleportService` refuse, each for its own reason.**
   A purchase prompt has no UI, no session and no Robux to charge; an ownership query needs
   the user's own credentials, which Roblox's inventory API requires (it answers HTTP 403 to
@@ -570,16 +689,14 @@ could have been handed.
   resolves as a function, because in Roblox it is one; the call is what cannot happen.
   `OnServerEvent` and `OnClientEvent` are still accepted connections, like every other
   signal nothing raises.
-- **`Drawing.new` refuses**, because the library draws over a Roblox viewport
-  and this never attaches to Roblox, so there is nothing to draw over. The Viewport tab
-  could carry it; the objection is what it would be over, not the drawing. A bad type string is
-  still reported as a bad type string, before the refusal, because that is the script's bug
-  either way. `getrenderproperty` and `setrenderproperty` refuse with it, since no Drawing
-  object can exist to pass them. `isrenderobj` and `cleardrawcache` *answer* instead: with
-  no Drawing object in existence, false of every value and a clear of nothing are true
-  answers rather than stand-ins. The group was previously absent altogether, which made a
-  script reaching for it die on `attempt to index nil with 'new'` — naming neither the
-  library nor the reason, and in a minified chunk naming nothing at all.
+- **The spatial queries know parts, and nothing moves.** `Raycast`, `Spherecast`, `Blockcast`,
+  `Shapecast`, the `GetPartBounds...` pair, `GetPartsInPart` and `FindPartOnRay` work against
+  blocks, balls, cylinders and both wedges. A MeshPart, a union or a truss is its bounding box,
+  which the console says, and its `Mass` is refused. There is no terrain and no physics step.
+  `RaycastParams.CollisionGroup` is ignored and said to be; `SizeGradient` is refused.
+  `ArePartsTouchingOthers` and the `Region3` queries are not implemented.
+- **`Drawing` starts from this emulator's defaults.** sUNC lists the properties and gives a
+  starting value for `Visible` only. The four `Drawing.Fonts` are the nearest installed ones.
 
 Each of these raises an error naming the reason rather than returning a stub, so a
 script that reaches for one fails at that line instead of somewhere later.

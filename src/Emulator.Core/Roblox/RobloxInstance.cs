@@ -1,5 +1,11 @@
 namespace Emulator.Core.Roblox;
 
+/// <summary>Held on an instance, and copied with it by <c>Clone</c>.</summary>
+internal interface IInstanceState
+{
+    IInstanceState Clone();
+}
+
 /// <summary>
 /// An emulated Roblox Instance.
 /// </summary>
@@ -69,6 +75,20 @@ public sealed class RobloxInstance
     public Dictionary<string, object?> Properties { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, object?> Attributes { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// What an instance holds that is not a property: a curve's keys, a path's points.
+    /// </summary>
+    internal IInstanceState? State { get; set; }
+
+    /// <summary>
+    /// What a script assigned to this instance's callback members, <c>OnInvoke</c> and the like.
+    /// </summary>
+    /// <remarks>
+    /// Apart from <see cref="Properties"/> because a callback is not one: in a real client it
+    /// cannot be read, does not raise <c>Changed</c> and is left behind by <see cref="Clone"/>.
+    /// </remarks>
+    internal Dictionary<string, object?> Callbacks { get; } = new(StringComparer.Ordinal);
 
     /// <summary>Signals created for this instance, keyed by member name.</summary>
     public Dictionary<string, RobloxSignal> Signals { get; } = new(StringComparer.Ordinal);
@@ -226,7 +246,11 @@ public sealed class RobloxInstance
     {
         if (!Signals.TryGetValue(name, out RobloxSignal? signal))
         {
-            signal = new RobloxSignal($"{Name}.{name}");
+            signal = new RobloxSignal($"{Name}.{name}")
+            {
+                EventName = name,
+                Security = RobloxReflection.EventSecurity(ClassName, name) ?? "None",
+            };
             Signals[name] = signal;
         }
 
@@ -376,6 +400,7 @@ public sealed class RobloxInstance
         // Roblox's Clone carries the tags over, and code that tags a template and clones
         // it expects the copies to be tagged.
         copy.Tags.UnionWith(Tags);
+        copy.State = State?.Clone();
 
         foreach (RobloxInstance child in _children)
         {

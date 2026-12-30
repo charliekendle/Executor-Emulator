@@ -3,8 +3,8 @@ using Xunit;
 namespace Emulator.Tests;
 
 /// <summary>
-/// sUNC's Instances group: the three <c>fire*</c> functions and the refusals that sit
-/// beside them.
+/// sUNC's Instances group: the three <c>fire*</c> functions, <c>getcallbackvalue</c>
+/// and the refusal that sits beside them.
 /// </summary>
 /// <remarks>
 /// Each of these asserts that a handler <em>ran and received the right argument</em>,
@@ -222,22 +222,78 @@ public sealed class InstanceFireTests(EmulatorFixture fixture) : IClassFixture<E
             fixture.Error("firetouchinterest(Instance.new(\"Part\"), Instance.new(\"Folder\"), true)"));
     }
 
-    // ------------------------------------------------------- the refusals
+    // ------------------------------------------------------- getcallbackvalue
 
     [Fact]
-    public void GetCallbackValueRefusesAndSaysWhy()
+    public void GetCallbackValueReturnsTheVeryFunctionThatWasAssigned()
     {
-        // The reason has to name the part that would still be true after someone added a
-        // callback table: an emulated instance has no write-only property to bypass.
-        string error = fixture.Error("""
-            local bindable = Instance.new("BindableFunction")
-            bindable.OnInvoke = function() return 1 end
-            getcallbackvalue(bindable, "OnInvoke")
-            """);
+        // sUNC's example, then identity and the class of callback nothing here ever calls.
+        Assert.Equal(["Hello from callback!", "nil", "true", "true true", "nil"], fixture.Output("""
+            local bindable, remote = Instance.new("BindableFunction"), Instance.new("RemoteFunction")
+            local function callback() print("Hello from callback!") end
 
-        Assert.Contains("getcallbackvalue is not supported by this emulator", error);
-        Assert.Contains("no write-only properties", error);
+            bindable.OnInvoke = callback
+            getcallbackvalue(bindable, "OnInvoke")()
+            print(getcallbackvalue(remote, "OnClientInvoke"))
+            print(getcallbackvalue(bindable, "OnInvoke") == callback)
+
+            local market = game:GetService("MarketplaceService")
+            market.ProcessReceipt = callback
+            game.OnClose = callback
+            print(getcallbackvalue(market, "ProcessReceipt") == callback, getcallbackvalue(game, "OnClose") == callback)
+            market.ProcessReceipt = nil
+            game.OnClose = nil
+
+            bindable.OnInvoke = nil
+            print(getcallbackvalue(bindable, "OnInvoke"))
+            """));
     }
+
+    [Fact]
+    public void GetCallbackValueRaisesForAnythingThatIsNotACallback()
+    {
+        // nil would read as a callback nobody set. The second name is real, on another class.
+        foreach (string arguments in new[] { "'Name'", "'OnClientInvoke'", "'OnInvok'" })
+        {
+            Assert.Contains(
+                "is not a callback member of BindableFunction",
+                fixture.Error($"getcallbackvalue(Instance.new('BindableFunction'), {arguments})"));
+        }
+
+        fixture.Error("getcallbackvalue(5, 'OnInvoke')");
+        fixture.Error("getcallbackvalue(Instance.new('BindableFunction'))");
+    }
+
+    /// <summary>What a callback member does in a real client, measured in Studio.</summary>
+    [Fact]
+    public void ACallbackIsWriteOnlyAndIsNotCloned()
+    {
+        Assert.Equal(["false true", "0", "nil", "called 1", "false true"], fixture.Output("""
+            local bindable = Instance.new("BindableFunction")
+            local changes = 0
+            bindable.Changed:Connect(function() changes += 1 end)
+            bindable.OnInvoke = function() end
+
+            local child = Instance.new("Folder")
+            child.Name = "OnInvoke"
+            child.Parent = bindable
+
+            local ok, message = pcall(function() return bindable.OnInvoke end)
+            print(ok, string.find(message, "you can only set the callback value", 1, true) ~= nil)
+            task.wait()
+            print(changes)
+            print(getcallbackvalue(bindable:Clone(), "OnInvoke"))
+
+            bindable.OnInvoke = setmetatable({}, { __call = function(_, a) return "called " .. a end })
+            print(bindable:Invoke(1))
+
+            bindable.OnInvoke = 5
+            ok, message = pcall(function() return bindable:Invoke(1) end)
+            print(ok, string.find(message, "attempt to call a number value", 1, true) ~= nil)
+            """));
+    }
+
+    // ------------------------------------------------------- the refusal
 
     [Fact]
     public void ReplicateSignalRefusesAndDistinguishesItselfFromFireSignal()

@@ -418,8 +418,6 @@ internal static class JsonBridge
         {
             document = JsonDocument.Parse(json, new JsonDocumentOptions
             {
-                AllowTrailingCommas = true,
-                CommentHandling = JsonCommentHandling.Skip,
                 MaxDepth = MaxDecodeDepth,
             });
         }

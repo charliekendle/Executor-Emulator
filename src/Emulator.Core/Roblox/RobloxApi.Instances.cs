@@ -4,11 +4,11 @@ using Emulator.Luau;
 namespace Emulator.Core.Roblox;
 
 /// <summary>
-/// sUNC's Instances group: <c>fireclickdetector</c>, <c>fireproximityprompt</c> and
-/// <c>firetouchinterest</c>, plus the refusal for <c>getcallbackvalue</c>.
+/// sUNC's Instances group: <c>fireclickdetector</c>, <c>fireproximityprompt</c>,
+/// <c>firetouchinterest</c> and <c>getcallbackvalue</c>.
 /// </summary>
 /// <remarks>
-/// These three are the tractable part of the group because the thing they reach for is
+/// The three <c>fire*</c> functions are tractable because the thing they reach for is
 /// the emulator's own. A real executor has to find the engine object behind a
 /// ClickDetector or a TouchInterest and poke it; here the signal <em>is</em> the model, so
 /// each of these is "find the signal and run its connections", which is what
@@ -165,35 +165,26 @@ public sealed partial class RobloxApi
             return 0;
         });
 
-        // The fourth of the group, and the one the database cannot answer. See the remarks
-        // on the constant below.
-        UnsupportedApi.Install(L, _context, "getcallbackvalue", GetCallbackValueReason);
+        // getcallbackvalue(object, property)
+        L.SetGlobalHostFunction("getcallbackvalue", lua =>
+        {
+            RobloxInstance self = _bridge.CheckInstance(lua, 1);
+            string property = lua.CheckString(2);
+
+            // Raised rather than answered with nil, which is what an unset callback gives: a
+            // misspelt name would otherwise read as a callback nobody has assigned.
+            if (!IsCallback(self, property))
+            {
+                return lua.RaiseError(
+                    $"getcallbackvalue: '{property}' is not a callback member of {self.ClassName}");
+            }
+
+            _bridge.PushValue(lua, self.Callbacks.GetValueOrDefault(property));
+            return 1;
+        });
     }
 
-    /// <summary>Why <c>getcallbackvalue</c> refuses.</summary>
-    /// <remarks>
-    /// Two reasons, and the second is the one that would still hold if the first were
-    /// fixed.
-    ///
-    /// The reflection database records no callbacks at all: rbx-dom catalogues properties
-    /// that serialise, and a callback does not, so <c>BindableFunction</c> and
-    /// <c>RemoteFunction</c> have <em>zero</em> property descriptors in it. There is
-    /// therefore no way to answer "is this property a callback" from data, and the
-    /// alternative is a hand-written table of exactly the kind this project deleted.
-    ///
-    /// The second reason is the deciding one. <c>getcallbackvalue</c> exists to defeat the
-    /// write-only-ness of a callback property, and an emulated instance has no such
-    /// property: <c>bindable.OnInvoke = f</c> stores f in the ordinary property dictionary
-    /// and <c>bindable.OnInvoke</c> reads it straight back. Implementing this would be a
-    /// function that does nothing indexing does not already do, and that answers for every
-    /// property rather than only for callbacks - so it would return <c>Part.Name</c> as
-    /// happily as <c>OnInvoke</c>. That is a stub wearing the shape of a result.
-    /// </remarks>
-    private const string GetCallbackValueReason =
-        "it reads back a callback property that Roblox makes write-only, and an emulated " +
-        "instance has no write-only properties: assigning OnInvoke stores it where " +
-        "indexing reads it from, so there is no limitation here to bypass. The reflection " +
-        "database cannot tell a callback from any other property either - it catalogues " +
-        "properties that serialise, and callbacks do not, so BindableFunction and " +
-        "RemoteFunction carry no property descriptors in it at all";
+    /// <summary>Whether Roblox's API dump declares <paramref name="key"/> a callback of the class.</summary>
+    private static bool IsCallback(RobloxInstance self, string key) =>
+        RobloxReflection.Member(self.ClassName, key) is { Kind: ApiMemberKind.Callback };
 }

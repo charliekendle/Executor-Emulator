@@ -1,98 +1,93 @@
-using Emulator.Core;
+using Emulator.Core.Roblox;
 using Xunit;
 
 namespace Emulator.Tests;
 
-/// <summary>
-/// The Drawing group refuses, and the refusal names the library and the reason. The
-/// point of these tests is the message, not the failure: an absent global already
-/// failed, opaquely, which is what this replaced.
-/// </summary>
+/// <summary>The executor's Drawing library, by sUNC's page: https://docs.sunc.io/Drawing/.</summary>
 public sealed class DrawingTests(EmulatorFixture fixture) : IClassFixture<EmulatorFixture>
 {
     [Fact]
-    public void DrawingNewRefusesAndNamesTheReason()
+    public void EveryTypeHoldsItsPropertiesAndIsGoneOnceDestroyed()
     {
-        string error = fixture.Error("""local c = Drawing.new("Circle")""");
+        Assert.Equal("ok", fixture.Single("""
+            local v, c = Vector2.new(3, 4), Color3.new(1, 0, 0.5)
+            local kinds = {
+                Line = { From = v, To = v, Thickness = 2 },
+                Text = { Text = "a\0b", Font = Drawing.Fonts.Plex, Size = 20, Position = v, Center = true, Outline = true, OutlineColor = c },
+                Image = { Data = "x", Size = v, Position = v, Rounding = 3 },
+                Circle = { NumSides = 16, Radius = 24, Position = v, Thickness = 2, Filled = true },
+                Square = { Size = v, Position = v, Thickness = 2, Filled = true },
+                Quad = { PointA = v, PointB = v, PointC = v, PointD = v, Thickness = 2, Filled = true },
+                Triangle = { PointA = v, PointB = v, PointC = v, Thickness = 2, Filled = true },
+            }
 
-        Assert.Contains("Drawing.new", error);
-        Assert.Contains("renderer", error);
-        Assert.Contains("viewport", error);
+            for kind, properties in kinds do
+                local object = Drawing.new(kind)
+                assert(object.Visible == false and object.__OBJECT_EXISTS and isrenderobj(object), kind)
+                properties.Visible, properties.ZIndex, properties.Transparency, properties.Color = true, 2, 0.5, c
 
-        // The failure must not be the one this module exists to replace.
-        Assert.DoesNotContain("index nil", error);
+                -- Both ways in, and each read back the other way.
+                for name, value in properties do
+                    object[name] = value
+                    assert(getrenderproperty(object, name) == value, kind .. "." .. name)
+                    setrenderproperty(object, name, value)
+                    assert(object[name] == value, kind .. "." .. name)
+                end
+
+                local remove = if kind == "Line" then object.Remove else object.Destroy
+                remove(object)
+                assert(object.__OBJECT_EXISTS == false and not pcall(function() return object.Visible end), kind)
+            end
+
+            local left = Drawing.new("Line")
+            cleardrawcache()
+            print(left.__OBJECT_EXISTS and "still there" or "ok")
+            """));
     }
 
-    [Fact]
-    public void DrawingNewReportsABadTypeAsABadTypeRatherThanAsUnsupported()
-    {
-        // A typo is the script's bug whether or not the library works, and reporting it
-        // as "unsupported" would send the reader after the wrong thing.
-        string error = fixture.Error("""local c = Drawing.new("Sqaure")""");
-
-        Assert.Contains("Sqaure", error);
-        Assert.Contains("not a Drawing type", error);
-        Assert.DoesNotContain("renderer", error);
-    }
+    [Theory]
+    [InlineData("""Drawing.new("Sqaure")""", "'Sqaure' is not a Drawing type")]
+    [InlineData("""Drawing.new("Circle").Radius = "x" """, "number expected, got string")]
+    [InlineData("""Drawing.new("Circle").From = Vector2.zero""", "From is not a valid member of a Circle Drawing object")]
+    [InlineData("""Drawing.new("Text").TextBounds = Vector2.zero""", "TextBounds is a read-only property")]
+    [InlineData("""getrenderproperty({}, "Radius")""", "Drawing")]
+    public void AMistakeIsNamed(string source, string expected) =>
+        Assert.Contains(expected, fixture.Error(source));
 
     [Fact]
-    public void EveryDocumentedTypeReachesTheUnsupportedRefusal()
-    {
-        foreach (string kind in new[] { "Line", "Text", "Image", "Circle", "Square", "Quad", "Triangle" })
-        {
-            string error = fixture.Error($"""local c = Drawing.new("{kind}")""");
-
-            Assert.Contains("renderer", error);
-            Assert.DoesNotContain("not a Drawing type", error);
-        }
-    }
-
-    [Fact]
-    public void IsRenderObjIsFalseOfEveryValue()
-    {
-        // True of nothing, because nothing here can be a Drawing object. This is an
-        // answer rather than a refusal, and a correct one.
+    public void IsRenderObjIsFalseOfEveryOtherValue() =>
         Assert.Equal("false false false false", fixture.Single("""
             print(isrenderobj(workspace), isrenderobj("not a draw"), isrenderobj(nil), isrenderobj({}))
             """));
-    }
 
     [Fact]
-    public void GetRenderPropertyRefusesAndNamesTheReason()
-    {
-        string error = fixture.Error("""getrenderproperty({}, "Radius")""");
-
-        Assert.Contains("getrenderproperty", error);
-        Assert.Contains("renderer", error);
-    }
-
-    [Fact]
-    public void SetRenderPropertyRefusesAndNamesTheReason()
-    {
-        string error = fixture.Error("""setrenderproperty({}, "Radius", 50)""");
-
-        Assert.Contains("setrenderproperty", error);
-        Assert.Contains("renderer", error);
-    }
-
-    [Fact]
-    public void ClearDrawCacheClearsTheNothingThereIs()
-    {
-        // Not a stub: with no Drawing object in existence the call has nothing to do and
-        // does it. Refusing would fail a script in its cleanup over a library it never
-        // managed to use.
-        Assert.Equal("ok", fixture.Single("""
-            cleardrawcache()
-            print("ok")
-            """));
-    }
-
-    [Fact]
-    public void TheDrawingGroupIsTheExecutorsOwn()
-    {
-        // Roblox has no Drawing library, so isexecutorclosure must say yes about these.
+    public void TheDrawingGroupIsTheExecutorsOwn() =>
         Assert.Equal("true true true", fixture.Single("""
             print(isexecutorclosure(Drawing.new), isexecutorclosure(isrenderobj), isexecutorclosure(cleardrawcache))
             """));
+
+    private GuiScene Scene() => fixture.Host.QueryAsync(env => env.CaptureScene()).GetAwaiter().GetResult();
+
+    [Fact]
+    public void VisibleObjectsAreDrawnInZIndexOrder()
+    {
+        fixture.Output("""
+            cleardrawcache()
+            local function make(kind, properties)
+                local object = Drawing.new(kind)
+                for name, value in properties do object[name] = value end
+            end
+            make("Circle", { Visible = true, ZIndex = 3, Radius = 10, NumSides = 4, Position = Vector2.new(50, 50) })
+            make("Square", { Visible = true, ZIndex = 1, Size = Vector2.new(20, 10), Filled = true, Transparency = 0.25 })
+            make("Line", { ZIndex = 2, To = Vector2.new(9, 9) })
+            make("Text", { Visible = true, ZIndex = 4, Text = "hi", Position = Vector2.new(0 / 0, 1e30) })
+            """);
+
+        List<GuiItem> items = [.. Scene().Items.Where(item => item.Name == "Drawing")];
+
+        Assert.Equal(["Square", "Circle", "Text"], items.Select(item => item.ClassName));
+        Assert.Equal((true, 0.75, 0.0), (items[0].Shape!.Filled, items[0].Shape!.Opacity, items[0].Shape!.Thickness));
+        Assert.Equal((4, 40.0, 20.0), (items[1].Shape!.Points.Count, Math.Round(items[1].Box.X, 6), Math.Round(items[1].Box.Width, 6)));
+        Assert.True(double.IsFinite(items[2].Box.X) && double.IsFinite(items[2].Box.Y));
     }
 }

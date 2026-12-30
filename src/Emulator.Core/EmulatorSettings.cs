@@ -128,6 +128,11 @@ public sealed class EmulatorSettings
     public bool AllowLoadstring { get; set; }
 
     /// <summary>
+    /// Whether the window plays the sounds a script starts. A script reads the same either way.
+    /// </summary>
+    public bool PlaySounds { get; set; } = true;
+
+    /// <summary>
     /// Whether the Environment Log records what a script asks of the environment.
     /// </summary>
     /// <remarks>

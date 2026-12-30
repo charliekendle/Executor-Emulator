@@ -89,7 +89,7 @@ public sealed partial class ImageAssets(HttpInterceptor http, Func<string?> key,
     private readonly List<ThumbnailRequest> _waiting = [];
     private readonly SemaphoreSlim _downloads = new(4);
     private readonly Lazy<IReadOnlyList<string>> _contentFolders =
-        new(() => options?.ContentFolders ?? FindContentFolders());
+        new(() => options?.ContentFolders ?? RobloxContent.FindFolders());
 
     private bool _batchScheduled;
     private int _startedThisRun;
@@ -256,7 +256,7 @@ public sealed partial class ImageAssets(HttpInterceptor http, Func<string?> key,
     private static string? After(string uri, string scheme) =>
         uri.StartsWith(scheme, StringComparison.OrdinalIgnoreCase) ? uri[scheme.Length..] : null;
 
-    private static long? AssetIdOf(string uri)
+    internal static long? AssetIdOf(string uri)
     {
         string? digits = After(uri, "rbxassetid://");
 
@@ -294,55 +294,8 @@ public sealed partial class ImageAssets(HttpInterceptor http, Func<string?> key,
 
     private ImageAsset ReadLocal(string path)
     {
-        if (_contentFolders.Value.Count == 0)
-            return Failure("rbxasset:// needs Roblox installed on this PC");
-
-        // A colon would name a drive or an alternate stream of a file.
-        if (path.Contains(':') || path.Contains('\0'))
-            return Failure("not a path inside Roblox's content folder");
-
-        foreach (string folder in _contentFolders.Value)
-        {
-            string root = Path.GetFullPath(folder) + Path.DirectorySeparatorChar;
-            string file = Path.GetFullPath(Path.Combine(root, path.TrimStart('/', '\\')));
-
-            if (!file.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                return Failure("not a path inside Roblox's content folder");
-
-            var info = new FileInfo(file);
-
-            if (!info.Exists)
-                continue;
-
-            if (info.Length > MaxFileBytes)
-                return Failure("the file is too large");
-
-            try
-            {
-                return Check(File.ReadAllBytes(file));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return Failure(ex.Message);
-            }
-        }
-
-        return Failure("no such file in the installed Roblox");
-    }
-
-    /// <summary>The content folders of every installed version, newest first.</summary>
-    private static IReadOnlyList<string> FindContentFolders()
-    {
-        var versions = new DirectoryInfo(Roblox.RobloxInstall.VersionsRoot);
-
-        if (!versions.Exists)
-            return [];
-
-        return [.. versions.EnumerateDirectories()
-            .OrderByDescending(version => version.LastWriteTimeUtc)
-            .SelectMany(version => new[] { "content", "ExtraContent" }
-                .Select(name => Path.Combine(version.FullName, name)))
-            .Where(Directory.Exists)];
+        (byte[]? bytes, string? reason) = RobloxContent.Read(_contentFolders.Value, path, MaxFileBytes);
+        return bytes is null ? Failure(reason!) : Check(bytes);
     }
 
     // ---------------------------------------------------------- by number

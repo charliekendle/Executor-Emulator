@@ -432,6 +432,14 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
     if (target == repl)
         return LH_HOOK_OK;
 
+    targetIdx = lua_absindex(L, targetIdx);
+    replIdx = lua_absindex(L, replIdx);
+
+    // `nupvalues` is never lowered below. It is how Luau knows the closure's size when it
+    // frees it, and how many CAPTURE instructions to step over when it reuses it, so a
+    // smaller count corrupts the allocator and the instruction pointer. A slot the new body
+    // does not use holds nil instead. That also leaves room to put the original back.
+
     if (!target->isC && !repl->isC)
     {
         // Lua over Lua: swap the prototype and the upvalue references.
@@ -446,8 +454,9 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
             luaC_barrier(L, target, &repl->l.uprefs[i]);
         }
 
-        // Shrinking is safe: the allocation stays the size it was.
-        target->nupvalues = repl->nupvalues;
+        for (int i = repl->nupvalues; i < target->nupvalues; i++)
+            setnilvalue(&target->l.uprefs[i]);
+
         target->stacksize = repl->stacksize;
 
         luaC_objbarrier(L, target, repl->l.p);
@@ -459,6 +468,17 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
         if (repl->nupvalues > target->nupvalues)
             return LH_HOOK_TOO_MANY_UPVALUES;
 
+        // A newcclosure finds its function by its own identity, and the target is another
+        // closure, so it needs its own entry.
+        if (repl->c.f == lh_cclosure_forward)
+        {
+            if (!lua_checkstack(L, 4) || !lh_getcclosuretarget(L, replIdx))
+                return LH_HOOK_NOT_FUNCTION;
+
+            lh_cclosure_bind(L, targetIdx, -1);
+            lua_pop(L, 1);
+        }
+
         target->c.f = repl->c.f;
         target->c.cont = repl->c.cont;
         target->c.debugname = repl->c.debugname;
@@ -469,12 +489,25 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
             luaC_barrier(L, target, &repl->c.upvals[i]);
         }
 
-        target->nupvalues = repl->nupvalues;
+        for (int i = repl->nupvalues; i < target->nupvalues; i++)
+            setnilvalue(&target->c.upvals[i]);
+
         return LH_HOOK_OK;
     }
 
     if (target->isC && !repl->isC)
     {
+        // A newcclosure has no upvalue slot and does not need one: its function is in the
+        // side table, so point its entry at the replacement.
+        if (target->c.f == lh_cclosure_forward)
+        {
+            if (!lua_checkstack(L, 4))
+                return LH_HOOK_NO_UPVALUE_SLOT;
+
+            lh_cclosure_bind(L, targetIdx, replIdx);
+            return LH_HOOK_OK;
+        }
+
         // A C closure cannot become a Lua one in place, so keep it a C closure whose
         // body forwards to the Lua replacement held in its first upvalue. Needs a slot.
         if (target->nupvalues < 1)
@@ -484,13 +517,13 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
         target->c.cont = NULL;
 
         StkId replSlot = L->base + (replIdx - 1);
-        if (replIdx < 0)
-            replSlot = L->top + replIdx;
 
         setobj2n(L, &target->c.upvals[0], replSlot);
         luaC_barrier(L, target, replSlot);
 
-        target->nupvalues = 1;
+        for (int i = 1; i < target->nupvalues; i++)
+            setnilvalue(&target->c.upvals[i]);
+
         return LH_HOOK_OK;
     }
 
@@ -882,7 +915,7 @@ LH_API int32_t LH_CALL lh_stack_set(lua_State* L, int32_t level, int32_t slot, i
 
 /// Upvalue count of the Lua closure at `idx`.
 ///
-/// `lh_nupvalues` reports the closure's own count, which a hook can have shrunk; this
+/// `lh_nupvalues` reports the closure's own count, which can exceed the prototype's after a hook; this
 /// is the prototype's, which is what bounds lua_getupvalue.
 LH_API int32_t LH_CALL lh_proto_nups(lua_State* L, int32_t idx)
 {

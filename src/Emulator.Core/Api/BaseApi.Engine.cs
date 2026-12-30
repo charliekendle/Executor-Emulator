@@ -59,6 +59,13 @@ public sealed partial class BaseApi
 
         L.SetGlobalHostFunction("collectgarbage", lua => CollectGarbage(lua, context));
 
+        // Roblox's own, and the only way a script without an executor can see its identity.
+        L.SetGlobalHostFunction("printidentity", lua =>
+        {
+            context.Console.Output($"{lua.OptString(1, "Current identity is")} {ThreadTagger.IdentityOf(lua)}");
+            return 0;
+        });
+
         InstallUtf8Additions(L, context);
     }
 
