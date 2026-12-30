@@ -67,6 +67,7 @@ If you have five minutes, take these seven rules:
 |---|---|
 | Repository | <https://github.com/charliekendle/Executor-Emulator> (public, branch `main`) |
 | Version | 0.3.5. Earlier releases: v0.1.0, v0.2.0, v0.3.0 (`4ca8192`) |
+| Licence | `GPL-3.0-only` since 2026-12-30. v0.1.0 to v0.3.5 were released under MIT and stay so. Third-party code keeps its own licence |
 | Luau | 0.751, built from source and linked statically. It was still Luau's latest release on 2026-12-30 |
 | Roblox build described by the data | 0.751.0.7511587 |
 | Tests | 1,054 passed, 0 failed, in 11 s (Release) |
@@ -936,6 +937,11 @@ Editing files: the tree mixes LF and CRLF between files, never within one. In Py
 ## 17. Decisions not to reverse
 
 These were argued out once. Change one only with new evidence, or because the user asks.
+
+### Licence
+
+- GPL-3.0-only, the user's choice on 2026-12-30: selling is allowed, closing the source is not. New
+  dependencies must be compatible with it (MIT, BSD and Apache-2.0 are).
 
 ### Core
 

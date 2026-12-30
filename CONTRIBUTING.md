@@ -160,8 +160,8 @@ literal — the script-visible copy is the one nobody remembers to update.
 
 ## Licence
 
-By contributing you agree your work is licensed under the [MIT Licence](LICENSE), the same
-as the rest of the project.
+By contributing you agree your work is licensed under the [GNU General Public License,
+version 3](LICENSE) only (`GPL-3.0-only`), the same as the rest of the project.
 
 ## AI-Assisted Contributions
 

@@ -122,10 +122,18 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). Not affiliated with, endorsed by, or connected to Roblox
-Corporation.
+Copyright (C) 2026 charliekendle.
+
+[GNU General Public License, version 3](LICENSE) only (`GPL-3.0-only`). You may use, change,
+share and sell it, but anyone you give a copy to must be able to get the full source under the
+same licence. It comes with no warranty. Versions up to and including 0.3.5 were released under
+MIT, and those copies stay under MIT.
+
+Not affiliated with, endorsed by, or connected to Roblox Corporation.
 
 ### Third-party code
+
+The code below keeps its own licence.
 
 Two dependencies come from outside NuGet, and they arrive by different routes. The
 distinction matters if you are building this on a machine without network access, or
