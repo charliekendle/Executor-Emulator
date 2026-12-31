@@ -18,6 +18,11 @@
 // trampoline. Upvalue 1 carries the integer id of the managed implementation;
 // the managed side returns -1 to mean "I pushed an error object", and the raise
 // then happens here, in a native frame the VM can legally unwind.
+//
+// -2 means "yield this thread with no results", for the same reason: lua_yield has to
+// be the C function's own return value, which a managed frame cannot be. The values a
+// later lua_resume passes become the host function's results, as coroutine.yield's do.
+// The managed side asks only when lua_isyieldable says it may.
 // ---------------------------------------------------------------------------
 
 static lh_HostDispatch g_dispatch = NULL;
@@ -32,6 +37,9 @@ static int lh_trampoline(lua_State* L)
 
     int id = (int)(intptr_t)lua_tolightuserdata(L, lua_upvalueindex(1));
     int r = g_dispatch(L, (int32_t)id);
+
+    if (r == LH_HOST_YIELD)
+        return lua_yield(L, 0);
 
     if (r < 0)
         lua_error(L); // error object was left on the stack by the managed side

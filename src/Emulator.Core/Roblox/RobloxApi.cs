@@ -220,6 +220,18 @@ public sealed partial class RobloxApi : IApiModule
             return 0;
         });
 
+        // engineFunction(fn, name): fn as a C closure named name (Lua.PushEngineFunction).
+        L.SetHostFunction(-1, "engineFunction", lua =>
+        {
+            if (!lua.IsFunction(1))
+                throw new LuauArgumentException(1, "function", lua.TypeName(1));
+            string name = lua.CheckString(2);
+            lua.Top = 1;
+            if (!lua.PushEngineFunction(name))
+                return lua.RaiseError("engineFunction: could not wrap the function");
+            return 1;
+        });
+
         L.SetHostFunction(-1, "materialPhysics", lua =>
         {
             if (MaterialPhysics.For(lua.CheckString(1)) is not { } material)
@@ -1082,8 +1094,19 @@ public sealed partial class RobloxApi : IApiModule
         return 1;
     }
 
+    /// <summary>
+    /// <paramref name="function"/>, refusing first as a real client does when the method is
+    /// called with a dot and so has no instance for self.
+    /// </summary>
+    private HostFunction MemberFunction(string name, HostFunction function) => lua =>
+        _bridge.ToInstance(lua, 1) is null
+            ? lua.RaiseError($"Expected ':' not '.' calling member function {name}")
+            : function(lua);
+
     private void CustomMethod(RobloxInstance instance, string name, HostFunction function)
     {
+        function = MemberFunction(name, function);
+
         if (!_customMethods.TryGetValue(instance, out Dictionary<string, HostFunction>? methods))
         {
             methods = new Dictionary<string, HostFunction>(StringComparer.Ordinal);
@@ -1292,22 +1315,27 @@ public sealed partial class RobloxApi : IApiModule
     private void BuildSharedMethodsTable(Lua L)
     {
         L.CreateTable(0, 24);
+        // Each is wrapped so that a call without an instance for self fails as a real client's
+        // does, which is not an argument error: Luraph's anti-tamper calls WaitForChild and
+        // GetChildren with a dot and compares the text.
+        void Method(string name, HostFunction function) => L.SetHostFunction(-1, name, MemberFunction(name, function));
 
-        L.SetHostFunction(-1, "FindFirstChild", lua =>
+
+        Method("FindFirstChild", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             _bridge.PushInstance(lua, self.FindFirstChild(lua.CheckString(2), lua.OptBoolean(3, false)));
             return 1;
         });
 
-        L.SetHostFunction(-1, "FindFirstChildOfClass", lua =>
+        Method("FindFirstChildOfClass", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             _bridge.PushInstance(lua, self.FindFirstChildOfClass(lua.CheckString(2)));
             return 1;
         });
 
-        L.SetHostFunction(-1, "FindFirstChildWhichIsA", lua =>
+        Method("FindFirstChildWhichIsA", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string className = lua.CheckString(2);
@@ -1320,14 +1348,14 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.SetHostFunction(-1, "FindFirstAncestor", lua =>
+        Method("FindFirstAncestor", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             _bridge.PushInstance(lua, self.FindFirstAncestor(lua.CheckString(2)));
             return 1;
         });
 
-        L.SetHostFunction(-1, "FindFirstAncestorOfClass", lua =>
+        Method("FindFirstAncestorOfClass", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string className = lua.CheckString(2);
@@ -1340,30 +1368,30 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.SetHostFunction(-1, "WaitForChild", lua => WaitForChild(lua));
+        Method("WaitForChild", lua => WaitForChild(lua));
 
-        L.SetHostFunction(-1, "GetChildren", lua =>
+        Method("GetChildren", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             _bridge.PushInstanceList(lua, self.Children);
             return 1;
         });
 
-        L.SetHostFunction(-1, "GetDescendants", lua =>
+        Method("GetDescendants", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             _bridge.PushInstanceList(lua, self.GetDescendants());
             return 1;
         });
 
-        L.SetHostFunction(-1, "IsA", lua =>
+        Method("IsA", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             lua.PushBoolean(self.IsA(lua.CheckString(2)));
             return 1;
         });
 
-        L.SetHostFunction(-1, "IsDescendantOf", lua =>
+        Method("IsDescendantOf", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             RobloxInstance? target = _bridge.ToInstance(lua, 2);
@@ -1383,14 +1411,14 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.SetHostFunction(-1, "GetFullName", lua =>
+        Method("GetFullName", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             lua.PushString(self.GetFullName());
             return 1;
         });
 
-        L.SetHostFunction(-1, "Destroy", lua =>
+        Method("Destroy", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
 
@@ -1406,14 +1434,14 @@ public sealed partial class RobloxApi : IApiModule
             return 0;
         });
 
-        L.SetHostFunction(-1, "Remove", lua =>
+        Method("Remove", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             self.Parent = null;
             return 0;
         });
 
-        L.SetHostFunction(-1, "Clone", lua =>
+        Method("Clone", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
 
@@ -1423,7 +1451,7 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.SetHostFunction(-1, "ClearAllChildren", lua =>
+        Method("ClearAllChildren", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
 
@@ -1433,14 +1461,14 @@ public sealed partial class RobloxApi : IApiModule
             return 0;
         });
 
-        L.SetHostFunction(-1, "GetAttribute", lua =>
+        Method("GetAttribute", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             _bridge.PushValue(lua, self.Attributes.GetValueOrDefault(lua.CheckString(2)));
             return 1;
         });
 
-        L.SetHostFunction(-1, "SetAttribute", lua =>
+        Method("SetAttribute", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string attribute = lua.CheckString(2);
@@ -1454,7 +1482,7 @@ public sealed partial class RobloxApi : IApiModule
             return 0;
         });
 
-        L.SetHostFunction(-1, "GetAttributes", lua =>
+        Method("GetAttributes", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
 
@@ -1468,7 +1496,7 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.SetHostFunction(-1, "GetPropertyChangedSignal", lua =>
+        Method("GetPropertyChangedSignal", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string property = lua.CheckString(2);
@@ -1480,7 +1508,7 @@ public sealed partial class RobloxApi : IApiModule
             return 1;
         });
 
-        L.SetHostFunction(-1, "GetAttributeChangedSignal", lua =>
+        Method("GetAttributeChangedSignal", lua =>
         {
             RobloxInstance self = _bridge.CheckInstance(lua, 1);
             string attribute = lua.CheckString(2);
@@ -1901,7 +1929,7 @@ public sealed partial class RobloxApi : IApiModule
         // unprotected call would let a Luau error unwind straight through it - the same
         // hazard the native trampoline exists to avoid. pcall contains the unwind in
         // native code; the error is then re-raised through the -1 protocol.
-        LuaStatus status = L.PCall(L.Top - 1, -1 /* LUA_MULTRET */);
+        LuaStatus status = L.PCallForwarding(L.Top - 1, -1 /* LUA_MULTRET */);
 
         if (status != LuaStatus.Ok)
             return -1; // the error object is on the stack
@@ -2027,6 +2055,12 @@ public sealed partial class RobloxApi : IApiModule
 
         InvalidateLayout(self, key);
         InvalidateScene(self);
+
+        // A client's Path2D throws its kept curve away on a property write (measured: Thickness), but
+        // not on losing its parent, by Destroy or by `Parent = nil` (measured too).
+        if (self.ClassName == "Path2D" && key != "Parent")
+            ForgetSize(self);
+
         self.RaiseChanged(key);
         SoundWritten(L, self, key);
 
@@ -2094,19 +2128,88 @@ public sealed partial class RobloxApi : IApiModule
 
         L.SetHostFunction(methodsIdx, "Wait", WaitForSignal);
 
-        L.SetField(-2, "__index");
+        _signalMethodsRef = L.Ref(-1);
+        L.Pop();
+
+        // Measured in Studio: each read of a method is a new function (`s.Connect == s.Connect` is
+        // false), and any other key, read or written, raises without a position.
+        L.SetHostFunction(-1, "__index", lua =>
+        {
+            if (lua.TypeOf(2) == LuaType.String && lua.ToStringValue(2) is { } key)
+            {
+                lua.GetRef(_signalMethodsRef);
+                lua.RawGetField(-1, key);
+
+                if (lua.IsFunction(-1) && lua.CloneAnyFunction(-1))
+                    return 1;
+
+                lua.Pop(2);
+            }
+
+            return RaiseBare(lua, $"{SignalKeyText(lua, 2)} is not a valid member of RBXScriptSignal");
+        });
+
+        L.SetHostFunction(-1, "__newindex", lua =>
+            RaiseBare(lua, $"{SignalKeyText(lua, 2)} is not a valid member of RBXScriptSignal"));
+
+        // A new object per read, so equality is the signal's, not the object's.
+        L.SetHostFunction(-1, "__eq", lua =>
+        {
+            int a = _bridge.SignalHandleAt(lua, 1);
+            lua.PushBoolean(a >= 0 && a == _bridge.SignalHandleAt(lua, 2));
+            return 1;
+        });
 
         L.SetHostFunction(-1, "__tostring", lua =>
         {
             RobloxSignal? signal = _bridge.ToSignal(lua, 1);
-            lua.PushString($"Signal {signal?.Name ?? "?"}");
+            lua.PushString($"Signal {(signal is null ? "?" : SignalDisplayName(signal))}");
             return 1;
         });
 
         L.PushString("RBXScriptSignal");
         L.SetField(-2, "__type");
 
+        L.PushString("The metatable is locked");
+        L.SetField(-2, "__metatable");
+
         L.SetUserdataMetatable(RobloxBridge.SignalTag);
+    }
+
+    private int _signalMethodsRef = -1;
+
+    /// <summary>
+    /// What a client's <c>tostring</c> calls a signal: the event's own name, with a property or
+    /// attribute signal named for what it watches (<c>SizeChanged</c>, <c>FooAttributeChanged</c>).
+    /// Measured in Studio.
+    /// </summary>
+    internal static string SignalDisplayName(RobloxSignal signal)
+    {
+        string name = signal.EventName;
+        int colon = name.IndexOf(':');
+        return colon < 0 ? name : name[(colon + 1)..] + name[..colon];
+    }
+
+    /// <summary>A key as a client's "not a valid member" error writes it. Runs no metamethod.</summary>
+    private static string SignalKeyText(Lua L, int idx) => L.TypeOf(idx) switch
+    {
+        LuaType.String => L.ToStringValue(idx) ?? "",
+        LuaType.Number => FormatNumber(L.ToNumber(idx)),
+        LuaType.Boolean => L.ToBoolean(idx) ? "true" : "false",
+        LuaType.Nil => "nil",
+        _ => L.TypeName(idx),
+    };
+
+    private static string FormatNumber(double value) =>
+        value == Math.Floor(value) && Math.Abs(value) < 1e15
+            ? ((long)value).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : value.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Raises with no position in front, as a client's instance and signal errors are.</summary>
+    private static int RaiseBare(Lua L, string message)
+    {
+        L.PushString(message);
+        return -1;
     }
 
     private int Connect(Lua L, bool once)
@@ -2161,6 +2264,33 @@ public sealed partial class RobloxApi : IApiModule
 
         if (ConnectRefusal(L, signal) is { } refusal)
             return L.RaiseError(refusal);
+
+        // Measured in a client: a Wait in a coroutine the script resumed suspends it, as task.wait
+        // does (landmine 42), and Luraph v15.2 reads coroutine.status to check. The thread is
+        // resumed with the event's arguments at the next drain after the event.
+        if (_context.CanYield?.Invoke(L) == true && _context.ResumeParked is { } resume)
+        {
+            L.PushThread();
+            int threadRef = L.Ref(-1);
+            L.Pop();
+            IntPtr thread = L.State;
+            RobloxSignal.Connection? parked = null;
+
+            parked = signal.Connect(new RobloxSignal.Connection(Lua.NoRef, once: true, Lua.NoRef)
+            {
+                Waiter = (lua, first, count) =>
+                {
+                    var values = new int[count];
+                    for (int i = 0; i < count; i++)
+                        values[i] = lua.Ref(first + i);
+
+                    signal.Disconnect(parked!);
+                    resume(threadRef, thread, values, $"{signal.Name}:Wait");
+                },
+            });
+
+            return Lua.YieldReturn;
+        }
 
         int[]? arguments = null;
         bool waiting = true;
@@ -2221,6 +2351,19 @@ public sealed partial class RobloxApi : IApiModule
         CanASoundFire() ||
         HasFrameListeners;
 
+    private static Lua CheckEnumSelf(Lua L)
+    {
+        if (L.TypeOf(1) != LuaType.Table)
+            throw new LuauArgumentException(1, "Enum", L.TypeName(1));
+        return L;
+    }
+
+    private static void CheckConnectionSelf(Lua L)
+    {
+        if (L.TypeOf(1) != LuaType.Userdata || L.UserdataTag(1) != RobloxBridge.ConnectionTag)
+            throw new LuauArgumentException(1, "RBXScriptConnection", L.TypeName(1));
+    }
+
     private unsafe void PushConnection(Lua L, RobloxSignal signal, RobloxSignal.Connection connection, int handle)
     {
         IntPtr block = L.NewUserdata(sizeof(int), RobloxBridge.ConnectionTag);
@@ -2232,8 +2375,12 @@ public sealed partial class RobloxApi : IApiModule
 
         L.CreateTable(0, 3);
 
+        // A real connection's Disconnect checks its self, so `c.Disconnect(nil)` is an
+        // argument error there and was a silent disconnect here. Luraph's anti-tamper calls
+        // exactly that and compares the text.
         L.SetHostFunction(-1, "Disconnect", lua =>
         {
+            CheckConnectionSelf(lua);
             signal.Disconnect(connection);
             connection.Release(lua);
             return 0;
@@ -2241,6 +2388,7 @@ public sealed partial class RobloxApi : IApiModule
 
         L.SetHostFunction(-1, "disconnect", lua =>
         {
+            CheckConnectionSelf(lua);
             signal.Disconnect(connection);
             connection.Release(lua);
             return 0;
@@ -2349,11 +2497,13 @@ public sealed partial class RobloxApi : IApiModule
             // Both answer nil for no match, which is what they are for: the way to ask
             // without raising. The item is found in managed code first because pushing a
             // name the enum lacks would raise - landmine 9.
+            // Self is checked first, as a client does: `Enum.Axis.FromName()` is "missing
+            // argument #1 (Enum expected)" there, not a complaint about the name.
             L.SetHostFunction(enumIdx, "FromName", lua =>
-                PushMatchingEnumItem(lua, enumName, items, lua.CheckString(2), null));
+                PushMatchingEnumItem(lua, enumName, items, CheckEnumSelf(lua).CheckString(2), null));
 
             L.SetHostFunction(enumIdx, "FromValue", lua =>
-                PushMatchingEnumItem(lua, enumName, items, null, lua.CheckNumber(2)));
+                PushMatchingEnumItem(lua, enumName, items, null, CheckEnumSelf(lua).CheckNumber(2)));
 
             // Reading an undefined member of a defined enum is a typo; say so at the
             // point of use rather than yielding nil and failing later.
@@ -2422,7 +2572,22 @@ public sealed partial class RobloxApi : IApiModule
     /// </remarks>
     private void BuildEnumItemMetatable(Lua L)
     {
-        L.CreateTable(0, 2);
+        L.CreateTable(0, 3);
+
+        // EnumItem:IsA(enumName), the one method an item has. It lives behind __index so
+        // that pairs over an item still sees Name, Value and EnumType alone, and in this
+        // shared table so that every item's IsA is the same function, as in a client.
+        L.CreateTable(0, 1);
+        L.SetHostFunction(-1, "IsA", lua =>
+        {
+            if (lua.TypeOf(1) != LuaType.Table)
+                throw new LuauArgumentException(1, "EnumItem", lua.TypeName(1));
+
+            string enumName = lua.CheckString(2);
+            lua.PushBoolean(ReadEnumName(lua, 1) == enumName);
+            return 1;
+        });
+        L.SetField(-2, "__index");
 
         L.SetHostFunction(-1, "__tostring", lua =>
         {
@@ -3014,7 +3179,7 @@ public sealed partial class RobloxApi : IApiModule
     private int TypeOf(Lua L)
     {
         if (L.Top < 1)
-            return L.RaiseError("typeof expects a value");
+            return L.RaiseError("missing argument #1"); // luaL_checkany's own text
 
         // Userdata carries __type in its metatable; so does every prelude value type, as
         // a plain field on the metatable it is constructed with.

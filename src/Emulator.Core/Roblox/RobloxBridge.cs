@@ -32,7 +32,6 @@ public sealed class RobloxBridge
 
     private readonly List<RobloxSignal> _signals = [];
     private readonly Dictionary<RobloxSignal, int> _signalHandles = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<int, int> _signalUserdataRefs = [];
 
     private readonly List<RobloxSignal.Connection> _connections = [];
 
@@ -224,25 +223,26 @@ public sealed class RobloxBridge
     /// <summary>Every instance Luau has been handed, in the order they were first seen.</summary>
     public IReadOnlyList<RobloxInstance> KnownInstances => _instances;
 
+    /// <summary>Pushes a new userdata for the signal, every time.</summary>
+    /// <remarks>
+    /// A client hands out a new RBXScriptSignal object per read: two reads are <c>==</c> and not
+    /// <c>rawequal</c> (measured in Studio), and Luraph v15.2 checks it. This used to cache one
+    /// userdata per signal in the registry, which made them rawequal. The new one holds only the
+    /// signal's handle and is collected like any value, so a read costs no registry slot (landmine
+    /// 10 is about the slot, and the handle is still one per signal, not per read).
+    /// </remarks>
     public unsafe void PushSignal(Lua L, RobloxSignal signal)
     {
         int handle = HandleFor(signal);
-
-        if (_signalUserdataRefs.TryGetValue(handle, out int cached))
-        {
-            if (L.GetRef(cached) == LuaType.Userdata)
-                return;
-
-            L.Pop();
-            _signalUserdataRefs.Remove(handle);
-        }
-
         IntPtr block = L.NewUserdataWithMetatable(sizeof(int), SignalTag);
         *(int*)block = handle;
+    }
 
-        L.PushValue(-1);
-        _signalUserdataRefs[handle] = L.Ref(-1);
-        L.Pop();
+    /// <summary>The handle behind a signal userdata, or -1 for anything else.</summary>
+    internal unsafe int SignalHandleAt(Lua L, int idx)
+    {
+        IntPtr block = L.ToUserdataTagged(idx, SignalTag);
+        return block == IntPtr.Zero ? -1 : *(int*)block;
     }
 
     // -------------------------------------------------------------- read
@@ -273,9 +273,10 @@ public sealed class RobloxBridge
     public LuaValueText.UserdataInfo? DescribeUserdata(Lua L, int idx) => L.UserdataTag(idx) switch
     {
         InstanceTag => ToInstance(L, idx) is { } instance
-            ? new LuaValueText.UserdataInfo(NameInstance(instance), instance.ClassName)
+            ? new LuaValueText.UserdataInfo(NameInstance(instance), instance.ClassName, ScriptPath(instance))
             : new LuaValueText.UserdataInfo("Instance (released)", null),
-        SignalTag => new LuaValueText.UserdataInfo("RBXScriptSignal", "RBXScriptSignal"),
+        SignalTag => new LuaValueText.UserdataInfo(
+            "RBXScriptSignal", "RBXScriptSignal", ToSignal(L, idx) is { } signal ? SignalPath(signal) : null),
         ConnectionTag => new LuaValueText.UserdataInfo("RBXScriptConnection", "RBXScriptConnection"),
         DrawingTag => new LuaValueText.UserdataInfo("Drawing", "Drawing"),
         _ => null,
@@ -298,6 +299,85 @@ public sealed class RobloxBridge
             path = instance.Name;
 
         return instance.Name == instance.ClassName ? path : $"{path} ({instance.ClassName})";
+    }
+
+    /// <summary>
+    /// An instance as a script would write the way to it: <c>game.ReplicatedStorage.Remote</c>,
+    /// <c>workspace.Model["Part 2"]</c>, and plain <c>game</c> for the DataModel.
+    /// </summary>
+    /// <remarks>
+    /// <c>workspace</c> stands for the DataModel's Workspace, as the global does in a
+    /// script. An instance outside the DataModel starts from its root's name, since nothing
+    /// a script could write reaches it. Names come from <c>Instance.Name</c> and nothing
+    /// else, so this runs none of the script's code (landmine 22).
+    /// </remarks>
+    internal static string ScriptPath(RobloxInstance instance)
+    {
+        var chain = new List<RobloxInstance>();
+        for (RobloxInstance? current = instance; current is not null && chain.Count < 64; current = current.Parent)
+            chain.Add(current);
+
+        chain.Reverse();
+
+        var path = new System.Text.StringBuilder();
+        int first = 1;
+
+        if (chain[0].ClassName == "DataModel")
+        {
+            if (chain.Count > 1 && chain[1].ClassName == "Workspace")
+            {
+                path.Append("workspace");
+                first = 2;
+            }
+            else
+            {
+                path.Append("game");
+            }
+        }
+        else
+        {
+            path.Append(chain[0].Name);
+        }
+
+        for (int i = first; i < chain.Count; i++)
+            AppendSegment(path, chain[i].Name);
+
+        return path.ToString();
+    }
+
+    /// <summary>
+    /// A signal as a script would reach it: <c>game.Players.PlayerAdded</c>, or
+    /// <c>x:GetPropertyChangedSignal("Health")</c> for the per-property kind.
+    /// </summary>
+    internal static string SignalPath(RobloxSignal signal)
+    {
+        if (signal.Owner is null)
+            return signal.Name;
+
+        string owner = ScriptPath(signal.Owner);
+        string name = signal.EventName;
+        int colon = name.IndexOf(':');
+
+        if (colon < 0)
+        {
+            var path = new System.Text.StringBuilder(owner);
+            AppendSegment(path, name);
+            return path.ToString();
+        }
+
+        string method = name[..colon] == "AttributeChanged" ? "GetAttributeChangedSignal" : "GetPropertyChangedSignal";
+        return $"{owner}:{method}({EnvValue.Str.Quote(name[(colon + 1)..])})";
+    }
+
+    private static void AppendSegment(System.Text.StringBuilder path, string name)
+    {
+        bool identifier = name.Length > 0 && !char.IsAsciiDigit(name[0])
+            && name.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+
+        if (identifier)
+            path.Append('.').Append(name);
+        else
+            path.Append('[').Append(EnvValue.Str.Quote(name)).Append(']');
     }
 
     /// <summary>Reads an instance argument, raising a Luau argument error if absent.</summary>
@@ -453,7 +533,8 @@ public sealed class RobloxBridge
         int baseTop = L.Top;
 
         StartCallback(
-            L, connection.HandlerRef, connection.ThreadTag, firstArgument, count, $"{signal.Name} handler");
+            L, connection.HandlerRef, connection.ThreadTag, firstArgument, count, $"{signal.Name} handler",
+            SignalPath(signal));
 
         L.Top = baseTop;
     }
@@ -470,8 +551,13 @@ public sealed class RobloxBridge
     /// The thread, left on top of the stack with any results on its own, or null if the
     /// function has been released or raised an error, which is logged.
     /// </returns>
+    /// <param name="traceAs">
+    /// How the environment log names what ran the handler; <paramref name="description"/>
+    /// where not given.
+    /// </param>
     internal Lua? StartCallback(
-        Lua L, int functionRef, IntPtr threadTag, int firstArgument, int count, string description)
+        Lua L, int functionRef, IntPtr threadTag, int firstArgument, int count, string description,
+        string? traceAs = null)
     {
         L.RawCheckStack(2);
 
@@ -498,7 +584,7 @@ public sealed class RobloxBridge
             }
         }
 
-        LuaStatus status = thread.Resume(L, count);
+        LuaStatus status = thread.Resume(L, count, traceAs ?? description);
 
         if (status is LuaStatus.Ok or LuaStatus.Yield)
             return thread;
@@ -884,11 +970,7 @@ public sealed class RobloxBridge
         foreach (int reference in _instanceUserdataRefs.Values)
             L.Unref(reference);
 
-        foreach (int reference in _signalUserdataRefs.Values)
-            L.Unref(reference);
-
         _instanceUserdataRefs.Clear();
-        _signalUserdataRefs.Clear();
     }
 
     internal int RegisterConnection(RobloxSignal.Connection connection)

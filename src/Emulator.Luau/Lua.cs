@@ -331,6 +331,18 @@ public readonly unsafe struct Lua(IntPtr state)
     }
 
     /// <summary>
+    /// Replaces the function on top with a C closure named <paramref name="debugName"/> that
+    /// calls it: how the prelude's engine functions come to be C functions, as a client's are.
+    /// Unlike <see cref="PushNewCClosure"/>, not an executor closure, and its errors are
+    /// positioned at its caller as luaL_error's are.
+    /// </summary>
+    public bool PushEngineFunction(string debugName)
+    {
+        using Utf8Buffer name = new(debugName);
+        return LuauNative.PushEngineFunction(State, name.Pointer) == 1;
+    }
+
+    /// <summary>
     /// Pushes the function wrapped by the C closure at <paramref name="idx"/>.
     /// </summary>
     /// <remarks>
@@ -663,11 +675,29 @@ public readonly unsafe struct Lua(IntPtr state)
     public LuaStatus Resume(Lua from, int nargs) =>
         (LuaStatus)LuauNative.Resume(State, from.State, nargs);
 
+    /// <summary>
+    /// Resumes this thread on the emulator's behalf and reports it to the environment log,
+    /// which is how a line knows which handler or spawned thread it ran in.
+    /// </summary>
+    /// <param name="reason">What is running it (<see cref="IEnvironmentTracer.ThreadResuming"/>).</param>
+    /// <remarks>
+    /// Use this, not the two-argument form, wherever the emulated engine runs a script's
+    /// thread. With no tracer attached it costs the same one check the dispatcher pays.
+    /// </remarks>
+    public LuaStatus Resume(Lua from, int nargs, string reason) =>
+        HostFunctionRegistry.TracedResume(this, from, nargs, reason);
+
     public LuaStatus Status() => (LuaStatus)LuauNative.Status(State);
 
     public LuaCoStatus CoStatus(Lua co) => (LuaCoStatus)LuauNative.CoStatus(State, co.State);
 
     public bool IsYieldable => LuauNative.IsYieldable(State) != 0;
+
+    /// <summary>
+    /// Whether the emulator is resuming this thread right now through
+    /// <see cref="Resume(Lua, int, string)"/>, rather than a script through <c>coroutine.resume</c>.
+    /// </summary>
+    public bool IsResumedByHost => HostFunctionRegistry.IsResumedByHost(this);
 
     /// <summary>
     /// Pushes a new thread, which starts with this thread's <see cref="GetThreadData"/>.
@@ -727,6 +757,47 @@ public readonly unsafe struct Lua(IntPtr state)
     public IntPtr EnclosingLuaClosure(int level) => LuauNative.EnclosingLuaClosure(State, level);
 
     /// <summary>
+    /// Every live string in the VM with a length in [<paramref name="minLength"/>,
+    /// <paramref name="maxLength"/>], as UTF-8 decoded text, for the environment log.
+    /// </summary>
+    /// <remarks>
+    /// A heap walk in native code (<c>lh_visitstrings</c>): it pushes nothing, allocates
+    /// nothing in the VM and runs no Luau code, so it cannot raise and does not disturb the
+    /// stack. A string that is not valid UTF-8 comes back with replacement characters,
+    /// which is what lets the caller tell text from binary.
+    /// </remarks>
+    public unsafe List<string> LiveStrings(int minLength, int maxLength)
+    {
+        var found = new List<string>();
+        GCHandle handle = GCHandle.Alloc(found);
+
+        try
+        {
+            LuauNative.VisitStrings(State, minLength, maxLength, &CollectString, GCHandle.ToIntPtr(handle));
+        }
+        finally
+        {
+            handle.Free();
+        }
+
+        return found;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe void CollectString(IntPtr context, byte* data, int length)
+    {
+        // Nothing may escape into the native walk as an exception.
+        try
+        {
+            var found = (List<string>)GCHandle.FromIntPtr(context).Target!;
+            found.Add(System.Text.Encoding.UTF8.GetString(data, length));
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// <summary>
     /// Everything <c>lua_Debug</c> carries about one function, for <c>debug.getinfo</c>.
     /// </summary>
     /// <remarks>
@@ -777,9 +848,63 @@ public readonly unsafe struct Lua(IntPtr state)
     /// </summary>
     public int RaiseError(string message)
     {
-        PushString(message);
+        PushString(ErrorPosition() + message);
         return -1;
     }
+
+    /// <summary>
+    /// <c>luaL_where(L, 1)</c>: "source:line: " for the Luau frame that called the running
+    /// host function, or empty when that caller is not Luau code.
+    /// </summary>
+    /// <remarks>
+    /// A real client raises its errors through <c>luaL_error</c>, which puts this in front of
+    /// the message, and so does Luau's own library (<c>Script:6: missing argument #1 to
+    /// 'rep'</c>). Every host function here raised the bare message instead, which a script can
+    /// tell: Luraph v15.2 reads the line number out of the errors of a dozen bad calls and
+    /// spins in its detection loop when there is none. Only a new error gets it. An error
+    /// object passed on from a script (<see cref="LuauRaisedException"/>) is raised unchanged,
+    /// as <c>lua_error</c> does. Native and runs no script code, so it cannot raise
+    /// (landmine 13's bar).
+    /// </remarks>
+    public string ErrorPosition()
+    {
+        // A function called on a script's behalf by another host function, as __namecall
+        // calls the method it resolved, has that forwarder between it and the script. A
+        // client has no such frame, so the script's line is one level further up.
+        int level = _forwarded is { Count: > 0 } forwarded && forwarded.Contains((State, StackDepth)) ? 2 : 1;
+        return GetInfo(level, out string source, out _, out int line) && line > 0 ? $"{source}:{line}: " : "";
+    }
+
+    /// <summary>
+    /// <see cref="PCall"/> for a host function that only forwards a script's call to the
+    /// function it resolved, so that an error the callee raises is positioned at the script's
+    /// line (<see cref="ErrorPosition"/>) rather than at the forwarder, which is not Luau.
+    /// </summary>
+    public LuaStatus PCallForwarding(int nargs, int nresults)
+    {
+        (IntPtr, int) callee = (State, StackDepth + 1);
+        bool added = (_forwarded ??= []).Add(callee);
+
+        try
+        {
+            return PCall(nargs, nresults);
+        }
+        finally
+        {
+            if (added)
+                _forwarded.Remove(callee);
+        }
+    }
+
+    [ThreadStatic]
+    private static HashSet<(IntPtr, int)>? _forwarded;
+
+    /// <summary>
+    /// The return value that makes the trampoline yield the calling thread with no results
+    /// (<c>LH_HOST_YIELD</c>). The arguments of the resume that wakes it become the host
+    /// function's results. Only legal when <see cref="IsYieldable"/> is true; check first.
+    /// </summary>
+    public const int YieldReturn = -2;
 
     // --------------------------------------------------------- argument help
 

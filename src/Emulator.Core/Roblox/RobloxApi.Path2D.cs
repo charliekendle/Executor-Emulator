@@ -15,6 +15,14 @@ public sealed partial class RobloxApi
     /// </summary>
     private sealed class PathPoints : List<double[]>, IInstanceState
     {
+        /// <summary>
+        /// The parent's size at the last query that had a valid parent: a client keeps the curve it
+        /// computed then, and answers from it once the parent is gone. Any change to the path throws
+        /// it away (<see cref="ForgetSize"/>), and with no valid parent it then raises. Measured in
+        /// Studio; a clone starts without one, so <see cref="Clone"/> does not copy it.
+        /// </summary>
+        public GuiVector? LastSize { get; set; }
+
         public IInstanceState Clone()
         {
             var copy = new PathPoints();
@@ -23,10 +31,36 @@ public sealed partial class RobloxApi
         }
     }
 
+    private const string InvalidPathParent = "Attempting to use Path2D with invalid parent";
+
+    /// <summary>
+    /// Raises <see cref="InvalidPathParent"/> with no position in front, which is the exception to
+    /// landmine 43: a client's Path2D raises this one bare (measured in Studio), so
+    /// <see cref="Lua.RaiseError"/>, which adds the position, would make it differ.
+    /// </summary>
+    private static int RaiseInvalidParent(Lua L)
+    {
+        L.PushString(InvalidPathParent);
+        return -1;
+    }
+
+    /// <summary>A change to the path, which a client's kept curve does not survive.</summary>
+    private static void ForgetSize(RobloxInstance path)
+    {
+        if (path.State is PathPoints points)
+            points.LastSize = null;
+    }
+
+    private static bool HasValidParent(RobloxInstance path) => path.Parent is { } parent && parent.IsA("GuiBase2d");
+
     /// <summary>The documentation says 100 for GetMaxControlPoints, and 50 beside the methods that add them.</summary>
     private const int MaxControlPoints = 100;
 
-    private const int PathSamples = 64;
+    /// <summary>
+    /// Chords to a segment in the length table. A client's <c>GetLength</c> is this many chords summed in
+    /// float32, which the 14.7 module's value pins: 399 and 401 both miss it. See docs/fidelity.md.
+    /// </summary>
+    private const int PathSamples = 400;
 
     private int _pathMethodsRef = -1;
 
@@ -144,27 +178,36 @@ public sealed partial class RobloxApi
         L.SetHostFunction(-1, "GetLength", lua =>
         {
             RobloxInstance path = CheckPath(lua);
-            List<double[]> segments = SegmentsOf(path);
 
-            lua.PushNumber(segments.Count == 0 ? 0 : LengthsAlong(segments, SizeAround(lua, path))[^1]);
+            if (SizeAround(lua, path) is not { } size)
+                return RaiseInvalidParent(lua);
+
+            List<float[]> segments = SegmentsOf(path, size);
+
+            lua.PushNumber(segments.Count == 0 ? 0 : LengthsAlong(segments)[^1]);
             return 1;
         });
 
         L.SetHostFunction(-1, "GetBoundingRect", lua =>
         {
             RobloxInstance path = CheckPath(lua);
-            GuiVector size = SizeAround(lua, path);
-            double margin = ReadNumber(path, "Thickness") / 2;
-            double left = double.MaxValue, top = double.MaxValue, right = double.MinValue, bottom = double.MinValue;
 
-            foreach (double[] segment in SegmentsOf(path))
+            if (SizeAround(lua, path) is not { } size)
+                return RaiseInvalidParent(lua);
+
+            // Measured in Studio: 0 at no thickness, then half a pixel more than half the thickness.
+            double thickness = ReadNumber(path, "Thickness");
+            float margin = thickness > 0 ? (float)(0.5 + (thickness / 2)) : 0;
+            float left = float.MaxValue, top = float.MaxValue, right = float.MinValue, bottom = float.MinValue;
+
+            foreach (float[] segment in SegmentsOf(path, size))
             {
-                for (int i = 0; i <= PathSamples; i++)
-                {
-                    (double x, double y) = Pixels(Bezier(segment, i / (double)PathSamples), size);
-                    (left, right) = (Math.Min(left, x), Math.Max(right, x));
-                    (top, bottom) = (Math.Min(top, y), Math.Max(bottom, y));
-                }
+                // The true extremes: a client's match the curve's turning points rounded to float32,
+                // which no number of samples reproduces.
+                (float minX, float maxX) = Extent(segment[0], segment[2], segment[4], segment[6]);
+                (float minY, float maxY) = Extent(segment[1], segment[3], segment[5], segment[7]);
+                (left, right) = (Math.Min(left, minX), Math.Max(right, maxX));
+                (top, bottom) = (Math.Min(top, minY), Math.Max(bottom, maxY));
             }
 
             CallConstructor(lua, "Rect", "new", left > right
@@ -203,13 +246,20 @@ public sealed partial class RobloxApi
         if (takesPoint && point is null)
             return -1;
 
+        // Measured in Studio: inserting or replacing a point needs a parent, removing one does not.
+        if (takesPoint && !HasValidParent(path))
+            return RaiseInvalidParent(L);
+
         // A warning and not an error, as documented.
         if (index < 1 || index > points.Count + past)
             _context.Console.Warning($"Path2D:{method}: {NoSuchPoint(path, index)}");
         else if (!change(points, index - 1, point))
             _context.Console.Warning($"Path2D:{method}: a path cannot have more than {MaxControlPoints} control points");
         else
+        {
+            ForgetSize(path);
             PointsChanged(path);
+        }
 
         return 0;
     }
@@ -257,6 +307,12 @@ public sealed partial class RobloxApi
     }
 
     // -------------------------------------------------------------- spline
+    //
+    // All of this is float32 in a client, and a script can see that: the 14.7 module compares twelve
+    // answers with a tolerance of 1e-6, which is below a float32 step at the size of a tangent or a
+    // length. So every operation below is a float operation, in the order that reproduced those
+    // answers bit for bit (docs/fidelity.md, "Path2D in float32"). Reordering one of them, or doing
+    // it in double, changes the low bits and fails the check. Do not "tidy" the arithmetic.
 
     /// <summary>One curve between neighbours, and one more back to the start when it is closed.</summary>
     private static int SegmentCount(RobloxInstance path)
@@ -267,78 +323,162 @@ public sealed partial class RobloxApi
         return ReadBoolean(path, "Closed", false) && points >= 3 ? points : Math.Max(points - 1, 0);
     }
 
-    /// <summary>Each segment's four Bézier points as UDim2s, end to end.</summary>
-    private static List<double[]> SegmentsOf(RobloxInstance path)
+    /// <summary>Each segment's four Bézier points in pixels, as x0 y0 x1 y1 x2 y2 x3 y3.</summary>
+    /// <remarks>
+    /// A segment with one zero tangent is a quadratic on the other tangent's control point, raised to a
+    /// cubic: a client's tangents and positions there match that and nothing else tried. With two zero
+    /// tangents it is a straight line at an even speed, the inner points at the thirds: a client's
+    /// tangent there is the chord itself (measured in Studio).
+    /// </remarks>
+    private static List<float[]> SegmentsOf(RobloxInstance path, GuiVector size)
     {
         PathPoints points = PointsOf(path);
         int count = SegmentCount(path);
-        var segments = new List<double[]>(count);
+        var segments = new List<float[]>(count);
+        float width = (float)size.X, height = (float)size.Y;
+        float twoThirds = 2f / 3f;
 
         for (int i = 0; i < count; i++)
         {
             double[] a = points[i], b = points[(i + 1) % points.Count];
-            var segment = new double[16];
+            (float x0, float y0) = (Pixel(a[0], a[1], width), Pixel(a[2], a[3], height));
+            (float x3, float y3) = (Pixel(b[0], b[1], width), Pixel(b[2], b[3], height));
+            (float rx, float ry) = (Pixel(a[8], a[9], width), Pixel(a[10], a[11], height));
+            (float lx, float ly) = (Pixel(b[4], b[5], width), Pixel(b[6], b[7], height));
+            bool rightZero = IsZero(a, 8), leftZero = IsZero(b, 4);
+            float x1, y1, x2, y2;
 
-            for (int k = 0; k < 4; k++)
+            if (rightZero && leftZero)
             {
-                segment[k] = a[k];
-                segment[4 + k] = a[k] + a[8 + k];
-                segment[8 + k] = b[k] + b[4 + k];
-                segment[12 + k] = b[k];
+                (float dx, float dy) = (x3 - x0, y3 - y0);
+                (x1, y1) = (x0 + (dx / 3f), y0 + (dy / 3f));
+                (x2, y2) = (x0 + (dx * twoThirds), y0 + (dy * twoThirds));
+            }
+            else if (!rightZero && !leftZero)
+            {
+                (x1, y1) = (x0 + rx, y0 + ry);
+                (x2, y2) = (x3 + lx, y3 + ly);
+            }
+            else
+            {
+                (float qx, float qy) = rightZero ? (x3 + lx, y3 + ly) : (x0 + rx, y0 + ry);
+                (x1, y1) = (x0 + ((qx - x0) * twoThirds), y0 + ((qy - y0) * twoThirds));
+                (x2, y2) = (x3 + ((qx - x3) * twoThirds), y3 + ((qy - y3) * twoThirds));
             }
 
-            segments.Add(segment);
+            segments.Add([x0, y0, x1, y1, x2, y2, x3, y3]);
         }
 
         return segments;
     }
 
-    private static double[] Bezier(double[] segment, double t)
+    private static float Pixel(double scale, double offset, float length) => ((float)scale * length) + (float)offset;
+
+    /// <summary>Whether the UDim2 at <paramref name="at"/> in a point is all zero.</summary>
+    private static bool IsZero(double[] point, int at) =>
+        point[at] == 0 && point[at + 1] == 0 && point[at + 2] == 0 && point[at + 3] == 0;
+
+    private static (float X, float Y) Bezier(float[] s, float t)
     {
-        double u = 1 - t;
-        double a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
-        return Combine(segment, a, b, c, d);
+        float m = 1f - t;
+        float mm = m * m, tt = t * t;
+        float a = mm * m, b = 3f * mm * t, c = 3f * m * tt, d = tt * t;
+        return ((s[0] * a) + (s[2] * b) + (s[4] * c) + (s[6] * d), (s[1] * a) + (s[3] * b) + (s[5] * c) + (s[7] * d));
     }
 
-    private static double[] BezierDerivative(double[] segment, double t)
+    /// <summary>The derivative, from the power-basis coefficients, as <c>(A(3t) + 2B)t + C</c>.</summary>
+    private static (float X, float Y) BezierDerivative(float[] s, float t) =>
+        (DerivativeOn(s[0], s[2], s[4], s[6], t), DerivativeOn(s[1], s[3], s[5], s[7], t));
+
+    private static float DerivativeOn(float p0, float p1, float p2, float p3, float t)
     {
-        double u = 1 - t;
-        double a = 3 * u * u, b = 6 * u * t, c = 3 * t * t;
-        return Combine(segment, -a, a - b, b - c, c);
+        float a = -p0 + (3f * p1) - (3f * p2) + p3;
+        float b = (3f * p0) - (6f * p1) + (3f * p2);
+        float c = 3f * (p1 - p0);
+        return (((a * (3f * t)) + (2f * b)) * t) + c;
     }
 
-    private static double[] Combine(double[] segment, double a, double b, double c, double d)
+    /// <summary>The size a path's scales are shares of, or null for no valid parent and no size kept.</summary>
+    private GuiVector? SizeAround(Lua L, RobloxInstance path) => SizeAround(L, path, out _);
+
+    /// <param name="kept">True when the parent is not valid and the size is the one kept from before.</param>
+    private GuiVector? SizeAround(Lua L, RobloxInstance path, out bool kept)
     {
-        var result = new double[4];
+        PathPoints points = PointsOf(path);
+        kept = false;
 
-        for (int k = 0; k < 4; k++)
-            result[k] = (segment[k] * a) + (segment[4 + k] * b) + (segment[8 + k] * c) + (segment[12 + k] * d);
-
-        return result;
-    }
-
-    private static (double X, double Y) Pixels(double[] position, GuiVector size) =>
-        ((position[0] * size.X) + position[1], (position[2] * size.Y) + position[3]);
-
-    /// <summary>The size a path's scales are shares of.</summary>
-    private GuiVector SizeAround(Lua L, RobloxInstance path)
-    {
-        UpdateLayout(L);
-        return path.Parent is { } parent && _guiRects.TryGetValue(parent, out GuiRect? rect) ? rect.Size : default;
-    }
-
-    /// <summary>The distance in pixels to each sample, <see cref="PathSamples"/> to a segment.</summary>
-    private static double[] LengthsAlong(List<double[]> segments, GuiVector size)
-    {
-        var lengths = new double[(segments.Count * PathSamples) + 1];
-
-        for (int i = 1; i < lengths.Length; i++)
+        if (HasValidParent(path) && path.Parent is { } parent)
         {
-            double[] segment = segments[(i - 1) / PathSamples];
-            int step = (i - 1) % PathSamples;
-            (double x0, double y0) = Pixels(Bezier(segment, step / (double)PathSamples), size);
-            (double x1, double y1) = Pixels(Bezier(segment, (step + 1) / (double)PathSamples), size);
-            lengths[i] = lengths[i - 1] + Math.Sqrt(((x1 - x0) * (x1 - x0)) + ((y1 - y0) * (y1 - y0)));
+            UpdateLayout(L);
+            GuiVector size = _guiRects.TryGetValue(parent, out GuiRect? rect) ? rect.Size : default;
+            points.LastSize = size;
+            return size;
+        }
+
+        kept = points.LastSize is not null;
+        return points.LastSize;
+    }
+
+    /// <summary>The least and greatest value of one coordinate along a segment, ends and turning points.</summary>
+    private static (float Min, float Max) Extent(float p0, float p1, float p2, float p3)
+    {
+        double a = -p0 + (3.0 * p1) - (3.0 * p2) + p3, b = (3.0 * p0) - (6.0 * p1) + (3.0 * p2), c = 3.0 * (p1 - p0);
+        double min = Math.Min(p0, p3), max = Math.Max(p0, p3);
+
+        // The roots of 3a t^2 + 2b t + c, in double: only the result is rounded to float, as a client's is.
+        void Consider(double t)
+        {
+            if (t is > 0 and < 1)
+            {
+                double m = 1 - t;
+                double value = (m * m * m * p0) + (3 * m * m * t * p1) + (3 * m * t * t * p2) + (t * t * t * p3);
+                (min, max) = (Math.Min(min, value), Math.Max(max, value));
+            }
+        }
+
+        double qa = 3 * a, qb = 2 * b;
+
+        if (Math.Abs(qa) < 1e-12)
+        {
+            if (Math.Abs(qb) > 1e-12)
+                Consider(-c / qb);
+        }
+        else
+        {
+            double discriminant = (qb * qb) - (4 * qa * c);
+
+            if (discriminant >= 0)
+            {
+                double root = Math.Sqrt(discriminant);
+                Consider((-qb + root) / (2 * qa));
+                Consider((-qb - root) / (2 * qa));
+            }
+        }
+
+        return ((float)min, (float)max);
+    }
+
+    /// <summary>
+    /// The distance in pixels to each sample, <see cref="PathSamples"/> chords to a segment, summed in
+    /// float32 along the whole path rather than segment by segment.
+    /// </summary>
+    private static float[] LengthsAlong(List<float[]> segments)
+    {
+        var lengths = new float[(segments.Count * PathSamples) + 1];
+        float total = 0;
+
+        for (int i = 0; i < segments.Count; i++)
+        {
+            (float px, float py) = Bezier(segments[i], 0f);
+
+            for (int k = 1; k <= PathSamples; k++)
+            {
+                (float x, float y) = Bezier(segments[i], k / (float)PathSamples);
+                float dx = x - px, dy = y - py;
+                total += MathF.Sqrt((dx * dx) + (dy * dy));
+                lengths[(i * PathSamples) + k] = total;
+                (px, py) = (x, y);
+            }
         }
 
         return lengths;
@@ -347,45 +487,64 @@ public sealed partial class RobloxApi
     private int SamplePath(Lua L, bool arcLength, bool tangent)
     {
         RobloxInstance path = CheckPath(L);
-        double t = L.CheckNumber(2);
-        List<double[]> segments = SegmentsOf(path);
+        double share = L.CheckNumber(2);
+
+        if (SizeAround(L, path, out bool kept) is not { } size)
+            return RaiseInvalidParent(L);
+
+        List<float[]> segments = SegmentsOf(path, size);
 
         if (segments.Count == 0)
             return L.RaiseError($"{path.Name} needs at least two control points");
 
-        t = double.IsNaN(t) ? 0 : Math.Clamp(t, 0, 1);
-        GuiVector size = arcLength || tangent ? SizeAround(L, path) : default;
+        float t = double.IsNaN(share) ? 0 : (float)Math.Clamp(share, 0, 1);
+        int index;
+        float along;
 
         if (arcLength)
-            t = AtLength(LengthsAlong(segments, size), t);
+        {
+            (index, along) = AtLength(LengthsAlong(segments), t, segments.Count);
+        }
+        else
+        {
+            float scaled = t * segments.Count;
+            index = Math.Min((int)scaled, segments.Count - 1);
+            along = scaled - index;
+        }
 
-        double along = t * segments.Count;
-        int index = Math.Min((int)along, segments.Count - 1);
-        double[] segment = segments[index];
+        float[] segment = segments[index];
 
         if (tangent)
         {
-            (double x, double y) = Pixels(BezierDerivative(segment, along - index), size);
+            (float x, float y) = BezierDerivative(segment, along);
             CallConstructor(L, "Vector2", "new", [x, y]);
         }
         else
         {
-            CallConstructor(L, "UDim2", "new", Bezier(segment, along - index));
+            // A client answers in scale alone, as a share of the parent's size. Once the parent is gone
+            // it answers in offset instead, which a UDim2 truncates to whole pixels (measured in Studio).
+            (float x, float y) = Bezier(segment, along);
+            float width = (float)size.X, height = (float)size.Y;
+            CallConstructor(L, "UDim2", "new", kept ? [0, x, 0, y] : [x / width, 0, y / height, 0]);
         }
 
         return 1;
     }
 
-    /// <summary>The parameter at a share of the whole length.</summary>
-    private static double AtLength(double[] lengths, double share)
+    /// <summary>The segment and the parameter in it at a share of the whole length.</summary>
+    /// <remarks>
+    /// The chord table, then a straight line between its two samples. That reproduces a client's
+    /// positions, but its tangents at a length are a little further along (docs/fidelity.md): a client
+    /// inverts the length some other way, which is not worked out.
+    /// </remarks>
+    private static (int Index, float Along) AtLength(float[] lengths, float share, int segments)
     {
-        double target = share * lengths[^1];
-        int next = Array.FindIndex(lengths, length => length >= target);
-
-        if (next <= 0)
-            return next == 0 && lengths[^1] == 0 ? share : 0;
-
-        double step = lengths[next] - lengths[next - 1];
-        return (next - 1 + (step > 0 ? (target - lengths[next - 1]) / step : 0)) / (lengths.Length - 1);
+        float target = share * lengths[^1];
+        int sample = Array.FindLastIndex(lengths, length => length <= target);
+        sample = Math.Clamp(sample, 0, lengths.Length - 2);
+        float step = lengths[sample + 1] - lengths[sample];
+        float fraction = step > 0 ? (target - lengths[sample]) / step : 0;
+        int index = Math.Min(sample / PathSamples, segments - 1);
+        return (index, (sample - (index * PathSamples) + fraction) / PathSamples);
     }
 }

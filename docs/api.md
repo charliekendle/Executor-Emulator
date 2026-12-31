@@ -47,6 +47,123 @@ It is **off by default** and turned on with **Record** in the tab's toolbar, bec
 not free - see the cost note below. A switch flipped while a script is running takes
 effect at the next run, since attaching the tracer has to happen on the VM thread.
 
+### Two views and a file
+
+The tab's view box picks how a run is shown. **Lines**, the default, is one action a line,
+in the style of LeakD Env Logger (written here from scratch; see `docs/leakd-plan.md`):
+
+```text
+[0.000] START Script 1,520 bytes, 51 lines
+[0.000] CALL Instance.new("Folder") -> Folder
+[0.000] SET Report.Parent = game.ReplicatedStorage
+[0.002] GET game.ReplicatedStorage.Report.Parent -> game.ReplicatedStorage
+[0.002] CONNECT game.Players.PlayerAdded:Connect(fn) -> RBXScriptConnection
+[0.004] HOOK hookfunction(fn, fn) -> fn
+[0.005] PRINT hello 1
+[0.007] HTTP GET "https://x.test/a.lua" via game:HttpGet -> 200 OK, 30 bytes
+[0.007] ERROR 'NotAService' is not a service: Roblox defines no class by that name in game:GetService
+[0.008] END completed
+```
+
+The kinds are `GET`, `SET`, `CALL`, `HOOK`, `CONNECT`, `DISCONNECT`, `HTTP`, `LOAD`,
+`PRINT`, `WARN`, `ERROR`, `NOTE`, `ENTER`, `RESUME` and `LEAVE` for threads, and `START`
+and `END` around each run. `END` says `completed`, `error: …`, `compile error: …`,
+`timed out` or `stopped`, and comes after the pump, so a handler the run left connected
+is inside it. Each run's times count from its own `START`.
+
+Every handler, render step, bound action, `task.spawn`, `task.defer` and `task.delay` the
+emulator runs gets a number the first time it starts, and its lines carry it:
+
+```text
+[0.002] ENTER #1 task.spawn(7)
+[0.002] #1 PRINT spawned 7
+[0.002] LEAVE #1
+[0.035] ENTER #2 task.delay()
+[0.035] LEAVE #2 error: boom
+[0.036] ENTER #3 Folder.ChildAdded(Folder.Value)
+[0.036] #3 PRINT added Value
+[0.036] LEAVE #3
+```
+
+An `HTTP` line ends with what the HTTP Inspector recorded for the request: `-> 200 OK, 30
+bytes`, `-> 403 Forbidden, 22 bytes`, `(redirected to "…")` when a redirect was followed,
+`-> blocked: …` when the request was refused, `-> failed: …` when it did not complete. A
+request no call was waiting for, such as a `PreloadAsync` fetch, is a line of its own. The
+emulator's own requests are left out, as they are of the Inspector.
+
+A thread that yields ends with `LEAVE #N yielded` and comes back as `RESUME #N`. The
+script's own chunk is thread 0 and carries no mark. A coroutine the script resumes itself
+counts as the thread that resumed it, since Luau runs it without the emulator seeing. A call and what it returned are one line. A call made
+from inside another host function is indented under it, and a call still waiting
+(`task.wait`) is shown without results. An instance is written as the path a script would
+use (`workspace["My Part"]`), and a signal as `game.Players.PlayerAdded`. Time is seconds
+since the first event held. **Luau** is the run written back as a script, described below.
+
+**Save JSONL** writes the same lines as JSON Lines: one object a line with `time`, `kind`,
+`depth`, `scope`, `subject`, `api` (`executor` or `engine`), `receiver`, `member`, `args`, `value`,
+`results`, `error`, `where`, `http` (the Inspector's `id`, `source`, `method`, `url`,
+`finalUrl`, `state`, and `status`, `statusText` and `bytes` when it completed), `run` on
+`START` and `END` (`chunk`, `bytes`, `lines`, and `outcome` on `END`) and the text `line`. Values keep the structure the text
+shortens: `{"type":"Instance","class":"Folder","path":"game.ReplicatedStorage.Report"}`, a
+table's `entries` as key and value pairs. A NaN or an infinity is the string `"nan"`,
+`"inf"` or `"-inf"`, since JSON has no literal for one. It exists so two runs can be
+compared with a diff.
+
+### Decoded strings
+
+At the end of each run, before its `END`, the log lists the strings the run built that its
+source does not hold, which is where an obfuscated script's decoded text shows up:
+
+```text
+[0.004] STRING "https://example.test/key"
+[0.004] STRING "Widget10"
+[0.004] STRING "Widget12" -- 22 left out as pieces of longer ones, 15 like these with other numbers
+[0.004] END completed
+```
+
+They come from a walk of Luau's heap (`lh_visitstrings`), once just before the main chunk
+starts, after it has compiled, and once at the end. A string is listed when it is alive at
+the end, was not alive at the start, is 3 to 4,096 characters, and is text: valid UTF-8 with
+no control characters but whitespace. A string another one starts with is dropped as a piece
+of it (a decoder building a string a character at a time leaves every prefix), strings that
+differ only in their digits are kept three to a shape, and at most 200 are listed, addresses
+first and then longest first. The last line says what was left out.
+
+A string the run's own lines already show as a name or a message is left out too, compared
+without case: an error message the emulator built (it is in an `ERROR` line), a class name it
+handed back (`RBXScriptConnection`), a method alias it interned on first use (`disconnect`),
+any string a call returned (`identifyexecutor`'s name) and any response body up to 16 KB (whole
+in the HTTP Inspector, and matched from the Inspector's record because the log keeps a long
+result cut short), and the text of a number or a boolean a call was given (`print(true)` makes
+`"true"`). The script's own string values are not compared, so a decoded address it then stores
+in a global still appears.
+
+What it cannot see: a string the garbage collector freed before the run ended, a string the
+script's source already held, even if the script decoded it again, and a decoded string the
+script handed to a call that returned it back unchanged. **Decoded strings** in the tab's toolbar turns it off; it costs two
+heap walks per run.
+
+### Folded repeats
+
+**Fold repeats** in the toolbar (on by default) folds what a loop says in the Lines view:
+
+```text
+[0.000] CALL identifyexecutor() -> "…", "…"  ×50
+[0.001] CALL Instance.new("IntValue") -> Value
+[0.001] SET Value.Value = 1
+[0.001] REPEAT ×4: the 2 lines above with other numbers
+```
+
+A line said again and again gets a count, and a block of up to eight lines said again and
+again is shown once with a `REPEAT` line after it. Copies match when they are the same once
+every run of digits counts as one, and the fold then says `with other numbers`, showing the
+first copy. That kind of fold needs three copies; two lines that differ in a number, such as
+`SET x = 1` and `SET x = 2`, stay two lines. A fold never crosses a `START`. JSON Lines never
+folds.
+`END` says how the run ended, not why it went quiet; the plan's outcome summary (kicked,
+an endless loop, waiting on a key box) is a later idea. A `CONNECT`
+line does not yet say which number its handler will run as.
+
 ### Why a script rather than a list of calls
 
 A list answers "what did it do" one line at a time. A loader that wraps half the executor
@@ -168,6 +285,27 @@ knows, the DataModel's children, and everything approximated so far.
 The log says what a script reached for; the snapshot says what was there. A script that
 died on a missing global is read with both.
 
+## Script key
+
+A script that asks for a key reads it from wherever its instructions told the user to put it:
+Luarmor's `script_key = "..."` above the loader, others `getgenv().Key = "..."` or `_G.key`.
+The **Script key** box beside the editor, above the emulated clipboard, keeps the key: type it,
+then **Save** or Enter. **Settings → Script key** holds the names it is set under.
+
+Before every run the key is set under each name in **Set it as**, in every table a loader reads
+one from: the executor's shared globals (which a bare `script_key` and `getgenv().script_key`
+both read), Luau's `_G` and Roblox's `shared`. The names start as `script_key`, `scriptkey`,
+`ScriptKey`, `scriptKey`, `SCRIPT_KEY`, `key`, `Key`, `KEY`, `_key`, `UserKey`, `userKey`,
+`LicenseKey` and `license_key`; add whatever name a script's instructions give. A script that
+sets the name itself keeps its own value, because its line runs after. Removing the key, or a
+name, takes it out of those tables again at the next run. The console says which names were set.
+
+The key is kept encrypted for your Windows account (`script-key.bin`, beside the Open Cloud
+key), never on the settings object the executor APIs can reach, and the environment log writes
+it, and its URL-encoded form, as `<script_key>` in the Lines view, the Luau view's source and
+Save JSONL. The script itself sees it, by design, so anything it does with it is real: the HTTP
+Inspector and the console show a request or a `print` carrying it as sent.
+
 ## Game identity
 
 Scripts frequently gate on `game.PlaceId` — a hub script picks a game-specific module, or
@@ -274,6 +412,7 @@ so `isexecutorclosure` reports false for all of them.
 | `gcinfo` | Full — the heap in KB, rounded, which is a different figure from `collectgarbage("count")` as it is in Roblox |
 | `utf8.nfcnormalize`, `utf8.nfdnormalize` | Full — Unicode's own normalization, checked against Roblox's byte-for-byte vectors |
 | `printidentity` | Full — see [Thread identity](#thread-identity) |
+| `shared` | Full — a plain table, Roblox's one table every script in a client sees |
 | `utf8.graphemes` | Full — an iterator over extended grapheme clusters, yielding each cluster's first and last byte position. `i` and `j` default to 1 and -1, which the page does not say and Luau's other `utf8` functions do |
 
 **Each name of a pair is its own function.** Roblox registers every alias separately, so
@@ -603,6 +742,16 @@ Every global datatype constructor in Roblox's reference is now installed. Some l
   every one of their field tables. A write to a stored field reports Luau's own
   "attempt to modify a readonly table", because the value is frozen; a write to an alias, a
   derived property such as `Unit`, or a name the type does not have is named instead.
+- **`Vector2 // Vector2` and `Vector2 // number` floor each component.** Roblox's page lists `//`
+  for `Vector3` alone; Luraph v15.2 relies on it for `Vector2` too, so a client has it. Inferred from
+  that, not measured in Studio. A value type's missing operator raises naming the type (see
+  [Error messages](#error-messages)).
+- **`EnumItem:IsA(enumName)`** answers whether the item belongs to that enum.
+- **`Random` is a client's PCG32**, the generator Luau's `math.random` uses, so a seed gives the
+  numbers a client gives (checked against seventeen recorded values, clones included). A range
+  wider than 2^32 in `NextInteger` is not covered by that reduction and is drawn from a double.
+- **Every value-type function is a C closure.** `debug.info(Vector2.new, "slna")` answers
+  `[C] -1 new 0 true`, as in a client, and `isexecutorclosure` says false.
 - **`EnumItem.EnumType` is the Enum**, as Roblox documents it, not the enum's name:
   `Enum.KeyCode.E.EnumType == Enum.KeyCode`. `tostring` on an enum gives `Enum.KeyCode`.
 - **`Vector3` is Luau's own `vector`**, as in Roblox: single precision, `type` answers "vector",
@@ -643,7 +792,7 @@ documentation and has not been compared with a running client.
 | `Raycast` `Spherecast` `Blockcast` `Shapecast` `GetPartBoundsInBox` `GetPartBoundsInRadius` `GetPartsInPart` `FindPartOnRay` and its two list forms | On `workspace` and any `WorldModel`, against the exact shape of a part. [Limits](fidelity.md#not-implemented) |
 | `Mass` `GetMass` `CurrentPhysicalProperties` | Volume times the material's density |
 | `FloatCurve` `RotationCurve` `EulerRotationCurve` `Vector3Curve` | Keys, the three interpolation modes, `Length` |
-| `Path2D` | Control points, [segment count](fidelity.md#path2dgetsegmentcount), length, position, tangent and bounds, by parameter or by arc length. Not drawn in the Viewport |
+| `Path2D` | Control points, [segment count](fidelity.md#path2dgetsegmentcount), length, position, tangent and bounds, by parameter or by arc length, in float32 in a client's operation order ([Path2D in float32](fidelity.md#path2d-in-float32)). Positions are in scale, as shares of the parent's size. Not drawn in the Viewport |
 | `Sound` | `Play`, `Pause`, `Resume`, `Stop` and every playback event. See [Sound](#sound) |
 
 A property Roblox marks read-only cannot be assigned, on any class. `SetAttribute` takes the
@@ -845,16 +994,33 @@ to an anonymous request, so the answer would have to be invented.
 `task.wait` `task.spawn` `task.defer` `task.delay` `task.cancel` and the legacy
 `wait` / `spawn` / `delay`.
 
-`task.wait` really sleeps and returns elapsed time; `task.spawn` runs immediately on a new
-Luau thread. `defer` and `delay` are drained after the main chunk returns **and inside each
+`task.wait` returns the elapsed time. On the main chunk and in event handlers it really sleeps;
+in a coroutine the script resumed itself, and in a `task.spawn`, `task.defer` or `task.delay` body,
+it yields as a client's does, so `coroutine.resume` and `task.spawn` return at the first wait,
+`coroutine.status` says `suspended`, and the scheduler wakes the thread when it is due.
+`task.spawn` runs immediately on a new Luau thread. `defer` and `delay` are drained after the main chunk returns **and inside each
 slice of a `task.wait`**, along with queued events, the tween stepper and RunService's
 frame signals: a wait is this emulator's frame boundary, so work queued before one has run
 by the time it returns, as it would in Roblox. See [Frames](#frames).
 
 `spawn`, `defer` and `delay` take a function or a thread and return the thread, which
 `task.cancel` accepts. Everything a script schedules runs under the script's own timeout,
-waits included. One difference: a thread inside `task.wait` is blocked rather than
-suspended, so it counts as running, and `task.cancel` refuses it and says so.
+waits included. One difference: a main chunk or handler inside `task.wait` is blocked rather
+than suspended, so it counts as running, and `task.cancel` refuses it and says so. A yielded
+waiter is suspended and can be cancelled.
+
+`task.delay`'s duration is optional, as in a client: `task.delay()` complains about argument #2.
+
+## Error messages
+
+Errors raised by the emulator's own functions carry the caller's position, as `luaL_error` puts it:
+`Script:3: invalid argument #1 to 'wait' (number expected, got table)`. With no Luau caller
+(`pcall(task.wait, {})`) there is none, as in Luau. An absent argument is Luau's
+`missing argument #1 to 'cancel' (thread expected)`, and `task.spawn`/`defer` say
+`invalid argument #1 to 'spawn' (function or thread expected)` without a "got". An Instance method
+called with a dot says `Expected ':' not '.' calling member function GetChildren`. A value type's
+missing operator names the type (`attempt to perform arithmetic (idiv) on UDim`), not "table".
+These are the texts Luraph's anti-tamper compares against.
 
 ## Tweens
 

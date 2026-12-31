@@ -152,6 +152,13 @@ public sealed class HttpTests : IClassFixture<EmulatorFixture>, IDisposable
                 body = [];
                 break;
 
+            case "/page":
+                // Longer than the environment log keeps a value whole, shorter than the
+                // longest string it lists as decoded.
+                response.StatusCode = 200;
+                body = Encoding.UTF8.GetBytes(PageBody);
+                break;
+
             case "/large":
                 response.StatusCode = 200;
                 body = Encoding.UTF8.GetBytes(new string('x', 200_000));
@@ -498,6 +505,102 @@ public sealed class HttpTests : IClassFixture<EmulatorFixture>, IDisposable
         Assert.Single(output);
         Assert.StartsWith("fetched", output[0]);
         Assert.DoesNotContain(output, line => line.Contains("downloaded script ran"));
+    }
+
+    /// <summary>
+    /// The environment log's HTTP lines say how each request ended, taken from the
+    /// Inspector's own record: the status, the size, a redirect, a block.
+    /// </summary>
+    /// <remarks>
+    /// Against the real server, because a status read from anywhere but a response would
+    /// prove nothing. The request settles on a pool thread while the VM thread waits, so
+    /// this also covers the log being written from off the VM thread.
+    /// </remarks>
+    [Fact]
+    public async Task TheEnvironmentLogSaysHowEachRequestEnded()
+    {
+        _fixture.Settings.BlockedHosts.Add("blocked.invalid");
+        bool followed = _fixture.Settings.FollowRedirects;
+        _fixture.Settings.FollowRedirects = true;
+        Emulator.Core.Logging.EnvironmentLog log = _fixture.Host.Log!;
+        log.Clear();
+        await _fixture.Host.SetEnvironmentLogging(true);
+
+        try
+        {
+            Emulator.Core.ScriptRunCompleted done = await _fixture.Host.ExecuteAsync($$"""
+                game:HttpGet("{{Url("/script.lua")}}")
+                request({ Url = "{{Url("/forbidden")}}", Method = "GET" })
+                game:HttpGet("{{Url("/redirect")}}")
+                pcall(function() game:HttpGet("http://blocked.invalid/x") end)
+                """, "Test");
+            Assert.Equal("Completed", $"{done.Result.Outcome} {done.Result.Error}".TrimEnd());
+        }
+        finally
+        {
+            await _fixture.Host.SetEnvironmentLogging(false);
+            _fixture.Settings.BlockedHosts.Remove("blocked.invalid");
+            _fixture.Settings.FollowRedirects = followed;
+        }
+
+        var events = new List<Emulator.Core.Logging.EnvEvent>();
+        for (var batch = log.Drain(); batch.Count > 0; batch = log.Drain())
+            events.AddRange(batch);
+
+        string[] lines = [.. Emulator.Core.Logging.EnvironmentLines.Build(events)
+            .Where(l => l.Kind == Emulator.Core.Logging.EnvLineKind.Http)
+            .Select(l => l.Text)];
+
+        Assert.Equal(
+        [
+            $"HTTP GET \"{Url("/script.lua")}\" via game:HttpGet -> 200 OK, 30 bytes",
+            $"HTTP GET \"{Url("/forbidden")}\" via request -> 403 Forbidden, 22 bytes",
+            $"HTTP GET \"{Url("/redirect")}\" via game:HttpGet -> 200 OK, 30 bytes (redirected to \"{Url("/script.lua")}\")",
+        ], lines[..3]);
+        Assert.StartsWith("HTTP GET \"http://blocked.invalid/x\" via game:HttpGet -> blocked: ", lines[3]);
+        Assert.Equal(4, lines.Length);
+
+        string json = Emulator.Core.Logging.EnvironmentLines.WriteJsonLines(events);
+        Assert.Contains("\"status\":403", json);
+        Assert.Contains("\"state\":\"Denied\"", json);
+    }
+
+    private static readonly string PageBody =
+        string.Concat(Enumerable.Range(1, 40).Select(i => $"line {i} of a page the script downloaded\n"));
+
+    /// <summary>
+    /// A downloaded body is the emulator's string, not one the script decoded, so it is not
+    /// listed as a STRING line - even though it is too long for the log to keep the call's
+    /// result whole, which is what the user's run showed.
+    /// </summary>
+    [Fact]
+    public async Task ADownloadedBodyIsNotListedAsADecodedString()
+    {
+        Emulator.Core.Logging.EnvironmentLog log = _fixture.Host.Log!;
+        log.Clear();
+        log.RecordDecodedStrings = true;
+        await _fixture.Host.SetEnvironmentLogging(true);
+
+        try
+        {
+            Emulator.Core.ScriptRunCompleted done = await _fixture.Host.ExecuteAsync(
+                $"getgenv().Page = game:HttpGet('{Url("/page")}')", "Test");
+            Assert.Equal("Completed", $"{done.Result.Outcome} {done.Result.Error}".TrimEnd());
+        }
+        finally
+        {
+            await _fixture.Host.SetEnvironmentLogging(false);
+        }
+
+        var events = new List<Emulator.Core.Logging.EnvEvent>();
+        for (var batch = log.Drain(); batch.Count > 0; batch = log.Drain())
+            events.AddRange(batch);
+
+        Assert.Contains(events, e => e.Kind == Emulator.Core.Logging.EnvEventKind.Return
+            && e.Args is [Emulator.Core.Logging.EnvValue.Str { Truncated: > 0 }]);
+        Assert.DoesNotContain(
+            Emulator.Core.Logging.EnvironmentLines.Build(events),
+            l => l.Kind == Emulator.Core.Logging.EnvLineKind.String && l.Text.Contains("line 1 of a page", StringComparison.Ordinal));
     }
 
     public void Dispose()

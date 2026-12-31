@@ -23,7 +23,53 @@ public enum EnvEventKind
 
     /// <summary>The log itself has something to say - a drop, or a tracer failure.</summary>
     Note,
+
+    /// <summary>
+    /// The emulator started or resumed a thread: a handler, a spawned or scheduled
+    /// function. <see cref="EnvEvent.Scope"/> is the number it is known by from here on.
+    /// </summary>
+    Enter,
+
+    /// <summary>That thread handed control back: finished, yielded or raised.</summary>
+    Leave,
+
+    /// <summary>An HTTP request a script made was settled. <see cref="EnvEvent.Http"/> says how.</summary>
+    Http,
+
+    /// <summary>A run began. <see cref="EnvEvent.Run"/> names the chunk and its size.</summary>
+    Start,
+
+    /// <summary>A run ended. <see cref="EnvEvent.Run"/> says how.</summary>
+    End,
+
+    /// <summary>
+    /// A string the run built that its source does not hold: <see cref="EnvEvent.Value"/>.
+    /// Found by a heap walk at the end of the run (<see cref="DecodedStrings"/>).
+    /// </summary>
+    Decoded,
 }
+
+/// <summary>A run, as its START and END lines describe it.</summary>
+/// <param name="Outcome">How it ended, on the END event: Completed, CompileError, RuntimeError, TimedOut or Stopped.</param>
+public sealed record EnvRun(string Chunk, int Bytes, int Lines, string? Outcome = null, string? Error = null);
+
+/// <summary>How a request ended, as the HTTP Inspector recorded it.</summary>
+/// <param name="Id">The Inspector's number for the exchange.</param>
+/// <param name="State">Completed, Failed or Denied.</param>
+/// <param name="FinalUrl">Where a redirect ended, where it differs from the address asked for.</param>
+/// <param name="Error">Why it failed or was blocked.</param>
+public sealed record EnvHttp(
+    int Id,
+    string Source,
+    string Method,
+    string Url,
+    string State,
+    int Status,
+    string StatusText,
+    long Bytes,
+    double Milliseconds,
+    string? FinalUrl,
+    string? Error);
 
 /// <summary>
 /// How a call reached the environment, which decides how the script view writes it back
@@ -60,6 +106,11 @@ public enum EnvCallShape
 /// view put a call inside the function that made it rather than in arrival order; 0 where
 /// there was no Lua frame to attribute it to.
 /// </param>
+/// <param name="Scope">
+/// The thread the event happened on: 0 for a script's own chunk, and from 1 up for each
+/// handler, spawned or scheduled function the emulator ran, numbered as it first starts. A
+/// coroutine the script resumes itself counts as the thread that resumed it.
+/// </param>
 /// <param name="IsExecutorApi">
 /// True when the function is the executor's own rather than a stand-in for the Roblox
 /// engine, the same distinction <c>isexecutorclosure</c> answers from. Null where the
@@ -79,7 +130,10 @@ public sealed record EnvEvent(
     string? Message = null,
     long Owner = 0,
     bool? IsExecutorApi = null,
-    string? Where = null)
+    string? Where = null,
+    int Scope = 0,
+    EnvHttp? Http = null,
+    EnvRun? Run = null)
 {
     public IReadOnlyList<EnvValue> Args => Arguments ?? [];
 
@@ -163,6 +217,12 @@ public sealed class EnvironmentLog : IEnvironmentTracer
     /// </remarks>
     public bool RecordDefinedGlobalReads { get; set; }
 
+    /// <summary>
+    /// Whether the end of a run lists the strings it built (<see cref="EnvEventKind.Decoded"/>).
+    /// Costs two walks of the heap per run, which is why it can be turned off.
+    /// </summary>
+    public bool RecordDecodedStrings { get; set; } = true;
+
     /// <summary>Whether a call's results are recorded as an event of their own.</summary>
     public bool RecordReturns { get; set; } = true;
 
@@ -206,7 +266,8 @@ public sealed class EnvironmentLog : IEnvironmentTracer
             value,
             // Level 1, because level 0 inside a host function is the native trampoline.
             Owner: L.EnclosingLuaClosure(1).ToInt64(),
-            IsExecutorApi: isExecutorApi);
+            IsExecutorApi: isExecutorApi,
+            Scope: ScopeOf(L));
 
         RememberSubject(depth, entry);
         Record(entry);
@@ -229,12 +290,15 @@ public sealed class EnvironmentLog : IEnvironmentTracer
             call?.Receiver,
             call?.Member,
             LuaValueText.CaptureRange(L, L.Top - resultCount + 1, L.Top, UserdataNamer),
-            Owner: call?.Owner ?? 0));
+            Owner: call?.Owner ?? 0,
+            Scope: ScopeOf(L)));
     }
 
+    // HostError is given no thread, so it takes the scope of the call that is failing.
     public void HostError(string name, string message, int depth) =>
         Record(new EnvEvent(
-            NextId(), DateTime.Now, EnvEventKind.Error, name, depth, Message: message));
+            NextId(), DateTime.Now, EnvEventKind.Error, name, depth, Message: message,
+            Scope: RecalledSubject(depth)?.Scope ?? RunningScope));
 
     public void GlobalRead(Lua L, string name, bool defined, string? where)
     {
@@ -250,7 +314,8 @@ public sealed class EnvironmentLog : IEnvironmentTracer
             Value: defined ? Capture(L, -1) : null,
             Message: defined ? null : "not defined here",
             Owner: L.EnclosingLuaClosure(1).ToInt64(),
-            Where: where));
+            Where: where,
+            Scope: ScopeOf(L)));
     }
 
     public void GlobalWrite(Lua L, string name, string? where) =>
@@ -262,7 +327,8 @@ public sealed class EnvironmentLog : IEnvironmentTracer
             0,
             Value: Capture(L, 3),
             Owner: L.EnclosingLuaClosure(1).ToInt64(),
-            Where: where));
+            Where: where,
+            Scope: ScopeOf(L)));
 
     public void Failed(string name, string problem) =>
         Record(new EnvEvent(
@@ -271,7 +337,279 @@ public sealed class EnvironmentLog : IEnvironmentTracer
             EnvEventKind.Note,
             name,
             0,
-            Message: $"[the environment log failed while recording '{name}': {problem}]"));
+            Message: $"[the environment log failed while recording '{name}': {problem}]",
+            Scope: RunningScope));
+
+    private EnvRun? _run;
+
+    /// <summary>The heap's strings as the main chunk began, or null when not looking for decoded ones.</summary>
+    private HashSet<string>? _baseline;
+
+    /// <summary>A run is about to begin. Called on the VM thread, before the chunk compiles.</summary>
+    public void RunStarted(string chunkName, string source)
+    {
+        int lines = source.Length == 0 ? 0 : source.Count(c => c == '\n') + (source.EndsWith('\n') ? 0 : 1);
+        _run = new EnvRun(chunkName, System.Text.Encoding.UTF8.GetByteCount(source), lines);
+
+        lock (_shownGate)
+        {
+            _shown.Clear();
+        }
+
+        Record(new EnvEvent(NextId(), DateTime.Now, EnvEventKind.Start, chunkName, 0, Run: _run));
+    }
+
+    /// <summary>The run begun by <see cref="RunStarted"/> is over, its pump included.</summary>
+    /// <param name="L">Any thread of the VM, for the heap walk. Called on the VM thread, between runs.</param>
+    public void RunEnded(Lua L, ScriptResult result)
+    {
+        if (_baseline is { } baseline)
+        {
+            _baseline = null;
+            RecordDecoded(L, baseline);
+        }
+
+        EnvRun run = (_run ?? new EnvRun("?", 0, 0)) with { Outcome = result.Outcome.ToString(), Error = result.Error };
+        _run = null;
+
+        Record(new EnvEvent(NextId(), DateTime.Now, EnvEventKind.End, run.Chunk, 0, Message: result.Error, Run: run));
+    }
+
+    /// <summary>
+    /// The names and messages this run's lines already show, which the decoded strings
+    /// leave out: an error message the emulator built, a method name it interned in lower
+    /// case on first use, a class name or a string a call handed back, and the text of a
+    /// number or a boolean a call was given.
+    /// </summary>
+    /// <remarks>
+    /// Case-insensitive, because the engine's lazily made aliases (<c>disconnect</c> for
+    /// <c>Disconnect</c>) differ only in case. The script's own string values are deliberately
+    /// not in it: a decoded address the script then stored in a global is in a SET line too,
+    /// and is exactly the string the list is for. A result is only a string the emulator
+    /// handed back whole; a truncated one cannot be matched and is left in. Written from the VM thread and from the HTTP pool thread,
+    /// hence the lock.
+    /// </remarks>
+    private readonly HashSet<string> _shown = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _shownGate = new();
+
+    private void NoteShown(EnvEvent entry)
+    {
+        lock (_shownGate)
+        {
+            _shown.Add(entry.Name);
+            _shown.Add(entry.Name[(entry.Name.LastIndexOf('.') + 1)..]);
+
+            if (entry.Member is { } member)
+                _shown.Add(member);
+
+            if (entry.Message is { } message)
+                _shown.Add(message.StartsWith("error: ", StringComparison.Ordinal) ? message[7..] : message);
+
+            if (entry.Receiver is EnvValue.Object { ClassName: { } receiverClass })
+                _shown.Add(receiverClass);
+
+            foreach (EnvValue value in entry.Args)
+            {
+                switch (value)
+                {
+                    case EnvValue.Object { ClassName: { } className }:
+                        _shown.Add(className);
+                        break;
+
+                    // What a call handed back is the emulator's string, not one the script
+                    // decoded: identifyexecutor's name, a downloaded body (whole in the
+                    // Inspector). An argument the script passed in is not in here.
+                    case EnvValue.Str { Truncated: 0 } result when entry.Kind == EnvEventKind.Return:
+                        _shown.Add(result.Value);
+                        break;
+
+                    // print and tostring turn these into strings the heap then holds.
+                    case EnvValue.Bool or EnvValue.Number:
+                        _shown.Add(value.Line);
+                        break;
+                }
+            }
+        }
+    }
+
+    private void RecordDecoded(Lua L, HashSet<string> baseline)
+    {
+        HashSet<string> shown;
+        lock (_shownGate)
+        {
+            shown = new HashSet<string>(_shown, StringComparer.OrdinalIgnoreCase);
+            _shown.Clear();
+        }
+
+        DecodedStrings.Picked picked = DecodedStrings.Pick(
+            L.LiveStrings(DecodedStrings.MinLength, DecodedStrings.MaxLength)
+                .Where(s => !baseline.Contains(s) && !shown.Contains(s)));
+
+        var left = new List<string>();
+        if (picked.NotListed > 0)
+            left.Add($"{picked.NotListed:N0} more not listed");
+        if (picked.Pieces > 0)
+            left.Add($"{picked.Pieces:N0} left out as pieces of longer ones");
+        if (picked.Alike > 0)
+            left.Add($"{picked.Alike:N0} like these with other numbers");
+
+        for (int i = 0; i < picked.Kept.Count; i++)
+        {
+            bool last = i == picked.Kept.Count - 1;
+            Record(new EnvEvent(
+                NextId(), DateTime.Now, EnvEventKind.Decoded, "decoded", 0,
+                Value: new EnvValue.Str(picked.Kept[i]),
+                Message: last && left.Count > 0 ? string.Join(", ", left) : null));
+        }
+    }
+
+    /// <summary>
+    /// Records how a script's request ended. Called by the environment from the thread
+    /// that finished the request, which is not the VM thread.
+    /// </summary>
+    /// <remarks>
+    /// The VM thread is waiting on that request, so the scope it reads is the one making
+    /// the call. The queue is the only shared state it writes, and that is concurrent.
+    /// </remarks>
+    public void HttpFinished(Http.HttpExchange exchange)
+    {
+        string? finalUrl = exchange.FinalUrl is { } final && final != exchange.Url ? final : null;
+
+        // The body reaches the script as a string, and a body is rarely short enough for the
+        // log to keep a result whole, so NoteShown cannot match it from the return. It is the
+        // emulator's string and whole in the Inspector, so it is not a decoded one. Decoded
+        // the way the heap walk decodes, so the two compare equal.
+        if (_baseline is not null && exchange.ResponseBody.Length <= DecodedStrings.MaxLength * 4)
+        {
+            string body = System.Text.Encoding.UTF8.GetString(exchange.ResponseBody);
+            lock (_shownGate)
+            {
+                _shown.Add(body);
+            }
+        }
+
+        Record(new EnvEvent(
+            NextId(),
+            DateTime.Now,
+            EnvEventKind.Http,
+            exchange.Source.ToString(),
+            0,
+            Scope: RunningScopeFromAnotherThread(),
+            Http: new EnvHttp(
+                exchange.Id,
+                exchange.Source.ToString(),
+                exchange.Method,
+                exchange.Url,
+                exchange.State.ToString(),
+                exchange.StatusCode,
+                exchange.StatusText,
+                exchange.ResponseBytes,
+                Math.Round(exchange.Elapsed.TotalMilliseconds),
+                finalUrl,
+                exchange.Error)));
+    }
+
+    // --------------------------------------------------------------- threads
+
+    /// <summary>The scope of each thread the emulator has started and not yet seen finish.</summary>
+    /// <remarks>
+    /// Keyed by the thread's state pointer, and an entry goes as soon as its thread finishes
+    /// or raises, so a later thread given the same address does not inherit the number. A
+    /// thread that yields and is never resumed keeps its entry; if its address is reused,
+    /// <see cref="ThreadResuming"/> still tells the two apart, because only a yielded
+    /// thread counts as a resume. Touched only on the VM thread.
+    /// </remarks>
+    private readonly Dictionary<IntPtr, int> _scopeOf = [];
+
+    /// <summary>The scopes being run right now, innermost last.</summary>
+    private readonly List<int> _running = [];
+
+    private int _nextScope;
+
+    private int RunningScope => _running.Count > 0 ? _running[^1] : 0;
+
+    /// <summary>
+    /// <see cref="RunningScope"/> read off the VM thread. A script's own request has the VM
+    /// thread waiting, so the list is still; a background fetch (a preload) does not, and
+    /// a read that races a change is worth 0, not an exception on a pool thread.
+    /// </summary>
+    private int RunningScopeFromAnotherThread()
+    {
+        try
+        {
+            int count = _running.Count;
+            return count > 0 ? _running[count - 1] : 0;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// The scope a call belongs to. A thread the emulator did not start - a coroutine the
+    /// script resumed itself - runs inside whichever scope is running.
+    /// </summary>
+    private int ScopeOf(Lua L) => _scopeOf.TryGetValue(L.State, out int scope) ? scope : RunningScope;
+
+    public void ThreadResuming(Lua thread, string reason, int argumentCount, int depth)
+    {
+        if (reason == LuauVm.MainChunkReason)
+        {
+            _scopeOf[thread.State] = 0;
+            _running.Add(0);
+
+            // Taken here rather than at RunStarted because the chunk has compiled by now: its
+            // own literals are already in the heap, so only what the run builds is new.
+            _baseline = RecordDecodedStrings
+                ? new HashSet<string>(thread.LiveStrings(DecodedStrings.MinLength, DecodedStrings.MaxLength), StringComparer.Ordinal)
+                : null;
+            return;
+        }
+
+        bool resumed = thread.Status() == LuaStatus.Yield && _scopeOf.ContainsKey(thread.State);
+        int scope = resumed ? _scopeOf[thread.State] : ++_nextScope;
+
+        _scopeOf[thread.State] = scope;
+        _running.Add(scope);
+
+        Record(new EnvEvent(
+            NextId(),
+            DateTime.Now,
+            EnvEventKind.Enter,
+            reason,
+            depth,
+            Arguments: LuaValueText.CaptureRange(thread, thread.Top - argumentCount + 1, thread.Top, UserdataNamer),
+            Message: resumed ? "resumed" : null,
+            Scope: scope));
+    }
+
+    public void ThreadSuspended(Lua thread, LuaStatus status, int depth)
+    {
+        if (_running.Count > 0)
+            _running.RemoveAt(_running.Count - 1);
+
+        if (!_scopeOf.TryGetValue(thread.State, out int scope))
+            return;
+
+        if (status != LuaStatus.Yield)
+            _scopeOf.Remove(thread.State);
+
+        // The script's own chunk ending is the run ending, which is not this event's to say.
+        if (scope == 0)
+            return;
+
+        string? message = status switch
+        {
+            LuaStatus.Ok => null,
+            LuaStatus.Yield => "yielded",
+            // Captured, never converted: the error object can be any value (landmine 22).
+            _ => "error: " + (Capture(thread, -1) is EnvValue.Str s ? s.Value : Capture(thread, -1).Line),
+        };
+
+        Record(new EnvEvent(
+            NextId(), DateTime.Now, EnvEventKind.Leave, "", depth, Message: message, Scope: scope));
+    }
 
     // ----------------------------------------------------------------- shape
 
@@ -343,6 +681,9 @@ public sealed class EnvironmentLog : IEnvironmentTracer
 
     private void Record(EnvEvent entry)
     {
+        if (_baseline is not null)
+            NoteShown(entry);
+
         if (_pending.Count >= _maxPending)
         {
             // Drop the oldest, as the console does: the tail of a runaway loop says more

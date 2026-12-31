@@ -21,9 +21,16 @@ namespace Emulator.Core.Api;
 ///   The queue is owned by the emulator rather than the VM, so a deferred callback cannot
 ///   run while the main body is mid-statement.
 ///
+/// * Inside a coroutine the script made and resumed itself, <c>task.wait</c> yields, as a
+///   real client's does: <c>coroutine.resume</c> returns at once, <c>coroutine.status</c>
+///   says "suspended", and the thread is queued to be woken with the elapsed time. Luraph
+///   v15.2 checks exactly that and spins in its detection loop when the status is "dead".
+///   A thread the emulator is resuming itself still sleeps (see <see cref="CanYield"/>).
+///
 /// What this does not reproduce: true parallelism, frame-accurate ordering, and a
-/// <c>task.wait</c> that hands control back. The waiting thread is blocked rather than
-/// suspended, so it is still running as far as <c>task.cancel</c> is concerned.
+/// <c>task.wait</c> that hands control back on the main chunk, a handler or a spawned
+/// thread. Those are blocked rather than suspended, so they are still running as far as
+/// <c>task.cancel</c> is concerned.
 /// </remarks>
 public sealed class TaskApi : IApiModule
 {
@@ -31,7 +38,28 @@ public sealed class TaskApi : IApiModule
     /// Held here rather than pushed onto the thread when it is queued, because a suspended
     /// coroutine can be resumed by something else first and would receive them.
     /// </param>
-    private sealed record ScheduledCall(int ThreadRef, IntPtr Thread, double DueAt, int[] ArgumentRefs);
+    /// <param name="Reason">What queued it, for the environment log: <c>task.defer</c>, <c>task.delay</c>.</param>
+    /// <param name="WaitStarted">
+    /// Set for a thread parked in <c>task.wait</c>: when the wait began, so that it wakes with
+    /// the elapsed time, which is only known when it wakes.
+    /// </param>
+    /// <param name="Parked">
+    /// A thread that yielded in a wait of another module's (<c>Signal:Wait</c>) and is being woken
+    /// with its results. Like a <see cref="WaitStarted"/> one, it has nothing to say if it was closed.
+    /// </param>
+    private sealed record ScheduledCall(
+        int ThreadRef, IntPtr Thread, double DueAt, int[] ArgumentRefs, string Reason, double? WaitStarted = null,
+        bool Parked = false);
+
+    /// <summary>
+    /// Threads this library is resuming right now: a <c>task.spawn</c> body, a deferred or
+    /// delayed callback, a waiter being woken. The emulator resumes them, so
+    /// <see cref="Lua.IsResumedByHost"/> says true, but a wait in them must yield: each of
+    /// those callers handles a yield, and in a real client <c>task.spawn</c> returns at the
+    /// body's first wait. Luraph v15.2 spawns a thread that waits and then spins until the
+    /// spawning thread has moved on, which never happened while the wait slept.
+    /// </summary>
+    private readonly HashSet<IntPtr> _owned = [];
 
     private readonly List<ScheduledCall> _queue = [];
     private LuauVm? _vm;
@@ -49,11 +77,19 @@ public sealed class TaskApi : IApiModule
         _vm = context.Vm;
         context.DeferCall = (lua, functionArg, firstExtraArg) =>
         {
-            Schedule(lua, dueAt: 0, functionArg, firstExtraArg);
+            Schedule(lua, dueAt: 0, functionArg, firstExtraArg, "deferred");
             lua.Pop();
         };
 
         context.BlockUntil = (lua, finished) => PassTime(lua, context, double.PositiveInfinity, finished);
+        context.CanYield = CanYield;
+        context.ResumeParked = (threadRef, thread, argumentRefs, reason) =>
+        {
+            lock (_queue)
+            {
+                _queue.Add(new ScheduledCall(threadRef, thread, 0, argumentRefs, reason, Parked: true));
+            }
+        };
 
         // Not while draining: the queue is not re-entered, so nothing in it can run until
         // whoever is asking has returned.
@@ -88,12 +124,42 @@ public sealed class TaskApi : IApiModule
         double requested = L.OptNumber(1, 0);
         double started = Lua.Clock();
 
+        if (CanYield(L))
+        {
+            Waits++;
+
+            L.PushThread();
+            int threadRef = L.Ref(-1);
+            L.Pop(1);
+
+            lock (_queue)
+            {
+                _queue.Add(new ScheduledCall(
+                    threadRef, L.State, started + Math.Max(requested, MinimumWait), [], "task.wait", started));
+            }
+
+            return Lua.YieldReturn;
+        }
+
         if (PassTime(L, context, started + Math.Max(requested, MinimumWait)) is { } interrupted)
             return L.RaiseError(interrupted);
 
         L.PushNumber(Lua.Clock() - started);
         return 1;
     }
+
+    /// <summary>
+    /// Whether a <c>task.wait</c> on <paramref name="L"/> should yield rather than sleep.
+    /// </summary>
+    /// <remarks>
+    /// Only where Luau allows it (no C call in between, so not inside a metamethod or a host
+    /// function's callback) and only on a thread nobody is waiting on to finish: one a script
+    /// resumed itself, or one this library is running (<see cref="_owned"/>). The main chunk
+    /// and an event handler keep sleeping as they always have: the run's outcome is read from
+    /// the first, and the input rules (landmine 19) are built on the second.
+    /// </remarks>
+    private bool CanYield(Lua L) =>
+        L.IsYieldable && (!L.IsResumedByHost || _owned.Contains(L.State));
 
     /// <summary>
     /// Blocks the script while the emulator's clock runs, until <paramref name="until"/>
@@ -163,7 +229,7 @@ public sealed class TaskApi : IApiModule
     /// Resumes <paramref name="L"/>'s first argument immediately, on a new thread if it is
     /// a function.
     /// </summary>
-    private static int Spawn(Lua L, ExecutorContext context)
+    private int Spawn(Lua L, ExecutorContext context)
     {
         CheckCallee(L, 1);
 
@@ -178,7 +244,18 @@ public sealed class TaskApi : IApiModule
         for (int i = 0; i < argumentCount; i++)
             L.XPush(thread, 2 + i);
 
-        LuaStatus status = thread.Resume(L, argumentCount);
+        bool owned = _owned.Add(thread.State);
+        LuaStatus status;
+
+        try
+        {
+            status = thread.Resume(L, argumentCount, "task.spawn");
+        }
+        finally
+        {
+            if (owned)
+                _owned.Remove(thread.State);
+        }
 
         if (status is not (LuaStatus.Ok or LuaStatus.Yield))
         {
@@ -194,24 +271,27 @@ public sealed class TaskApi : IApiModule
     private int Defer(Lua L)
     {
         CheckCallee(L, 1);
-        Schedule(L, dueAt: 0, calleeArg: 1, firstExtraArg: 2);
+        Schedule(L, dueAt: 0, calleeArg: 1, firstExtraArg: 2, "task.defer");
         return 1;
     }
 
     private int Delay(Lua L)
     {
-        // Roblox's signature is delay(duration, callback); task.delay matches it.
-        double seconds = L.CheckNumber(1);
+        // Roblox's signature is delay(duration, callback); task.delay matches it. The duration
+        // is optional there: delay() complains about argument #2, not #1.
+        double seconds = L.OptNumber(1, 0);
 
         CheckCallee(L, 2);
-        Schedule(L, dueAt: Lua.Clock() + seconds, calleeArg: 2, firstExtraArg: 3);
+        Schedule(L, dueAt: Lua.Clock() + seconds, calleeArg: 2, firstExtraArg: 3, "task.delay");
         return 1;
     }
 
+    // luaL_argerror's form, naming no actual type, missing or not: Luraph's anti-tamper
+    // expects "invalid argument #1 to 'spawn' (function or thread expected)" for spawn().
     private static void CheckCallee(Lua L, int arg)
     {
         if (L.TypeOf(arg) is not (LuaType.Function or LuaType.Thread))
-            throw new LuauArgumentException(arg, "function or thread", L.TypeName(arg));
+            throw LuauArgumentException.Plain(arg, "function or thread expected");
     }
 
     /// <summary>
@@ -270,7 +350,7 @@ public sealed class TaskApi : IApiModule
     }
 
     /// <summary>Queues a thread to be resumed at <paramref name="dueAt"/>, and pushes it.</summary>
-    private void Schedule(Lua L, double dueAt, int calleeArg, int firstExtraArg)
+    private void Schedule(Lua L, double dueAt, int calleeArg, int firstExtraArg, string reason)
     {
         int extra = Math.Max(0, L.Top - firstExtraArg + 1);
         var argumentRefs = new int[extra];
@@ -283,7 +363,7 @@ public sealed class TaskApi : IApiModule
 
         lock (_queue)
         {
-            _queue.Add(new ScheduledCall(threadRef, thread.State, dueAt, argumentRefs));
+            _queue.Add(new ScheduledCall(threadRef, thread.State, dueAt, argumentRefs, reason));
         }
     }
 
@@ -364,9 +444,10 @@ public sealed class TaskApi : IApiModule
         }
     }
 
-    private static void RunScheduled(Lua L, ExecutorContext context, ScheduledCall call)
+    private void RunScheduled(Lua L, ExecutorContext context, ScheduledCall call)
     {
         int baseTop = L.Top;
+        bool owned = false;
 
         try
         {
@@ -375,11 +456,20 @@ public sealed class TaskApi : IApiModule
 
             if (L.CoStatus(thread) is var state and not LuaCoStatus.Suspended)
             {
-                context.Console.Error($"scheduled callback failed: cannot resume a {Describe(state)} coroutine");
+                // A parked waiter that was closed, or resumed by the script and finished, has
+                // nothing to wake, and a real client says nothing about it either.
+                if (call.WaitStarted is null && !call.Parked)
+                    context.Console.Error($"scheduled callback failed: cannot resume a {Describe(state)} coroutine");
                 return;
             }
 
-            thread.RawCheckStack(call.ArgumentRefs.Length);
+            int argumentCount = call.WaitStarted is null ? call.ArgumentRefs.Length : 1;
+            thread.RawCheckStack(argumentCount);
+
+            if (call.WaitStarted is { } started)
+                thread.PushNumber(Lua.Clock() - started);
+
+            owned = _owned.Add(thread.State);
 
             foreach (int argumentRef in call.ArgumentRefs)
             {
@@ -387,7 +477,7 @@ public sealed class TaskApi : IApiModule
                 L.XMove(thread, 1);
             }
 
-            LuaStatus status = thread.Resume(L, call.ArgumentRefs.Length);
+            LuaStatus status = thread.Resume(L, argumentCount, call.Reason);
 
             if (status is not (LuaStatus.Ok or LuaStatus.Yield))
             {
@@ -397,6 +487,9 @@ public sealed class TaskApi : IApiModule
         }
         finally
         {
+            if (owned)
+                _owned.Remove(call.Thread);
+
             Release(L, call);
             L.Top = baseTop;
         }

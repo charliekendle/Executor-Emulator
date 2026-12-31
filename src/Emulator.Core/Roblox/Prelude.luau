@@ -369,6 +369,19 @@ function Vector2Meta.__div(a, b)
     return newVector2(a.X / b.X, a.Y / b.Y)
 end
 
+-- Not on Roblox's Vector2 page, which lists `//` for Vector3 alone. Luraph v15.2 floors one
+-- Vector2 by another as a fingerprint, spins in its detection loop when that raises, and goes on
+-- to its next probe when it answers - so the clients it was written against have it. That is
+-- inferred from Luraph, not yet measured in Studio. Component-wise, as Vector3's.
+function Vector2Meta.__idiv(a, b)
+    if type(a) == "number" then
+        return newVector2(a // b.X, a // b.Y)
+    elseif type(b) == "number" then
+        return newVector2(a.X // b, a.Y // b)
+    end
+    return newVector2(a.X // b.X, a.Y // b.Y)
+end
+
 function Vector2Meta:Dot(other) return self.X * other.X + self.Y * other.Y end
 
 function Vector2Meta:Lerp(other, alpha)
@@ -1218,7 +1231,19 @@ Path2DControlPointMeta.__index = Path2DControlPointMeta
 --   * The fields are writable, like every other value type here. Roblox's are not, but
 --     the page does not say so and guessing a restriction is worse than guessing its
 --     absence: a wrongly-frozen field raises on a line that works in Roblox.
-local function newPath2DControlPoint(position, leftTangent, rightTangent)
+--   * An argument that is passed must be a UDim2, nil included: `new(nil)` is an argument
+--     error in a client, which counts arguments as a C function does, and Luraph's
+--     anti-tamper calls exactly that and reads the text.
+local function newPath2DControlPoint(...)
+    local position, leftTangent, rightTangent = ...
+    for index = 1, math.min(select("#", ...), 3) do
+        local value = select(index, ...)
+        if host.typeOf(value) ~= "UDim2" then
+            error(string.format("invalid argument #%d to 'new' (UDim2 expected, got %s)",
+                index, host.typeOf(value)), 2)
+        end
+    end
+
     local zero = newUDim2(0, 0, 0, 0)
 
     return setmetatable({
@@ -1855,9 +1880,15 @@ local TweenInfo = {
 -- Random
 -- ---------------------------------------------------------------------------
 --
--- xoshiro128**, seeded through a bijective mixer. Roblox's page promises that a seed and a
--- Clone reproduce a sequence but does not name the algorithm, so a seed gives a different
--- sequence here than it does in Roblox.
+-- PCG32, as Luau's own math.random is: the multiplier 6364136223846793005, the increment
+-- 105, XSH-RR output, seeded by stepping from zero, adding the seed and stepping again.
+-- NextNumber is Luau's double from two draws (low word first, scaled by 2^-64) and
+-- NextInteger its range reduction, `min + (span * draw) >> 32`. That is Roblox's Random:
+-- Luraph's anti-tamper carries seventeen values a client gives for Random.new(177465824)
+-- and its clones, and this reproduces every one. Roblox's page names no algorithm.
+--
+-- The state is 64 bits, which a double cannot hold, so it is two 32-bit words, and the
+-- multiply is done in 16-bit pieces, every partial product of which is exact.
 
 local RandomMeta = { __type = "Random" }
 RandomMeta.__index = RandomMeta
@@ -1865,39 +1896,50 @@ RandomMeta.__index = RandomMeta
 local TWO32 = 2 ^ 32
 local MAX_SEED = 2 ^ 53 - 1
 
--- a * b mod 2^32, in halves: the whole product does not fit a double.
-local function multiply32(a, b)
-    return (a % 65536 * b + (a // 65536 * b) % 65536 * 65536) % TWO32
-end
-
-local function mix32(value)
-    value %= TWO32
-    value = multiply32(bit32.bxor(value, bit32.rshift(value, 16)), 0x85EBCA6B)
-    value = multiply32(bit32.bxor(value, bit32.rshift(value, 13)), 0xC2B2AE35)
-    return bit32.bxor(value, bit32.rshift(value, 16))
-end
-
+-- One PCG32 step: the output of the current state, then the state advanced.
 local function nextUint32(random)
-    local s1, s2, s3, s4 = random._s1, random._s2, random._s3, random._s4
-    local result = bit32.lrotate(s2 * 5 % TWO32, 7) * 9 % TWO32
+    local hi, lo = random._hi, random._lo
 
-    s3 = bit32.bxor(s3, s1)
-    s4 = bit32.bxor(s4, s2)
-    random._s1 = bit32.bxor(s1, s4)
-    random._s2 = bit32.bxor(s2, s3)
-    random._s3 = bit32.bxor(s3, bit32.lshift(s2, 9))
-    random._s4 = bit32.lrotate(s4, 11)
-    return result
+    local xlo = bit32.bxor(bit32.bor(bit32.rshift(lo, 18), bit32.lshift(hi, 14)), lo)
+    local xhi = bit32.bxor(bit32.rshift(hi, 18), hi)
+    local output = bit32.rrotate(bit32.bor(bit32.rshift(xlo, 27), bit32.lshift(xhi, 5)), bit32.rshift(hi, 27))
+
+    -- state * 0x5851F42D4C957F2D + 105, mod 2^64.
+    local a0, a1, a2, a3 = lo % 65536, lo // 65536, hi % 65536, hi // 65536
+    local r0 = a0 * 0x7F2D + 105
+    local r1 = a0 * 0x4C95 + a1 * 0x7F2D + r0 // 65536
+    local r2 = a0 * 0xF42D + a1 * 0x4C95 + a2 * 0x7F2D + r1 // 65536
+    local r3 = a0 * 0x5851 + a1 * 0xF42D + a2 * 0x4C95 + a3 * 0x7F2D + r2 // 65536
+    random._lo = r0 % 65536 + r1 % 65536 * 65536
+    random._hi = r2 % 65536 + r3 % 65536 * 65536
+
+    return output
 end
 
-local function nextUint53(random)
-    return bit32.rshift(nextUint32(random), 5) * 2 ^ 26 + bit32.rshift(nextUint32(random), 6)
+-- Luau's math.random(): ldexp(double(low | high << 32), -64). The addition rounds as the
+-- conversion of the 64-bit integer does, to the nearest double.
+local function nextFraction(random)
+    local low = nextUint32(random)
+    return (low + nextUint32(random) * TWO32) * 2 ^ -64
+end
+
+local function newRandom(seedLow, seedHigh)
+    local random = { _hi = 0, _lo = 0 }
+    nextUint32(random)
+
+    local lo = random._lo + seedLow
+    random._lo = lo % TWO32
+    random._hi = (random._hi + seedHigh + lo // TWO32) % TWO32
+    nextUint32(random)
+
+    return setmetatable(random, RandomMeta)
 end
 
 local Random = {
     -- The page says a seed is rounded down in one sentence and truncated toward zero in the
     -- next. They differ only for a negative fraction; the second is the parameter's own
-    -- description and is what NextInteger does with its arguments.
+    -- description and is what NextInteger does with its arguments. A negative seed is its
+    -- two's complement, as a C++ int64 converted to the uint64 the generator adds.
     new = function(seed)
         if seed == nil then
             seed = host.entropy()
@@ -1908,20 +1950,18 @@ local Random = {
             end
         end
 
-        local low, high = seed % TWO32, seed // TWO32 % TWO32
-        local s1, s2 = mix32(low + 0x9E3779B9), mix32(high + 0x3C6EF372)
-        return setmetatable({
-            _s1 = s1,
-            _s2 = s2,
-            _s3 = mix32(s2 + low),
-            -- The generator is stuck at zero if all four words are, so one never is.
-            _s4 = bit32.bor(mix32(s1 + high), 1),
-        }, RandomMeta)
+        local magnitude = math.abs(seed)
+        local low, high = magnitude % TWO32, magnitude // TWO32
+        if seed < 0 then
+            low, high = (TWO32 - low) % TWO32, (TWO32 - high - (low == 0 and 0 or 1)) % TWO32
+        end
+
+        return newRandom(low, high)
     end,
 }
 
 function RandomMeta:NextNumber(min, max)
-    local fraction = nextUint53(self) / MAX_SEED
+    local fraction = nextFraction(self)
     if min == nil and max == nil then
         return fraction
     end
@@ -1939,19 +1979,17 @@ function RandomMeta:NextInteger(min, max)
     end
 
     local span = max - min + 1
-    if span > 2 ^ 53 then
-        -- Wider than one draw, so uniform only to a double's precision.
-        return min + math.floor(nextUint53(self) / 2 ^ 53 * span)
+    if span > TWO32 then
+        -- Wider than one 32-bit draw, which Luau's reduction cannot cover: uniform to a
+        -- double's precision instead. Not measured against a client.
+        return min + math.floor(nextFraction(self) * span)
     end
 
-    -- Draws from the incomplete last multiple of span are thrown back: keeping them would
-    -- favour the low end of the range.
-    local limit = 2 ^ 53 - 2 ^ 53 % span
-    local draw
-    repeat
-        draw = nextUint53(self)
-    until draw < limit
-    return min + draw % span
+    -- (span * draw) >> 32, exactly: span * draw can pass 2^53, its two halves cannot.
+    local draw = nextUint32(self)
+    local high = span * (draw // 65536)
+    local low = span * (draw % 65536)
+    return min + (high + low // 65536) // 65536
 end
 
 function RandomMeta:NextUnitVector()
@@ -1985,7 +2023,7 @@ function RandomMeta:Shuffle(tb)
 end
 
 function RandomMeta:Clone()
-    return setmetatable({ _s1 = self._s1, _s2 = self._s2, _s3 = self._s3, _s4 = self._s4 }, RandomMeta)
+    return setmetatable({ _hi = self._hi, _lo = self._lo }, RandomMeta)
 end
 
 -- ---------------------------------------------------------------------------
@@ -3580,6 +3618,95 @@ local DateTime = {
 -- Install
 -- ---------------------------------------------------------------------------
 
+-- An operator a type does not define must fail as it does on a userdata, naming the type.
+-- Luau names a table operand "table" (luaT_objtypenamestr honours __type on userdata alone),
+-- so without these `Vector2 // Vector2` said "on table" where a real client says "on Vector2",
+-- and Luraph v15.2 compares that text and spins in a detection loop when it differs. The
+-- formats are ldebug.cpp's own. Each is installed only where the type has no metamethod of its
+-- own, and level 2 blames the line with the operator, as the VM's own error does. The names
+-- come from host.typeOf, which is what Luau's luaT_objtypename answers for every operand a
+-- script can hand in: the vector metatable carries __type, and a plain table is "table".
+local refuseMissingOperators
+do
+    local typeOf = host.typeOf
+
+    local function arithmetic(op)
+        return function(a, b)
+            local left, right = typeOf(a), typeOf(b)
+            if left == right then
+                error(string.format("attempt to perform arithmetic (%s) on %s", op, left), 2)
+            end
+            error(string.format("attempt to perform arithmetic (%s) on %s and %s", op, left, right), 2)
+        end
+    end
+
+    local function compare(op)
+        return function(a, b)
+            error(string.format("attempt to compare %s %s %s", typeOf(a), op, typeOf(b)), 2)
+        end
+    end
+
+    local refusals = {
+        __add = arithmetic("add"), __sub = arithmetic("sub"), __mul = arithmetic("mul"),
+        __div = arithmetic("div"), __idiv = arithmetic("idiv"), __mod = arithmetic("mod"),
+        __pow = arithmetic("pow"), __unm = arithmetic("unm"),
+        __lt = compare("<"), __le = compare("<="),
+        __concat = function(a, b)
+            error(string.format("attempt to concatenate %s with %s", typeOf(a), typeOf(b)), 2)
+        end,
+        __len = function(a)
+            error(string.format("attempt to get length of a %s value", typeOf(a)), 2)
+        end,
+        __call = function(a)
+            error(string.format("attempt to call a %s value", typeOf(a)), 2)
+        end,
+    }
+
+    function refuseMissingOperators(meta)
+        for event, refusal in refusals do
+            if rawget(meta, event) == nil then
+                rawset(meta, event, refusal)
+            end
+        end
+    end
+end
+
+-- Every function a script can reach becomes a C closure, as a client's engine functions
+-- are, so that debug.info answers "[C]", -1, its own name, 0 and true (Lua.PushEngineFunction).
+-- The Luau body is still what runs; only the closure a script holds changes, so the file's
+-- own locals keep calling the body directly. One wrapper per function object, so two
+-- slots that held the same function still do (CFrame's lowercase methods; an alias made
+-- with aliasOf is already its own object and gets its own wrapper). The shared wrapper is
+-- named after the capitalised key. A frozen table cannot take the wrappers and is left.
+local function wrapEngineFunctions(t)
+    if table.isfrozen(t) then
+        return
+    end
+
+    local names = {}
+    for key, value in t do
+        if type(value) == "function" and type(key) == "string" then
+            local current = names[value]
+            if current == nil or (string.find(key, "^%u") and not string.find(current, "^%u")) then
+                names[value] = key
+            end
+        end
+    end
+
+    local slots = {}
+    for key, value in t do
+        if type(value) == "function" and type(key) == "string" then
+            slots[key] = value
+        end
+    end
+
+    local made = {}
+    for key, value in slots do
+        made[value] = made[value] or host.engineFunction(value, names[value])
+        rawset(t, key, made[value])
+    end
+end
+
 -- Tables here and userdata in Roblox, so `type` says userdata and the metatable is locked.
 for _, meta in {
     Vector2Meta, CFrameMeta, Color3Meta, UDimMeta, UDim2Meta, Path2DControlPointMeta, RayMeta,
@@ -3589,6 +3716,8 @@ for _, meta in {
     DockWidgetPluginGuiInfoMeta, Vector2int16Meta, Region3int16Meta, DateTimeMeta,
 } do
     host.markOpaque(meta)
+    refuseMissingOperators(meta)
+    wrapEngineFunctions(meta)
     meta.__metatable = "The metatable is locked"
 end
 
@@ -3710,6 +3839,20 @@ function Prelude.install(env)
     env.DateTime = DateTime
 
     env.BrickColor = BrickColor
+
+    -- Vector3's metatable is the vector type's, outside the opaque loop above. env is the
+    -- globals, so the tables are named rather than found by walking it.
+    wrapEngineFunctions(Vector3Meta)
+    for _, exported in {
+        Vector3, Vector2, CFrame, Color3, UDim, UDim2, Path2DControlPoint, Ray, Region3, Rect,
+        Vector3int16, Axes, Faces, Font, PhysicalProperties, TweenInfo, NumberRange,
+        NumberSequence, NumberSequenceKeypoint, ColorSequence, ColorSequenceKeypoint, Random,
+        RaycastParams, OverlapParams, CatalogSearchParams, FloatCurveKey, RotationCurveKey,
+        ValueCurveKey, SharedTable, InstanceHandle, SecurityCapabilities, Content, User,
+        PathWaypoint, DockWidgetPluginGuiInfo, Vector2int16, Region3int16, DateTime, BrickColor,
+    } do
+        wrapEngineFunctions(exported)
+    end
 
     return env
 end

@@ -114,13 +114,17 @@ Three things they look for were genuinely missing, and all three are now right:
 
 ### Where they still catch this emulator
 
-- **`debug.info` says the value types are Luau functions, because they are.**
-  `Vector2.new`, `CFrame.new` and the rest are written in `Prelude.luau` — a deliberate
-  design decision, and a fraction of the C it would otherwise take — so
-  `debug.info(Vector2.new, "s")` answers with the prelude's chunk name where a real client
-  answers `[C]`. One module scores the engine constructors that way and refuses. Nothing
-  short of rewriting the prelude through the C API changes it, and reporting `[C]` for them
-  instead would be a deception rather than an emulation, so it has not been done.
+- **The value types' functions are C closures now, and this bullet used to say they could
+  not be.** It said `debug.info(Vector2.new, "s")` answered with the prelude's chunk name, that
+  only rewriting the prelude through the C API would change that, and that answering `[C]`
+  would be a deception. Since 2026-12-31 every function the prelude exports, and every function
+  in a value type's metatable, is a real C closure (`lh_pushenginefunction`) whose body is the
+  prelude's Luau, so `debug.info` answers `[C]`, -1, its name, 0 and true because the closure
+  a script holds is C. It is the same mechanism `newcclosure` uses, except that it is not an
+  executor closure, and its continuation positions errors at the caller as `luaL_error` does.
+  The user asked for it. It is the closest the emulator can get to a client's engine without
+  writing the types in C, and a stack inspected from *inside* one of them still shows the Luau
+  frames beneath the C one.
 - **The value types are frozen Luau tables, so a refused write is worded as Luau words it.**
   They raise on a member they do not have and refuse a write to their fields, which a client
   does; what differs is the text. A write to a stored field reports "attempt to modify a
@@ -190,6 +194,99 @@ completion, ten failed for reasons of their own rather than the emulator's — a
 deobfuscator that lost a variable's scope, renamed every local to the same name, left an
 undefined global behind, or emitted Lua 5.4 bitwise operators that Luau does not have. A
 module that errors is not evidence until the error has been read.
+
+### Luraph v15.2, measured on 2026-12-31
+
+A v15.2 script from a loader, run through a scratch harness with the environment log on. Each step
+below is a detection loop that stopped spinning once the emulator answered as a client does:
+
+1. **`Vector2 // Vector2`.** It raised "attempt to perform arithmetic (idiv) on table", because the
+   prelude's Vector2 is a table and Luau names a table operand "table". A client names its userdata.
+   Making the error say "Vector2" did not get past it; making the division succeed did, so the clients
+   Luraph targets have it, although Roblox's Vector2 page lists `//` for Vector3 alone. Not measured
+   in Studio. Every value type now names itself in a missing operator's error.
+2. **`task.wait` in a coroutine.** It slept, so `coroutine.status` said "dead" where a client says
+   "suspended". It now yields there (landmine 42).
+3. **`task.wait` in a `task.spawn` body.** The same, one level up: the spawned thread waited, then spun
+   until the main thread had moved past `task.spawn`, which it could not while the wait slept.
+4. **Bad calls.** Luraph calls a list of functions wrongly and reads the line number out of each error
+   with `%:([%d]+)…`. No host function's error had a position, and several texts differed. All
+   now match the texts in the 14.7 module's table (`api.md`, "Error messages").
+
+5. **The engine functions after `Instance.new(nil)`.** The check there was that the prelude's
+   constructors are C functions, which they now are (above).
+6. **`Random`.** Roblox's Random is PCG32, exactly as Luau's `math.random` is: same multiplier,
+   increment 105, seeding by step, add, step, `NextNumber` from two draws scaled by 2^-64 and
+   `NextInteger` as `min + (span * draw) >> 32`. The 14.7 module records seventeen values a client
+   gives for `Random.new(177465824)` and its clones, and the emulator reproduces all of them. It had
+   been xoshiro128**, with a comment saying Roblox names no algorithm.
+
+7. **Path2D**, built in float32 on 2026-12-31 (below), with a path's parent rules and the
+   straight-segment rule measured in Studio the same day. v15.2 gets through all of its Path2D blocks.
+
+8. **RBXScriptSignal**, measured in Studio and built on 2026-12-31. A new object per read, which is
+   `==` to the last one and not `rawequal`. `tostring` gives `Signal AncestryChanged`, and a property
+   or attribute signal is named for what it watches (`Signal SizeChanged`, `Signal FooAttributeChanged`).
+   A method is a new function per read (`s.Connect == s.Connect` is false). Any other key, read or
+   written, raises `Name is not a valid member of RBXScriptSignal` with no position, and the
+   metatable is locked. It had been one cached userdata, `Signal Place.AncestryChanged`, nil for an
+   unknown key, and an open metatable.
+9. **`Signal:Wait` in a coroutine.** v15.2 calls `game.AncestryChanged:Wait()` in a coroutine it
+   resumed itself, and reads its status. It now yields where `task.wait` yields (landmine 42) and is
+   resumed with the event's arguments, one frame after the event. A client resumes it in the same
+   frame's deferred step, so the frame lag is a known difference.
+
+Where it stops now: after its EnumItem checks, a `Random` and six `iscclosure` calls, at 2.6 s. No
+host call follows. The run ends at the 60 s limit with `invalid argument #1 to 'create' (size out of
+range)`, which reads like a buffer sized from a key that came out wrong. Two leads, neither measured
+yet: `EnumItem.IsA()` with no self answers `missing argument #1 to 'IsA' (EnumItem expected)`, and the
+log shows a Random as a table `{_lo, _hi}` (the log's view, not yet checked against what a script sees).
+
+`scratch`, the undefined global it reads twice, is not the problem: nil there is right. In the 14.7
+module, `next(debug)`'s order and the two tangents at an arc length still fail.
+
+### Path2D in float32
+
+Worked out from the 14.7 module's twelve client values, which it compares to `1e-6`. That is below a
+float32 step for a length (about 7.6e-6 at 119) or a tangent, so the maths has to be float32 in the
+client's operation order, and `RobloxApi.Path2D.cs` is written that way:
+
+- Control points in pixels: `scale * size + offset`, two float operations. A segment with one zero
+  tangent is a quadratic on the other control point raised to a cubic (`P1 = P0 + (Q - P0) * (2/3)`,
+  `P2 = P3 + (Q - P3) * (2/3)`, with `2/3` a float). With two zero tangents it is a straight line at an
+  even speed, inner points at the thirds: a client's tangent there is `P3 - P0` (measured in Studio,
+  and its length then matches bit for bit).
+- Position: Bernstein weights `m*m*m`, `3*m*m*t`, `3*m*t*t`, `t*t*t` built from `mm = m*m` and
+  `tt = t*t`, summed left to right. Returned in scale alone: pixels divided by the parent's size.
+- Tangent: power-basis coefficients `A = -P0 + 3P1 - 3P2 + P3`, `B = 3P0 - 6P1 + 3P2`,
+  `C = 3(P1 - P0)`, evaluated as `(A * (3t) + 2B) * t + C`. All eight components match bit for bit;
+  `(3A * t + 2B) * t + C`, the order tried first, misses one by 2.7e-5.
+- Length: 400 chords to a segment, `sqrt(dx*dx + dy*dy)`, summed in float32 along the whole path,
+  not segment by segment. 399 and 401 chords miss the client's value; 400 matches it bit for bit.
+- Position at a length: the same table, then a straight line between its two samples. Both of the
+  module's positions pass.
+- Bounding rect: the curve's true extremes, from the roots of the derivative, rounded to float32.
+  No number of samples gives a client's values. Widened by `0.5 + Thickness / 2` when Thickness is
+  above 0 and by nothing at 0 (measured at nine thicknesses). It used to be `Thickness / 2`.
+
+**Not reproduced: the two tangents at a length.** Fitted to a client's answers, the parameter is
+0.6597020 where this table gives 0.6597033 in the first segment, and 0.4888408 where it gives
+0.4888544 in the second. The first segment's client parameter is the exact arc length at
+`share * GetLength()`, as if a client inverted the exact length, not the chords. The second segment
+is off by the same 1.35e-5 under every inversion tried: chord or lerp, Newton steps, Gauss-Legendre
+and Simpson partial lengths, resampled length-to-t tables. A client's arc-length inversion is
+something else, not yet worked out. Positions at a length still pass, because a scale tolerance of
+1e-6 is 1.3e-4 pixels.
+
+**A path without a GuiBase2d for a parent** (measured in Studio): with no parent, a Folder for one,
+or the path itself destroyed, every curve method raises `Attempting to use Path2D with invalid
+parent`. The text is bare, with no position in front, unlike landmine 43's errors. The exception is a
+path that was asked something while it had a valid parent. It keeps that curve, a later resize of the
+parent notwithstanding, and goes on answering from it after `Destroy` or `Parent = nil`. Positions
+then come back as pixels in the offset, which a UDim2 truncates toward zero, with scale 0. The kept
+curve is thrown away by `SetControlPoints`, `RemoveControlPoint` and any property write (Thickness was
+measured). `InsertControlPoint` and `UpdateControlPoint` raise without a valid parent and change
+nothing. `GetControlPoints` never raises, and a clone keeps no curve.
 
 ## The JSON encoder is a fingerprint
 

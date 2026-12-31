@@ -20,6 +20,51 @@ public sealed class SchedulerTests(EmulatorFixture fixture) : IClassFixture<Emul
         Assert.True(beats >= 8, $"only {beats} heartbeats");
     }
 
+    /// <summary>
+    /// A wait yields where a client's does - in a coroutine the script resumed, and in a
+    /// spawned body - and is woken later with the time that passed. It slept in all of them
+    /// before, so `coroutine.status` said "dead" and `task.spawn` did not return until the
+    /// body finished, both of which Luraph v15.2 checks.
+    /// </summary>
+    [Fact]
+    public void AWaitInsideACoroutineOrASpawnedBodyYields()
+    {
+        Assert.Equal(
+            ["resume true", "status suspended", "wrap returned", "spawned,main", "woke true",
+             "spawned,main,spawned after wait", "status dead", "parked suspended"],
+            fixture.Output("""
+                local co = coroutine.create(function() local dt = task.wait(0.05); print("woke", dt > 0) end)
+                print("resume", coroutine.resume(co))
+                print("status", coroutine.status(co))
+                coroutine.wrap(function() task.wait(0.02) end)()
+                print("wrap returned")
+
+                local order = {}
+                task.spawn(function()
+                    table.insert(order, "spawned")
+                    task.wait()
+                    table.insert(order, "spawned after wait")
+                end)
+                table.insert(order, "main")
+                print(table.concat(order, ","))
+
+                local parked = coroutine.create(function() task.wait(0.02) print("cancelled, never runs") end)
+                coroutine.resume(parked)
+                local closed = coroutine.create(function() task.wait(0.02) print("closed, never runs") end)
+                coroutine.resume(closed)
+                coroutine.close(closed)
+                local status = coroutine.status(parked)
+                task.cancel(parked)
+
+                task.wait(0.15)
+                print(table.concat(order, ","))
+                print("status", coroutine.status(co))
+                print("parked", status)
+                """));
+
+        Assert.DoesNotContain(fixture.Diagnostics, entry => entry.Text.Contains("cannot resume"));
+    }
+
     [Fact]
     public void DeferAndDelayReturnAThread()
     {

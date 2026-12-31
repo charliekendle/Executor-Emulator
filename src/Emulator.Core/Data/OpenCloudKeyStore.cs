@@ -24,9 +24,21 @@ public sealed class OpenCloudKeyStore
     private readonly string _path;
 
     public OpenCloudKeyStore(string storePath)
+        : this(storePath, FileName)
     {
-        _path = Path.Combine(storePath, FileName);
     }
+
+    /// <param name="fileName">
+    /// The file to keep it in, for another secret of the user's kept the same way: the
+    /// script key is <c>script-key.bin</c>.
+    /// </param>
+    public OpenCloudKeyStore(string storePath, string fileName)
+    {
+        _path = Path.Combine(storePath, fileName);
+    }
+
+    /// <summary>The file the script key is kept in, beside the Open Cloud key.</summary>
+    public const string ScriptKeyFileName = "script-key.bin";
 
     public bool HasKey => File.Exists(_path);
 

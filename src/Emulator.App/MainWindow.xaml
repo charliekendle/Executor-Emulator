@@ -372,11 +372,23 @@
                             <DockPanel>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                     <Button Style="{StaticResource ToolButton}" MinWidth="54" Padding="8,2"
+                                            Margin="0,0,6,0" Click="OnSaveEnvLogJson"
+                                            ToolTip="Save the log as JSON Lines, one action an object, for diffing two runs">Save JSONL</Button>
+                                    <Button Style="{StaticResource ToolButton}" MinWidth="54" Padding="8,2"
                                             Margin="0,0,6,0" Click="OnCopyEnvLog"
-                                            ToolTip="Copy the reconstructed script">Copy</Button>
+                                            ToolTip="Copy what the view shows">Copy</Button>
                                     <Button Style="{StaticResource ToolButton}" MinWidth="54" Padding="8,2"
                                             Click="OnClearEnvLog">Clear</Button>
                                 </StackPanel>
+
+                                <ComboBox x:Name="EnvLogViewBox" Width="80" Margin="0,0,14,0"
+                                          VerticalAlignment="Center"
+                                          AutomationProperties.Name="Environment log view"
+                                          SelectionChanged="OnEnvLogViewChanged"
+                                          ToolTip="Lines: one action a line. Luau: the run written back out as a script.">
+                                    <ComboBoxItem Content="Lines" />
+                                    <ComboBoxItem Content="Luau" />
+                                </ComboBox>
 
                                 <CheckBox x:Name="EnvLogRecordBox" Content="Record"
                                           VerticalAlignment="Center" Margin="0,0,14,0"
@@ -393,12 +405,22 @@
                                           Checked="OnEnvLogOptionChanged" Unchecked="OnEnvLogOptionChanged"
                                           ToolTip="Also record reads of globals this emulator does define. A loop over table or pairs produces one per iteration." />
 
+                                <CheckBox x:Name="EnvLogFoldBox" Content="Fold repeats"
+                                          VerticalAlignment="Center" Margin="0,0,14,0"
+                                          Checked="OnEnvLogFoldChanged" Unchecked="OnEnvLogFoldChanged"
+                                          ToolTip="In the Lines view, show a line or a block of up to eight lines that repeats as one, with a count. Save JSONL keeps every event either way." />
+
+                                <CheckBox x:Name="EnvLogDecodedBox" Content="Decoded strings"
+                                          VerticalAlignment="Center" Margin="0,0,14,0"
+                                          Checked="OnEnvLogOptionChanged" Unchecked="OnEnvLogOptionChanged"
+                                          ToolTip="At the end of each run, list the strings it built that its source does not hold, which is where an obfuscated script's decoded text shows up" />
+
                                 <TextBlock x:Name="EnvLogStatus" DockPanel.Dock="Right" VerticalAlignment="Center"
                                            Margin="14,0" Foreground="{StaticResource Muted}" FontSize="11" />
 
-                                <TextBlock VerticalAlignment="Center" FontSize="11"
-                                           Foreground="{StaticResource Muted}"
-                                           Text="What the script asked of the environment, written back out as Luau." />
+                                <TextBlock x:Name="EnvLogCaption" VerticalAlignment="Center" FontSize="11"
+                                           Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"
+                                           Text="Every action the script took, one a line." />
                             </DockPanel>
                         </Border>
 
@@ -595,6 +617,33 @@
                                                TextWrapping="Wrap" Foreground="{StaticResource Muted}" />
                                     <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
                                                Text="Encrypted for your Windows account and kept outside the project folder. Scripts cannot read it, and it is only ever sent to apis.roblox.com." />
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="SCRIPT KEY" Style="{StaticResource SectionHeader}" Margin="0,8,0,6" />
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <TextBlock TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="For a script that asks for a key. Before every run the key you save beside the editor is set under each name below, as a global (script_key = ...), in getgenv(), in _G and in shared, which is everywhere loaders read one. A script that sets the name itself keeps its own value." />
+
+                                    <Grid Margin="0,10,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="200" />
+                                            <ColumnDefinition Width="260" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Set it as"
+                                                   VerticalAlignment="Center" Margin="0,3" />
+                                        <TextBox Grid.Column="1" Grid.ColumnSpan="3" x:Name="ScriptKeyNamesBox"
+                                                 AutomationProperties.Name="Names the script key is set as"
+                                                 FontFamily="{StaticResource MonoFont}" TextWrapping="Wrap"
+                                                 LostFocus="OnScriptKeyNamesChanged" Margin="0,3"
+                                                 ToolTip="Separate the names with commas or spaces. Add whatever name a script's instructions give." />
+                                    </Grid>
+
+                                    <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                               Text="The key itself is typed in beside the editor, above the emulated clipboard. Encrypted for your Windows account. The environment log writes it as &lt;script_key&gt;. The script does see it, and anything it sends goes where the script sends it: the HTTP Inspector and the console show it as sent." />
                                 </StackPanel>
                             </Border>
 
@@ -806,6 +855,25 @@
                          exactly the behaviour worth seeing rather than suffering. Promoting
                          it to the system clipboard is a button the user presses. -->
                     <DockPanel Grid.Row="3">
+                        <!-- The script key, for a script that asks for one. Here beside the
+                             editor because it is part of getting a run going; the names it is
+                             set under are in Settings. -->
+                        <TextBlock DockPanel.Dock="Top" Text="SCRIPT KEY" Style="{StaticResource SectionHeader}" />
+                        <DockPanel DockPanel.Dock="Top" Margin="8,0,8,4">
+                            <Button x:Name="RemoveScriptKeyButton" DockPanel.Dock="Right"
+                                    Style="{StaticResource DangerButton}" MinWidth="56" Padding="8,1" Margin="4,0,0,0"
+                                    Click="OnRemoveScriptKey" ToolTip="Forget the saved key">Remove</Button>
+                            <Button x:Name="SaveScriptKeyButton" DockPanel.Dock="Right"
+                                    Style="{StaticResource ToolButton}" MinWidth="48" Padding="8,1" Margin="4,0,0,0"
+                                    Click="OnSaveScriptKey" ToolTip="Save the key, encrypted for your Windows account">Save</Button>
+                            <PasswordBox x:Name="ScriptKeyBox" AutomationProperties.Name="Script key"
+                                         PasswordChanged="OnScriptKeyTyped" KeyDown="OnScriptKeyKeyDown"
+                                         ToolTip="Set before every run as script_key, getgenv().Key, _G.key, shared.key and the other names in Settings" />
+                        </DockPanel>
+                        <TextBlock x:Name="ScriptKeyStatus" DockPanel.Dock="Top" Margin="8,0,8,8"
+                                   TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}"
+                                   Text="For a script that asks for a key. None saved." />
+
                         <DockPanel DockPanel.Dock="Top">
                             <Button x:Name="CopyClipboardButton" DockPanel.Dock="Right"
                                     Style="{StaticResource ToolButton}" MinWidth="48" Padding="8,1"

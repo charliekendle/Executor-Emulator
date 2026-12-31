@@ -35,6 +35,12 @@
   so the file is useless to another account or on another PC. It does not protect against a
   program running as you. No script API can reach it, it is sent only to `apis.roblox.com`
   and never across a redirect to another host, and it is not on the recorded exchange.
+- **Your script key**, if you save one, is encrypted the same way, in `script-key.bin`. Unlike
+  the Open Cloud key it is *meant* for scripts: it is set as `script_key`, `getgenv().Key`,
+  `_G.key`, `shared.key` and the other names in Settings before every run, so any script you
+  run can read it and send it anywhere it likes, as it could in a real executor. Remove it when
+  you run something you do not trust. The environment log hides it as `<script_key>`; the HTTP
+  Inspector and the console do not, because they are the record of what was actually sent.
 - **A script chooses the images its GUI shows, but not what is requested for them.** It can name a
   file inside the installed Roblox's content folders, a copy `getcustomasset` took of a workspace
   file (held in memory, written nowhere), or a number to ask Roblox about, and nothing else. While the Viewport tab is showing, with HTTP on, such a number is looked up without a

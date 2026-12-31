@@ -56,6 +56,86 @@ public sealed class ExecutorEnvironment : IDisposable
 
     private bool _logging;
 
+    private readonly HttpInterceptor _http;
+
+    /// <summary>The names the last run's key was set under, so the next can take them out.</summary>
+    private List<string> _keyNames = [];
+
+    /// <summary>
+    /// Sets the key under its names in the shared globals, <c>_G</c> and <c>shared</c>, and
+    /// clears any name a previous key used that this one does not.
+    /// </summary>
+    /// <remarks>
+    /// Raw sets, so none of the script's code runs (a script can leave a metatable on
+    /// <c>_G</c> or <c>shared</c> behind). A table a script froze refuses the write; that name
+    /// is then skipped rather than failing the run, and the console says so.
+    /// </remarks>
+    private void InstallKey(ScriptKey? key)
+    {
+        List<string> names = key is null ? [] : ScriptKey.CleanNames(key.Names);
+        var touched = new HashSet<string>(_keyNames, StringComparer.Ordinal);
+        touched.UnionWith(names);
+
+        if (touched.Count == 0)
+            return;
+
+        Lua L = Vm.Main;
+        int top = L.Top;
+        var refused = new List<string>();
+
+        try
+        {
+            Vm.PushGlobalEnv(L);
+            int env = L.Top;
+            L.PushValue(Lua.GlobalsIndex);
+            int globals = L.Top;
+            L.RawGetField(globals, "shared");
+            int shared = L.Top;
+
+            foreach (int table in new[] { env, globals, shared })
+            {
+                if (L.TypeOf(table) != LuaType.Table)
+                    continue;
+
+                foreach (string name in touched)
+                {
+                    if (key is not null && names.Contains(name))
+                        L.PushString(key.Value);
+                    else
+                        L.PushNil();
+
+                    try
+                    {
+                        L.RawSetField(table, name);
+                    }
+                    catch (LuauRaisedException)
+                    {
+                        refused.Add(name);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            L.Top = top;
+        }
+
+        _keyNames = names;
+
+        if (refused.Count > 0)
+            Context.Console.Warning($"the script key could not be set as {string.Join(", ", refused.Distinct())}: a script made that table read-only");
+    }
+
+    /// <summary>
+    /// Hands a settled request to the log while it records. The emulator's own requests
+    /// are not a script's and stay out, as they stay out of the Inspector.
+    /// </summary>
+    private void OnExchangeFinished(HttpExchange exchange)
+    {
+        if (_logging && exchange.Source != HttpApiSource.Emulator)
+            Log.HttpFinished(exchange);
+    }
+
     public ExecutorEnvironment(
         EmulatorSettings settings,
         EmulatorWorkspace workspace,
@@ -86,6 +166,8 @@ public sealed class ExecutorEnvironment : IDisposable
         Environment = new EnvironmentApi();
 
         Log = new EnvironmentLog();
+        _http = http;
+        http.ExchangeFinished += OnExchangeFinished;
 
         _modules.Add(new BaseApi());
         _modules.Add(Tasks);
@@ -129,6 +211,7 @@ public sealed class ExecutorEnvironment : IDisposable
         Log.UserdataNamer = Roblox.Bridge.DescribeUserdata;
         Log.RecordDefinedGlobalReads = settings.LogDefinedGlobalReads;
         Log.RecordReturns = settings.LogReturns;
+        Log.RecordDecodedStrings = settings.LogDecodedStrings;
         LogEnvironment = settings.LogEnvironment;
     }
 
@@ -141,15 +224,29 @@ public sealed class ExecutorEnvironment : IDisposable
     /// drain runs under the script's own deadline rather than a second one, so a script
     /// that schedules work in a loop cannot keep the run alive past it.
     /// </remarks>
-    public ScriptResult Execute(string source, string chunkName, TimeSpan timeout)
+    /// <param name="key">The user's script key, or null for none (<see cref="ScriptKey"/>).</param>
+    public ScriptResult Execute(string source, string chunkName, TimeSpan timeout, ScriptKey? key = null)
     {
+        InstallKey(key);
+
         Context.StopRequested = false;
 
         try
         {
+            // Read once: the switch can flip from the UI during the run, and a START with no
+            // END, or the reverse, would leave the log's runs unbalanced.
+            bool logging = _logging;
+            if (logging)
+                Log.RunStarted(chunkName, source);
+
             // Even on failure, pump what already got scheduled: a script that errors
             // halfway may have connected handlers worth firing.
-            return Vm.Execute(source, chunkName, timeout, PumpPendingWork);
+            ScriptResult result = Vm.Execute(source, chunkName, timeout, PumpPendingWork);
+
+            if (logging)
+                Log.RunEnded(Vm.Main, result);
+
+            return result;
         }
         finally
         {
@@ -279,6 +376,7 @@ public sealed class ExecutorEnvironment : IDisposable
 
     public void Dispose()
     {
+        _http.ExchangeFinished -= OnExchangeFinished;
         Tasks.Reset();
         Roblox.Bridge.ReleaseAllReferences(Vm.Main);
         Vm.Dispose();

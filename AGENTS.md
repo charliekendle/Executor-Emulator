@@ -86,7 +86,9 @@ of these sites explaining it; this is the index.
 10. **An instance built per event is a leak.** The bridge caches one userdata per instance
     in the registry and keeps every instance in `KnownInstances`, both permanently. Anything
     created per event — an InputObject, say — must be pooled, or it costs a registry slot
-    per occurrence for the life of the VM and fills up `getinstances()`.
+    per occurrence for the life of the VM and fills up `getinstances()`. A signal pushed as a new
+    userdata per read is not this: it holds only the signal's handle and takes no slot. A client's
+    signals are new per read, and Luraph checks `rawequal`.
 11. **`StepFrame` is not a frame rate.** It is called per 25 ms wait slice *and* repeatedly
     inside the pump, which loops until its work settles — so anything fired once per call
     fires as fast as that loop spins, and a handler that queues work keeps the loop alive to
@@ -328,6 +330,57 @@ of these sites explaining it; this is the index.
     identity** in a side table, so any code that copies its body to another closure (a clone, a hook) must
     bind the copy too (`lh_cclosure_bind`), or the first call says it is "no longer registered".
 
+41. **The emulator resumes a script's thread with `Resume(from, n, reason)`, never `Resume(from, n)`.**
+    The three-argument form is how the environment log learns that a handler or a spawned function is
+    running (`IEnvironmentTracer.ThreadResuming`), and so which `#N` each of its lines belongs to. A new
+    place that runs a script's function on a thread of its own and uses the two-argument form still
+    works, and its lines are silently filed under whichever thread happened to be running. The reason is
+    what the line says ran it (`game.Players.PlayerAdded`, `task.delay`), and `LuauVm.MainChunkReason`
+    is reserved for a script's own chunk.
+
+42. **`task.wait` yields in some threads and sleeps in others, and the split is deliberate.** It
+    yields where Luau allows it and no caller is waiting on the thread to finish: a coroutine the
+    script resumed itself, or a body `TaskApi` itself is running (`task.spawn`, `defer`, `delay`,
+    a woken waiter). It still sleeps on the main chunk and in event handlers, because the run's
+    outcome is read from the first and landmine 19 is built on the second. `Lua.IsResumedByHost`
+    is what tells them apart, so a new place that resumes a script's thread must use
+    `Resume(from, n, reason)` (landmine 41) or its waits will yield to a caller that does not expect
+    it. `Signal:Wait` follows the same rule through `ExecutorContext.CanYield` and is woken through
+    `ResumeParked`, a frame after the event. A third wait that blocks should do the same.
+    A host function yields by returning `Lua.YieldReturn` (-2), which the trampoline turns into
+    `lua_yield`; only with `IsYieldable` true.
+43. **`Lua.RaiseError` positions the message, and a re-raise must not.** It puts luaL_where's
+    `source:line: ` in front, because a client's engine errors carry it and Luraph reads the line
+    number out of them. An error object passed on from a script goes back unchanged
+    (`LuauRaisedException.PushError`, or `return -1` after a failed `PCall`): putting it through
+    `RaiseError` would position it twice. A host function that only forwards a script's call to
+    another, as `__namecall` does, uses `PCallForwarding`, or the callee's errors are positioned at
+    the forwarder, which is C, and so get no position at all.
+
+44. **The prelude's functions are C closures, and the linker can merge two forwarders.** Every function
+    the prelude exports, and every function in a value type's metatable, is wrapped by
+    `lh_pushenginefunction` so that `debug.info` answers as for a client's C function. The wrapper
+    shares newcclosure's side table but not its continuation, and **the continuation is what tells
+    them apart**: the two forwarders' bodies are byte-identical, MSVC's identical-code folding gave
+    them one address, and every engine function became an executor closure until
+    `lh_isnewcclosure` compared the continuation too. A new forwarder needs a body or a
+    continuation of its own for the same reason. The engine continuation rewrites a string error:
+    a `RobloxPrelude:N:` position is taken off, and a message with no position gets the caller's,
+    so `error(msg, 2)` in the prelude still blames the script. One wrapper per function object,
+    so slots that shared a function still do. The file's own locals call the Luau bodies directly,
+    which is why the prelude is not slowed by its own wrappers.
+
+45. **Path2D's arithmetic is float32 in a fixed order, and the order is the specification.** A protected
+    script compares its length and tangents to 1e-6, which is below a float32 step at that size, so
+    `RobloxApi.Path2D.cs` reproduces a client only bit for bit. Doing a step in double, folding
+    `A * (3t)` into `3A * t`, summing the chord table per segment, or changing the 400 chords each
+    breaks a check that still looks right to the eye: `(3A*t + 2B)*t + C` matched seven of eight
+    tangent components and missed the eighth by 2.7e-5. `docs/fidelity.md` has the order and how it
+    was found. Its "invalid parent" error is raised bare, without landmine 43's position, because a
+    client's is (measured); `RaiseInvalidParent` is the one place that does it. And copying a source file back with `Copy-Item` keeps its old time, so an incremental
+    build skips it and the test you rerun is testing the other version: touch it first.
+
+
 Also: keep the stack-balance assertion in `ExecutorEnvironment`. It has caught a real leak.
 
 
@@ -337,7 +390,8 @@ Also: keep the stack-balance assertion in `ExecutorEnvironment`. It has caught a
   not existence. A hook must affect a reference captured before the hook. HTTP tests run
   against a real loopback `HttpListener`.
 - **Watch for tests that pass without proving anything.** A `newcclosure` yield test built
-  on `task.wait` is one, because `task.wait` sleeps the thread rather than yielding.
+  on `task.wait` in the main chunk is one, because `task.wait` sleeps that thread rather than
+  yielding (landmine 42 says where it yields).
 - **Unsupported things raise an error naming the reason.** Never return a plausible-looking
   stub — a stub lets a script continue and fail somewhere unrelated. This is the rule most
   often broken by accident, and usually not by adding a stub on purpose: resolving all 363

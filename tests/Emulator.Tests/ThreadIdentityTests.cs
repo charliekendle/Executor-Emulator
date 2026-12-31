@@ -45,8 +45,9 @@ public sealed class ThreadIdentityTests(EmulatorFixture fixture) : IClassFixture
 
         foreach ((string code, string error) in refused)
         {
-            // Not at 8, where the call may still fail for a reason of the emulator's own.
-            Assert.Equal([$"The current thread cannot {error}", "nil"], fixture.Output($$"""
+            // Not at 8, where the call may still fail for a reason of the emulator's own. The
+            // position is luaL_error's, which a client's refusal carries like any engine error.
+            Assert.Equal([$"Test:1: The current thread cannot {error}", "nil"], fixture.Output($$"""
                 local function try() {{code}} end
                 setthreadidentity(2)
                 print(select(2, pcall(try)))
@@ -133,8 +134,12 @@ public sealed class ThreadIdentityTests(EmulatorFixture fixture) : IClassFixture
 
         foreach (string use in uses)
         {
+            // luaL_where names the frame that called the refusing function. For tostring that
+            // is tostring itself, a C function, so there is no position - in a client as here.
+            string position = use.StartsWith("tostring", StringComparison.Ordinal) ? "" : "Test:6: ";
+
             Assert.Equal(
-                ["The current thread cannot access 'Instance' (lacking capability Plugin)", "Instance true", "HeldGui"],
+                [$"{position}The current thread cannot access 'Instance' (lacking capability Plugin)", "Instance true", "HeldGui"],
                 fixture.Output($$"""
                     local gui = Instance.new("ScreenGui")
                     gui.Name = "HeldGui"

@@ -92,6 +92,95 @@ internal static unsafe class HostFunctionRegistry
             Tracers[owner] = tracer;
     }
 
+    /// <summary>
+    /// Resumes <paramref name="thread"/> and tells the tracer, if one is watching, when it
+    /// starts and when it hands control back. See <see cref="Lua.Resume(Lua, int, string)"/>.
+    /// </summary>
+    internal static LuaStatus TracedResume(Lua thread, Lua from, int nargs, string reason)
+    {
+        // Counted rather than a set, because a thread can be resumed by the emulator from
+        // inside its own earlier resume only after yielding, and the count stays honest.
+        ResumedByHost.TryGetValue(thread.State, out int nested);
+        ResumedByHost[thread.State] = nested + 1;
+
+        try
+        {
+            return TracedResumeCore(thread, from, nargs, reason);
+        }
+        finally
+        {
+            if (nested == 0)
+                ResumedByHost.Remove(thread.State);
+            else
+                ResumedByHost[thread.State] = nested;
+        }
+    }
+
+    /// <summary>
+    /// Whether the emulator itself is resuming <paramref name="thread"/> right now, through
+    /// <see cref="Lua.Resume(Lua, int, string)"/>: the main chunk, a handler, a spawned or
+    /// scheduled thread. False for a coroutine a script made and resumed itself.
+    /// </summary>
+    /// <remarks>
+    /// This is what lets <c>task.wait</c> yield where a real client's would without
+    /// disturbing the callers that expect a resumed thread to finish before they go on.
+    /// Per OS thread, as <see cref="_depth"/> is: each VM has its own.
+    /// </remarks>
+    internal static bool IsResumedByHost(Lua thread) =>
+        ResumedByHost is { Count: > 0 } resumed && resumed.ContainsKey(thread.State);
+
+    [ThreadStatic]
+    private static Dictionary<IntPtr, int>? _resumedByHost;
+
+    private static Dictionary<IntPtr, int> ResumedByHost => _resumedByHost ??= [];
+
+    private static LuaStatus TracedResumeCore(Lua thread, Lua from, int nargs, string reason)
+    {
+        IEnvironmentTracer? tracer = TracerFor(from.State);
+
+        if (tracer is null)
+            return (LuaStatus)LuauNative.Resume(thread.State, from.State, nargs);
+
+        int depth = _depth;
+        int top = thread.Top;
+
+        try
+        {
+            tracer.ThreadResuming(thread, reason, nargs, depth);
+        }
+        catch (Exception ex)
+        {
+            tracer.Failed(reason, $"{ex.GetType().Name}: {ex.Message}");
+        }
+
+        CheckThreadBalance(tracer, thread, reason, top);
+
+        var status = (LuaStatus)LuauNative.Resume(thread.State, from.State, nargs);
+
+        top = thread.Top;
+
+        try
+        {
+            tracer.ThreadSuspended(thread, status, depth);
+        }
+        catch (Exception ex)
+        {
+            tracer.Failed(reason, $"{ex.GetType().Name}: {ex.Message}");
+        }
+
+        CheckThreadBalance(tracer, thread, reason, top);
+        return status;
+    }
+
+    private static void CheckThreadBalance(IEnvironmentTracer tracer, Lua thread, string reason, int expected)
+    {
+        if (thread.Top == expected)
+            return;
+
+        tracer.Failed(reason, $"the tracer left the thread's stack at {thread.Top} where it was {expected}");
+        thread.Top = expected;
+    }
+
     internal static IEnvironmentTracer? TracerFor(IntPtr state) =>
         Tracers.IsEmpty ? null : Tracers.GetValueOrDefault(OwnerOf(state));
 
@@ -205,7 +294,11 @@ internal static unsafe class HostFunctionRegistry
                 // throw. It is the path most of the emulated APIs take for an expected
                 // failure (landmine 8), so a tracer that only watched the catch blocks
                 // below would miss nearly every error a script actually sees.
-                if (results < 0)
+                // A yield is not an error and returns nothing yet: the call is reported as
+                // returning no values, and what the thread is woken with arrives later.
+                if (results == Lua.YieldReturn)
+                    TraceReturn(tracer, L, entry, 0, depth);
+                else if (results < 0)
                     TraceRaise(tracer, L, entry, depth);
                 else
                     TraceReturn(tracer, L, entry, results, depth);
@@ -215,7 +308,13 @@ internal static unsafe class HostFunctionRegistry
         }
         catch (LuauArgumentException ex)
         {
-            string message = $"invalid argument #{ex.Argument} to '{entry.Name}' ({ex.Expected} expected, got {ex.Actual})";
+            // luaL_typeerrorL's two forms: an argument that is absent is "missing", not "no value".
+            string message = ex.Actual switch
+            {
+                null => $"invalid argument #{ex.Argument} to '{entry.Name}' ({ex.Expected})",
+                "no value" => $"missing argument #{ex.Argument} to '{entry.Name}' ({ex.Expected} expected)",
+                _ => $"invalid argument #{ex.Argument} to '{entry.Name}' ({ex.Expected} expected, got {ex.Actual})",
+            };
             TraceError(tracer, entry, message, depth);
             return L.RaiseError(message);
         }
@@ -334,14 +433,24 @@ internal static unsafe class HostFunctionRegistry
 }
 
 /// <summary>Raised by the Check* helpers; the dispatcher turns it into a Luau argument error.</summary>
-public sealed class LuauArgumentException(int argument, string expected, string actual)
-    : Exception($"invalid argument #{argument} ({expected} expected, got {actual})")
+public sealed class LuauArgumentException(int argument, string expected, string? actual)
+    : Exception(actual is null
+        ? $"invalid argument #{argument} ({expected})"
+        : $"invalid argument #{argument} ({expected} expected, got {actual})")
 {
     public int Argument { get; } = argument;
 
+    /// <summary>A type name, or with <see cref="Actual"/> null the whole parenthesis.</summary>
     public string Expected { get; } = expected;
 
-    public string Actual { get; } = actual;
+    /// <summary>
+    /// What was passed, or null for <c>luaL_argerror</c>'s form, which names no actual type:
+    /// <c>invalid argument #1 to 'spawn' (function or thread expected)</c>.
+    /// </summary>
+    public string? Actual { get; } = actual;
+
+    /// <summary><c>luaL_argerror(L, argument, message)</c>.</summary>
+    public static LuauArgumentException Plain(int argument, string message) => new(argument, message, null);
 }
 
 /// <summary>

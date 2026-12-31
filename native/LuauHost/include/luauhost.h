@@ -43,7 +43,9 @@ typedef struct lh_Control
 
 // Managed dispatch entry point. `id` identifies which host function was called.
 // Return >= 0 for the number of results, or -1 to signal "error object is on top
-// of the stack" - the trampoline then raises it from native code.
+// of the stack" - the trampoline then raises it from native code - or LH_HOST_YIELD
+// to yield the calling thread with no results.
+#define LH_HOST_YIELD (-2)
 typedef int32_t(LH_CALL* lh_HostDispatch)(lua_State* L, int32_t id);
 
 // -------------------------------------------------------- hooking results
@@ -72,6 +74,10 @@ LH_API void LH_CALL lh_clonefunction(lua_State* L, int32_t idx);
 // is pushed with a continuation and calls through lua_pcallyieldable.
 // Returns 1, or 0 without touching the stack if the top is not a function.
 LH_API int32_t LH_CALL lh_pushnewcclosure(lua_State* L, const char* debugname);
+
+// The same for an engine function the prelude writes in Luau: a C closure as a client's is,
+// that isexecutorclosure does not claim and whose errors carry its caller's position.
+LH_API int32_t LH_CALL lh_pushenginefunction(lua_State* L, const char* debugname);
 
 // Pushes the function wrapped by the C closure at `idx`, or returns 0 having pushed
 // nothing if it is not one of ours.
@@ -139,6 +145,12 @@ LH_API int32_t LH_CALL lh_proto_pushactive(lua_State* L, int32_t idx, int32_t n)
 LH_API int32_t LH_CALL lh_proto_nups(lua_State* L, int32_t idx);
 // The innermost Lua closure at or above `level`, as an opaque identity, pushing nothing.
 LH_API const void* LH_CALL lh_enclosingluaclosure(lua_State* L, int32_t level);
+
+// Calls `visit` once for every live string in the VM whose length is in [minLen, maxLen],
+// for the environment log's decoded strings. Pushes nothing, allocates nothing and runs no
+// Luau code; `visit` must not touch the VM. Returns how many strings were visited.
+typedef void (LH_CALL* lh_string_visitor)(void* context, const char* data, int32_t len);
+LH_API int32_t LH_CALL lh_visitstrings(lua_State* L, int32_t minLen, int32_t maxLen, lh_string_visitor visit, void* context);
 
 // Stack slots of a call frame. Level 0 is the running function, so inside a host
 // function it is always that host function's own C closure.

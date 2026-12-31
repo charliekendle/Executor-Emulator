@@ -225,7 +225,8 @@ public abstract record EnvValue
     /// the VM (landmine 10), so it is a usable identity for "the same instance again".
     /// </param>
     /// <param name="ClassName">The class, where the describer knew it.</param>
-    public sealed record Object(long Key, string Display, string? ClassName = null) : EnvValue
+    /// <param name="Path">How a script would reach it, where it can (<see cref="LuaValueText.UserdataInfo.Path"/>).</param>
+    public sealed record Object(long Key, string Display, string? ClassName = null, string? Path = null) : EnvValue
     {
         public override string Line => Display;
 

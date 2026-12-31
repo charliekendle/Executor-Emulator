@@ -91,6 +91,12 @@ public sealed class LuauVm : IDisposable
     /// Watches calls into the emulated environment, or null for the default of watching
     /// nothing. See <see cref="IEnvironmentTracer"/> for what an implementation may do.
     /// </summary>
+    /// <summary>
+    /// The reason <see cref="IEnvironmentTracer.ThreadResuming"/> is given for a script's
+    /// own chunk, which the log counts as thread 0 rather than a handler.
+    /// </summary>
+    public const string MainChunkReason = "script";
+
     public IEnvironmentTracer? Tracer
     {
         set => HostFunctionRegistry.SetTracer(_state, value);
@@ -453,7 +459,7 @@ public sealed class LuauVm : IDisposable
             thread.SetFEnv(-2);
 
             double started = Lua.Clock();
-            LuaStatus status = thread.Resume(L, 0);
+            LuaStatus status = thread.Resume(L, 0, MainChunkReason);
             double elapsed = Lua.Clock() - started;
 
             // Read before the pump, which can run for much longer and is not what an

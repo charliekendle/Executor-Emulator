@@ -52,6 +52,20 @@ function Invoke-Step {
     }
 }
 
+# The program is GPL-3.0-only and bundles MIT and BSD code, and every one of those
+# licences requires its text to travel with the binaries. So every publish folder - and
+# so every zip made from one - gets both files, and a missing one stops the build rather
+# than shipping a package without them.
+function Copy-LicenceFiles {
+    param([string]$To)
+
+    foreach ($name in 'LICENSE', 'THIRD-PARTY-NOTICES.txt') {
+        $from = Join-Path $root $name
+        if (-not (Test-Path $from)) { throw "$name is missing from the repository root." }
+        Copy-Item $from (Join-Path $To $name) -Force
+    }
+}
+
 # ------------------------------------------------------------------ native
 
 $nativeDll = Join-Path $root 'native\build\bin\LuauHost.dll'
@@ -102,6 +116,8 @@ if ($Publish) {
         Copy-Item $nativeDll $publishedDll
     }
 
+    Copy-LicenceFiles $output
+
     Write-Host ''
     Write-Host "Published to: $output" -ForegroundColor Green
     Write-Host "Run: $(Join-Path $output 'ExecutorEmulator.exe')" -ForegroundColor Green
@@ -130,6 +146,8 @@ if ($Release) {
     # Same reason as the framework-dependent publish: the app cannot start without it.
     $scDll = Join-Path $selfContained 'LuauHost.dll'
     if (-not (Test-Path $scDll)) { Copy-Item $nativeDll $scDll }
+
+    Copy-LicenceFiles $selfContained
 
     Invoke-Step 'Packaging' {
         $zips = @(

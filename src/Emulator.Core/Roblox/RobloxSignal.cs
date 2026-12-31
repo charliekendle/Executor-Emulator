@@ -30,6 +30,14 @@ public sealed class RobloxSignal(string name)
     public string Security { get; init; } = "None";
 
     /// <summary>
+    /// The instance the event belongs to, for the environment log's path
+    /// (<c>game.Players.PlayerAdded</c>). Null for a signal no instance owns, such as
+    /// CollectionService's tag signals. Holding it costs nothing: the bridge keeps every
+    /// instance for the life of the VM anyway (landmine 10).
+    /// </summary>
+    public RobloxInstance? Owner { get; init; }
+
+    /// <summary>
     /// Called when a firing is queued, so the dispatcher knows this signal has work.
     /// </summary>
     /// <remarks>

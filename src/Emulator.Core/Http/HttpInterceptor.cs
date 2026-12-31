@@ -60,6 +60,17 @@ public sealed class HttpInterceptor : IDisposable
 
     public event Action<HttpExchange>? ExchangeCompleted;
 
+    /// <summary>
+    /// Raised once for every exchange when it is settled - completed, failed or denied -
+    /// including the ones the Inspector does not show.
+    /// </summary>
+    /// <remarks>
+    /// For the environment log, which decides for itself what it records. Raised on
+    /// whichever thread finished the request, which for a script's request is a pool
+    /// thread while the VM thread waits on it, so a handler must not touch the VM.
+    /// </remarks>
+    public event Action<HttpExchange>? ExchangeFinished;
+
     public HttpInterceptor(EmulatorSettings settings, ConsoleSink console)
     {
         _settings = settings;
@@ -123,6 +134,25 @@ public sealed class HttpInterceptor : IDisposable
             RequestBody = body,
         };
 
+        try
+        {
+            return await SendCoreAsync(exchange, url, headers, body, cancellationToken, secretHeader)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            ExchangeFinished?.Invoke(exchange);
+        }
+    }
+
+    private async Task<HttpExchange> SendCoreAsync(
+        HttpExchange exchange,
+        string url,
+        IDictionary<string, string>? headers,
+        string? body,
+        CancellationToken cancellationToken,
+        KeyValuePair<string, string>? secretHeader)
+    {
         if (headers is not null)
         {
             foreach (KeyValuePair<string, string> header in headers)

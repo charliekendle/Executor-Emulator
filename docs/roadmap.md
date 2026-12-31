@@ -5,6 +5,17 @@
 > [the API reference](api.md) and [Not implemented](fidelity.md#not-implemented) for what is
 > actually true today.
 
+## Ideas from LeakD Env Logger
+
+The user's plan for a new environment log, a fetcher and suppose rounds is in
+[leakd-plan.md](leakd-plan.md), with the licence question that decides what may be ported.
+
+- [ ] **Suppose rounds**: rerun a script with what it looked for and did not find made up. Chosen next.
+- [ ] **A fetcher** that keeps every downloaded and loaded file, behind our per-host prompts.
+- [x] **A new environment log** on the existing tracer, in LeakD's style: the Lines view, JSON Lines,
+  thread numbers, HTTP outcomes, START and END, decoded strings and folding.
+- [ ] **A side-by-side harness** comparing our log with LeakD's, to close loader and obfuscator gaps.
+
 ## The GUI viewport
 
 A script's `ScreenGui` is laid out and drawn in the Viewport tab, images included.

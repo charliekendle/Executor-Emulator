@@ -30,6 +30,13 @@ public partial class MainWindow : Window
     private readonly EmulatorWorkspace _workspace = EmulatorWorkspace.CreateDefault();
     private readonly EmulatorStore _store = EmulatorStore.CreateDefault();
     private readonly OpenCloudKeyStore _openCloudKey;
+    private readonly OpenCloudKeyStore _scriptKeyStore;
+
+    /// <summary>
+    /// The script key, held decrypted only so the log can hide it; null when there is none.
+    /// It reaches a run through <see cref="ScriptHost.ExecuteAsync"/> and nothing else.
+    /// </summary>
+    private string? _scriptKey;
 
     private HttpInterceptor _http = null!;
     private ScriptHost _host = null!;
@@ -76,6 +83,8 @@ public partial class MainWindow : Window
         _store.LoadSettings(_settings, _identity);
         _sounds = new SoundPlayer(_console.Warning) { Muted = !_settings.PlaySounds };
         _openCloudKey = new OpenCloudKeyStore(_store.StorePath);
+        _scriptKeyStore = new OpenCloudKeyStore(_store.StorePath, OpenCloudKeyStore.ScriptKeyFileName);
+        _scriptKey = LoadScriptKey();
 
         BuildEnvironment();
 
@@ -250,7 +259,11 @@ public partial class MainWindow : Window
         if (MainTabs.SelectedItem != ViewportTab)
             MainTabs.SelectedIndex = 0;
 
-        ScriptRunCompleted completed = await _host.ExecuteAsync(source, "Script");
+        ScriptKey? key = _scriptKey is null ? null : new ScriptKey(_scriptKey, _settings.ScriptKeyNames);
+        if (key is not null)
+            _console.Info($"script key set as {string.Join(", ", ScriptKey.CleanNames(key.Names))} (the environment log writes it as {ScriptKey.Placeholder})");
+
+        ScriptRunCompleted completed = await _host.ExecuteAsync(source, "Script", key);
 
         _store.RecordRun(
             completed.ChunkName,
@@ -536,7 +549,9 @@ public partial class MainWindow : Window
     /// </remarks>
     private void RewriteEnvScript()
     {
-        string text = EnvironmentScript.Write(_envEvents);
+        string text = EnvLogShowsLines
+            ? EnvironmentLines.Write(_envEvents, _settings.EnvLogFold, _scriptKey)
+            : EnvironmentScript.Write(_envEvents);
 
         if (text == EnvScriptView.Text)
             return;
@@ -545,6 +560,60 @@ public partial class MainWindow : Window
 
         EnvScriptView.Text = text;
         EnvScriptView.ScrollToVerticalOffset(offset);
+    }
+
+    private bool EnvLogShowsLines => _settings.EnvLogView != "Luau";
+
+    private void OnEnvLogViewChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSettingsEvents || EnvLogViewBox.SelectedItem is not ComboBoxItem { Content: string view })
+            return;
+
+        _settings.EnvLogView = view;
+        _store.SaveSettings(_settings, _identity);
+        ShowEnvLogView();
+    }
+
+    /// <summary>Puts the chosen view's caption up and rewrites the view from the held events.</summary>
+    private void ShowEnvLogView()
+    {
+        EnvLogCaption.Text = EnvLogShowsLines
+            ? "Every action the script took, one a line."
+            : "What the script asked of the environment, written back out as Luau.";
+
+        RewriteEnvScript();
+    }
+
+    private void OnEnvLogFoldChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSettingsEvents)
+            return;
+
+        _settings.EnvLogFold = EnvLogFoldBox.IsChecked == true;
+        _store.SaveSettings(_settings, _identity);
+        RewriteEnvScript();
+    }
+
+    private void OnSaveEnvLogJson(object sender, RoutedEventArgs e)
+    {
+        if (_envEvents.Count == 0)
+        {
+            EnvLogStatus.Text = "nothing to save";
+            return;
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Filter = "JSON Lines (*.jsonl)|*.jsonl|All files (*.*)|*.*",
+            FileName = $"envlog-{DateTime.Now:yyyyMMdd-HHmmss}.jsonl",
+            Title = "Save the environment log",
+        };
+
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        File.WriteAllText(dialog.FileName, EnvironmentLines.WriteJsonLines(_envEvents, _scriptKey), new System.Text.UTF8Encoding(false));
+        EnvLogStatus.Text = $"saved {_envEvents.Count:N0} events";
     }
 
     private void UpdateEnvLogStatus()
@@ -574,12 +643,14 @@ public partial class MainWindow : Window
 
         _settings.LogReturns = EnvLogReturnsBox.IsChecked == true;
         _settings.LogDefinedGlobalReads = EnvLogGlobalReadsBox.IsChecked == true;
+        _settings.LogDecodedStrings = EnvLogDecodedBox.IsChecked == true;
         _store.SaveSettings(_settings, _identity);
 
         if (_host.Log is { } log)
         {
             log.RecordReturns = _settings.LogReturns;
             log.RecordDefinedGlobalReads = _settings.LogDefinedGlobalReads;
+            log.RecordDecodedStrings = _settings.LogDecodedStrings;
         }
     }
 
@@ -1164,6 +1235,10 @@ public partial class MainWindow : Window
             EnvLogRecordBox.IsChecked = _settings.LogEnvironment;
             EnvLogReturnsBox.IsChecked = _settings.LogReturns;
             EnvLogGlobalReadsBox.IsChecked = _settings.LogDefinedGlobalReads;
+            EnvLogDecodedBox.IsChecked = _settings.LogDecodedStrings;
+            EnvLogFoldBox.IsChecked = _settings.EnvLogFold;
+            EnvLogViewBox.SelectedIndex = EnvLogShowsLines ? 0 : 1;
+            ShowEnvLogView();
             UpdateEnvLogStatus();
 
             HttpTimeoutBox.Text = _settings.HttpTimeout.TotalSeconds.ToString("F0");
@@ -1189,6 +1264,8 @@ public partial class MainWindow : Window
                 $"{_settings.ApprovedHosts.Count} approved, {_settings.BlockedHosts.Count} refused";
 
             UpdateOpenCloudKeyButtons();
+            ScriptKeyNamesBox.Text = string.Join(", ", _settings.ScriptKeyNames);
+            UpdateScriptKeyControls();
         }
         finally
         {
@@ -1324,6 +1401,87 @@ public partial class MainWindow : Window
         _openCloudKey.Delete();
         OpenCloudKeyStatus.Text = "Key removed from this computer. It still works until you delete it in Creator Hub.";
         UpdateOpenCloudKeyButtons();
+    }
+
+    // ------------------------------------------------------------ script key
+
+    private void OnScriptKeyKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && ScriptKeyBox.SecurePassword.Length > 0)
+        {
+            OnSaveScriptKey(sender, e);
+            e.Handled = true;
+        }
+    }
+
+    private void OnScriptKeyTyped(object sender, RoutedEventArgs e) => UpdateScriptKeyControls();
+
+    private void OnSaveScriptKey(object sender, RoutedEventArgs e)
+    {
+        string typed = ScriptKeyBox.Password.Trim();
+
+        try
+        {
+            _scriptKeyStore.Save(typed);
+        }
+        catch (ArgumentException ex)
+        {
+            ScriptKeyStatus.Text = $"Not saved: {ex.Message}";
+            return;
+        }
+
+        // Cleared, as the Open Cloud key is: once saved, the box never shows it again.
+        ScriptKeyBox.Clear();
+        _scriptKey = typed;
+        ScriptKeyStatus.Text = "Saved. It is set before every run.";
+        UpdateScriptKeyControls();
+        RewriteEnvScript();
+    }
+
+    private void OnRemoveScriptKey(object sender, RoutedEventArgs e)
+    {
+        _scriptKeyStore.Delete();
+        _scriptKey = null;
+        ScriptKeyStatus.Text = "Removed. The next run takes it out of the globals as well.";
+        UpdateScriptKeyControls();
+    }
+
+    private void OnScriptKeyNamesChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSettingsEvents)
+            return;
+
+        List<string> names = ScriptKey.CleanNames(ScriptKeyNamesBox.Text.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+        if (names.Count == 0)
+            names = [.. ScriptKey.DefaultNames];
+
+        _settings.ScriptKeyNames = names;
+        _store.SaveSettings(_settings, _identity);
+        ScriptKeyNamesBox.Text = string.Join(", ", names);
+    }
+
+    private void UpdateScriptKeyControls()
+    {
+        bool hasKey = _scriptKey is not null;
+        SaveScriptKeyButton.IsEnabled = ScriptKeyBox.SecurePassword.Length > 0;
+        RemoveScriptKeyButton.IsEnabled = hasKey;
+
+        if (hasKey && ScriptKeyStatus.Text.StartsWith("For a script", StringComparison.Ordinal))
+            ScriptKeyStatus.Text = "A key is saved and is set before every run.";
+    }
+
+    /// <summary>The saved script key, or null when there is none or it cannot be read here.</summary>
+    private string? LoadScriptKey()
+    {
+        try
+        {
+            return _scriptKeyStore.Load();
+        }
+        catch (System.Security.Cryptography.CryptographicException)
+        {
+            // Written by another Windows account or on another machine: there is no key here.
+            return null;
+        }
     }
 
     /// <summary>The key for the Viewport's images, which do without one that cannot be read.</summary>

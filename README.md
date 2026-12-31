@@ -133,7 +133,9 @@ Not affiliated with, endorsed by, or connected to Roblox Corporation.
 
 ### Third-party code
 
-The code below keeps its own licence.
+The code below keeps its own licence. The notices are collected in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which every release package carries beside
+`LICENSE`.
 
 Two dependencies come from outside NuGet, and they arrive by different routes. The
 distinction matters if you are building this on a machine without network access, or

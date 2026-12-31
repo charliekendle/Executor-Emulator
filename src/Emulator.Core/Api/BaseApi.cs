@@ -26,6 +26,11 @@ public sealed partial class BaseApi : IApiModule
 
     public void Install(Lua L, ExecutorContext context)
     {
+        // Roblox's shared table: one table every script in a client sees, which loaders read a
+        // key from (shared.Key) as often as from _G. A plain table, as in a real client.
+        L.NewTable();
+        L.SetGlobal("shared");
+
         L.SetGlobalHostFunction("print", lua =>
         {
             context.Console.Output(Join(lua, " "));

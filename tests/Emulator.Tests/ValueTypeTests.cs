@@ -244,6 +244,29 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
     [InlineData("CFrame.fromEulerAngles(0, 0, 0, Enum.Axis.X)", "Enum.RotationOrder item expected, got EnumItem")]
     public void CFrameRefusesWhatIsNotAComponent(string source, string expected) => Raises(expected, source);
 
+    /// <summary>
+    /// An operator a value type lacks fails naming the type, as on a client's userdata, and
+    /// not as "table". Luraph v15.2 reads the text of a `Vector2 // x` error.
+    /// </summary>
+    [Fact]
+    public void AMissingOperatorNamesTheTypeAsAUserdataWould()
+    {
+        (string Source, string Expected)[] cases =
+        [
+            ("return UDim.new() // UDim.new()", "Test:1: attempt to perform arithmetic (idiv) on UDim"),
+            ("return CFrame.new() // 2", "Test:1: attempt to perform arithmetic (idiv) on CFrame and number"),
+            ("return 2 % Color3.new()", "Test:1: attempt to perform arithmetic (mod) on number and Color3"),
+            ("return CFrame.new() // Vector3.one", "Test:1: attempt to perform arithmetic (idiv) on CFrame and Vector3"),
+            ("return Vector2.one < Vector2.one", "Test:1: attempt to compare Vector2 < Vector2"),
+            ("return Vector2.one .. 'x'", "Test:1: attempt to concatenate Vector2 with string"),
+            ("return #Vector2.one", "Test:1: attempt to get length of a Vector2 value"),
+            ("return Vector2.one()", "Test:1: attempt to call a Vector2 value"),
+        ];
+
+        foreach ((string source, string expected) in cases)
+            Assert.Equal(expected, fixture.Error(source));
+    }
+
     [Fact]
     public void ANumericStringBecomesANumberInACFrame() =>
         Prints("number 7", "type(CFrame.new('5', 0, 0).X), CFrame.new('5', 0, 0).X + 2");
@@ -268,6 +291,7 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
     [InlineData("Vector2.max(Vector2.new(1, 5), Vector2.new(3, 0)), Vector2.min(Vector2.new(1, 5), Vector2.new(3, 0))", "3, 5 1, 0")]
     [InlineData("Vector2.zero:lerp(Vector2.one, 0.5), Vector2.new(3, 4).magnitude, Vector2.new(0, 4).unit", "0.5, 0.5 5 0, 1")]
     [InlineData("Vector2.new(1, 2).x, Vector2.new(1, 2).y", "1 2")]
+    [InlineData("Vector2.new(7, -7) // Vector2.new(2, 2), Vector2.new(7, 9) // 4, 9 // Vector2.new(2, 4)", "3, -4 1, 2 4, 2")]
     public void VectorMembersAnswerAsDocumented(string expression, string expected) => Prints(expected, expression);
 
     [Fact]
@@ -447,6 +471,37 @@ public sealed class ValueTypeTests(EmulatorFixture fixture) : IClassFixture<Emul
             print(sequence(5) == sequence(5), sequence(5) ~= sequence(6),
                 sequence(0) == sequence(0.99), sequence(5) ~= sequence(5 + 2 ^ 32))
             """));
+    }
+
+    /// <summary>
+    /// Random is PCG32 as Luau's math.random is. The values are what a client gives, as Luraph's
+    /// anti-tamper records them: a seed, its clones and both kinds of draw, interleaved.
+    /// </summary>
+    [Fact]
+    public void ASeedGivesTheSequenceAClientGives()
+    {
+        Assert.Equal(
+            "0.9598971928030796 889 0.027539190730015265 0.3377740061710911 340 1338 0.010722157288309652 " +
+            "0.9163096810250362 0.7297156848095374 0.17877278448733477 665 0.17877278448733477 785 826 22",
+            fixture.Single("""
+                local o = Random.new(177465824)
+                local r = { o:NextNumber(), o:NextInteger(189, 1164), o:NextNumber(), o:NextNumber(), o:NextInteger(75, 497) }
+                local c1 = o:Clone()
+                table.insert(r, o:NextInteger(979, 1379))
+                table.insert(r, c1:NextNumber())
+                local c2 = o:Clone()
+                table.insert(r, c2:NextNumber())
+                table.insert(r, c2:NextNumber())
+                local c3 = c2:Clone()
+                table.insert(r, c3:NextNumber())
+                table.insert(r, c3:NextInteger(35, 888))
+                table.insert(r, c2:NextNumber())
+                table.insert(r, c2:NextInteger(721, 807))
+                table.insert(r, c3:NextInteger(353, 1335))
+                table.insert(r, Random.new(-5):NextInteger(1, 100))
+                for i, v in r do r[i] = tostring(v) end
+                print(table.concat(r, " "))
+                """));
     }
 
     [Fact]

@@ -8,6 +8,83 @@ namespace Emulator.Tests;
 /// </summary>
 public sealed class EngineSurfaceTests(EmulatorFixture fixture) : IClassFixture<EmulatorFixture>
 {
+    /// <summary>
+    /// The prelude's functions are C closures, as a client's engine functions are, and still
+    /// behave: debug.info says "[C]", -1, the name, no parameters and a vararg; isexecutorclosure
+    /// says no; an error from the Luau body is positioned at the caller; hook and clone work;
+    /// and two names that were one function still are.
+    /// </summary>
+    [Fact]
+    public void EngineFunctionsAreCClosuresAsAClientsAre()
+    {
+        Assert.Equal(
+            ["[C] -1 new 0 true true false false", "[C] -1 fromRGB 0 true true false false",
+             "[C] -1 NextInteger 0 true true false false", "[C] -1 __index 0 true true false false",
+             "Test:9: Nope is not a valid member of Vector2", "true", "hooked 2, 3", "4, 6"],
+            fixture.Output("""
+                local function describe(f)
+                    local s, l, n, a, v = debug.info(f, "slna")
+                    print(s, l, n, a, v, iscclosure(f), islclosure(f), isexecutorclosure(f))
+                end
+                describe(Vector2.new)
+                describe(Color3.fromRGB)
+                describe(Random.new(1).NextInteger)
+                describe(getrawmetatable(Vector2.one).__index)
+                print(select(2, pcall(function() return Vector2.one.Nope end)))
+                local cf = CFrame.new()
+                print(cf.lerp == cf.Lerp)
+                local copy = clonefunction(Vector2.new)
+                hookfunction(Vector2.new, function() return "hooked" end)
+                print(Vector2.new(), copy(2, 3))
+                restorefunction(Vector2.new) -- the fixture is shared
+                print(Vector2.new == Vector2.new and copy(1, 2) + copy(3, 4))
+                """));
+    }
+
+    /// <summary>
+    /// A bad call fails with a client's exact text. Every one of these is a line in Luraph's
+    /// anti-tamper, which compares the message after taking out the function's name, and
+    /// reads the line number from the position in front of it: luaL_error's, which no host
+    /// function here carried before.
+    /// </summary>
+    [Fact]
+    public void ABadCallFailsWithAClientsTextAndPosition()
+    {
+        (string Source, string Expected)[] cases =
+        [
+            ("task.wait({})", "Test:1: invalid argument #1 to 'wait' (number expected, got table)"),
+            ("typeof()", "Test:1: missing argument #1"),
+            ("task.cancel()", "Test:1: missing argument #1 to 'cancel' (thread expected)"),
+            ("task.spawn()", "Test:1: invalid argument #1 to 'spawn' (function or thread expected)"),
+            ("task.defer(5)", "Test:1: invalid argument #1 to 'defer' (function or thread expected)"),
+            ("task.delay()", "Test:1: invalid argument #2 to 'delay' (function or thread expected)"),
+            ("loadstring()", "Test:1: missing argument #1 to 'loadstring' (string expected)"),
+            ("Instance.new(nil)", "Test:1: invalid argument #1 to 'new' (string expected, got nil)"),
+            ("workspace.WaitForChild()", "Test:1: Expected ':' not '.' calling member function WaitForChild"),
+            ("game.GetChildren(nil)", "Test:1: Expected ':' not '.' calling member function GetChildren"),
+            ("game:GetService('RunService').IsStudio()", "Test:1: Expected ':' not '.' calling member function IsStudio"),
+            ("game.Changed:Connect(print).Disconnect(nil)",
+                "Test:1: invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)"),
+            ("Enum.Axis.X.IsA()", "Test:1: missing argument #1 to 'IsA' (EnumItem expected)"),
+            ("Enum.Axis.FromName()", "Test:1: missing argument #1 to 'FromName' (Enum expected)"),
+            ("Enum.Axis.FromValue()", "Test:1: missing argument #1 to 'FromValue' (Enum expected)"),
+            ("Path2DControlPoint.new(nil)", "Test:1: invalid argument #1 to 'new' (UDim2 expected, got nil)"),
+        ];
+
+        foreach ((string source, string expected) in cases)
+            Assert.Equal(expected, fixture.Error(source));
+
+        // No Luau caller, no position, as luaL_where says; and an error a script raised is
+        // passed on as it was, not given a second position.
+        Assert.Equal(
+            ["invalid argument #1 to 'wait' (number expected, got table)", "boom", "true false"],
+            fixture.Output("""
+                print(select(2, pcall(task.wait, {})))
+                print(select(2, pcall(newcclosure(function() error("boom", 0) end))))
+                print(Enum.Axis.X:IsA("Axis"), Enum.Axis.X:IsA("NormalId"))
+                """));
+    }
+
     private const string Hashing = """
         local service = game:GetService("EncodingService")
         local function hex(bytes) return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
@@ -152,14 +229,188 @@ public sealed class EngineSurfaceTests(EmulatorFixture fixture) : IClassFixture<
 
     [Fact]
     public void APath2DIsMeasuredAlongItsLength() =>
-        Assert.Equal("50 {0, 15}, {0, 20} 2 1 false", fixture.Single("""
+        Assert.Equal("50 0.150 0.200 2 1 false", fixture.Single("""
+            local frame = Instance.new("Frame")
+            frame.Size = UDim2.fromOffset(100, 100)
+            frame.Parent = Instance.new("ScreenGui")
             local path = Instance.new("Path2D")
+            path.Parent = frame
             path:SetControlPoints({
                 Path2DControlPoint.new(UDim2.fromOffset(0, 0)), Path2DControlPoint.new(UDim2.fromOffset(30, 40)) })
             local copy = path:Clone()
             copy:RemoveControlPoint(1)
-            print(math.round(path:GetLength()), path:GetPositionOnCurveArcLength(0.5), #path:GetControlPoints(),
+            local half = path:GetPositionOnCurveArcLength(0.5)
+            print(math.round(path:GetLength()), string.format("%.3f %.3f", half.X.Scale, half.Y.Scale), #path:GetControlPoints(),
                 #copy:GetControlPoints(), (pcall(copy.GetPositionOnCurve, copy, 0.5)))
+            """));
+
+    /// <summary>
+    /// A client's answers for one path, which a protected script compares to 1e-6: below a float32 step
+    /// for a length or a tangent, so these hold only if the maths is float32 in the client's order. The
+    /// first point's zero tangent makes the first segment a quadratic raised to a cubic. The two
+    /// tangents at a length a client gives, (40.919342, -5.612366) at 0.5 and (-65.674934, -27.523512)
+    /// at 0.8, are not reproduced yet and are left out rather than asserted wrong (docs/fidelity.md).
+    /// </summary>
+    [Fact]
+    public void APath2DAnswersInFloat32AsAClientDoes() =>
+        Assert.Equal("", fixture.Single("""
+            local gui = Instance.new("ScreenGui")
+            local frame = Instance.new("Frame")
+            frame.Size = UDim2.fromOffset(130, 231)
+            frame.Parent = gui
+            local path = Instance.new("Path2D")
+            path.Parent = frame
+            path:SetControlPoints({
+                Path2DControlPoint.new(UDim2.new(0, 3, 0, 8), UDim2.new(), UDim2.new()),
+                Path2DControlPoint.new(UDim2.new(0.5, 0, 0.125, -9), UDim2.new(0, 2, 0.0625, 7), UDim2.new(0, 6, 0, -5)),
+                Path2DControlPoint.new(UDim2.new(0.3125, -6, 0, -4), UDim2.new(-0.125, -4, 0, 6), UDim2.new()),
+            })
+            local wrong = {}
+            local function near(name, actual, expected)
+                if math.abs(actual - expected) > 1e-6 then
+                    table.insert(wrong, string.format("%s=%.9g", name, actual))
+                end
+            end
+            local function position(name, value, x, y)
+                near(name .. "XS", value.X.Scale, x); near(name .. "XO", value.X.Offset, 0)
+                near(name .. "YS", value.Y.Scale, y); near(name .. "YO", value.Y.Offset, 0)
+            end
+            local function tangent(name, value, x, y) near(name .. "X", value.X, x); near(name .. "Y", value.Y, y) end
+            near("length", path:GetLength(), 119.61338806152344)
+            position("p1", path:GetPositionOnCurve(0.857142866), 0.2526211142539978, 0.01074677798897028)
+            position("p2", path:GetPositionOnCurve(0.600000024), 0.47846919298171997, 0.06947184354066849)
+            position("p3", path:GetPositionOnCurve(0.3125), 0.44014424085617065, 0.12231127917766571)
+            tangent("t1", path:GetTangentOnCurve(0.888888896), -21.083309173583984, -24.98147964477539)
+            tangent("t2", path:GetTangentOnCurve(0.800000012), -56.790000915527344, -27.420000076293945)
+            tangent("t3", path:GetTangentOnCurve(0.13333334), 92.80000305175781, 37.42499923706055)
+            tangent("t4", path:GetTangentOnCurve(0.571428597), -27.137767791748047, -20.846940994262695)
+            position("ap1", path:GetPositionOnCurveArcLength(0.5), 0.4516785144805908, 0.12175357341766357)
+            position("ap2", path:GetPositionOnCurveArcLength(0.200000003), 0.1884470134973526, 0.0800270289182663)
+            -- Measured in Studio: the curve's true extremes, widened by 0.5 + Thickness / 2 when there is one.
+            for _, case in { { 0, 3, -4, 65.447853088378906, 28.26890754699707 },
+                    { 1, 2, -5, 66.447853088378906, 29.26890754699707 },
+                    { 10, -2.5, -9.5, 70.947853088378906, 33.768905639648438 } } do
+                path.Thickness = case[1]
+                local rect = path:GetBoundingRect()
+                tangent("rect" .. case[1] .. "min", rect.Min, case[2], case[3])
+                tangent("rect" .. case[1] .. "max", rect.Max, case[4], case[5])
+            end
+            -- Two zero tangents: a straight line at an even speed, so the tangent is the chord.
+            frame.Size = UDim2.fromOffset(114, 214)
+            path:SetControlPoints({
+                Path2DControlPoint.new(UDim2.fromOffset(-6, 0)),
+                Path2DControlPoint.new(UDim2.new(0, 7, 0.0625, 6), UDim2.new(), UDim2.fromOffset(3, 4)),
+                Path2DControlPoint.new(UDim2.new(0.4375, -5, 0.5, -9)),
+            })
+            near("straight length", path:GetLength(), 110.62016296386719)
+            tangent("straight t", path:GetTangentOnCurve(0.25), 13, 19.375)
+            position("straight p", path:GetPositionOnCurve(0.1428571492433548), -0.020050123333930969, 0.025867825374007225)
+            print(table.concat(wrong, " "))
+            """));
+
+    /// <summary>
+    /// Measured in Studio. With no GuiBase2d for a parent a Path2D raises, unless it has been asked
+    /// once while it had one: then it answers from that size for good, a later resize included, and
+    /// gives positions in offset, which truncates them. A clone starts with no size.
+    /// </summary>
+    [Fact]
+    public void APath2DWithoutAParentAnswersFromItsLastSize() =>
+        Assert.Equal("Attempting to use Path2D with invalid parent|Attempting to use Path2D with invalid parent|3|"
+            + "119.613388 {0, 32}, {0, 2} -21.0833092 2|Attempting to use Path2D with invalid parent#"
+            + "false/true false/true true/false true/false true/false Attempting to use Path2D with invalid parent", fixture.Single("""
+            local points = {
+                Path2DControlPoint.new(UDim2.new(0, 3, 0, 8), UDim2.new(), UDim2.new()),
+                Path2DControlPoint.new(UDim2.new(0.5, 0, 0.125, -9), UDim2.new(0, 2, 0.0625, 7), UDim2.new(0, 6, 0, -5)),
+                Path2DControlPoint.new(UDim2.new(0.3125, -6, 0, -4), UDim2.new(-0.125, -4, 0, 6), UDim2.new()),
+            }
+            local function failure(f) return select(2, pcall(f)):gsub("^.-:%d+: ", "") end
+            local lone = Instance.new("Path2D")
+            lone:SetControlPoints(points)
+            local inFolder = Instance.new("Path2D")
+            inFolder.Parent = Instance.new("Folder")
+            inFolder:SetControlPoints(points)
+            local gui = Instance.new("ScreenGui")
+            local frame = Instance.new("Frame")
+            frame.Size = UDim2.fromOffset(130, 231)
+            frame.Parent = gui
+            local path = Instance.new("Path2D")
+            path.Parent = frame
+            path:SetControlPoints(points)
+            path:GetLength()
+            frame.Size = UDim2.fromOffset(260, 462)
+            gui:Destroy()
+            local copy = path:Clone()
+            local first = (failure(function() return lone:GetLength() end) .. "|" .. failure(function() return inFolder:GetBoundingRect() end)
+                .. "|" .. #lone:GetControlPoints() .. "|"
+                .. string.format("%.9g %s %.9g %g", path:GetLength(), tostring(path:GetPositionOnCurve(0.857142866)),
+                    path:GetTangentOnCurve(0.888888896).X, path:GetBoundingRect().Min.X)
+                .. "|" .. failure(function() return copy:GetLength() end))
+            -- Without a parent, inserting or replacing a point raises and changes nothing; removing one,
+            -- setting all of them or writing a property succeeds and throws the kept curve away.
+            local results = {}
+            for _, change in { function(p) p:InsertControlPoint(2, Path2DControlPoint.new()) end,
+                    function(p) p:UpdateControlPoint(1, Path2DControlPoint.new()) end,
+                    function(p) p:RemoveControlPoint(2) end, function(p) p:SetControlPoints(points) end,
+                    function(p) p.Thickness = 3 end } do
+                local g = Instance.new("ScreenGui")
+                local f = Instance.new("Frame")
+                f.Size = UDim2.fromOffset(130, 231)
+                f.Parent = g
+                local p = Instance.new("Path2D")
+                p.Parent = f
+                p:SetControlPoints(points)
+                p:GetLength()
+                g:Destroy()
+                local changed = pcall(change, p)
+                table.insert(results, tostring(changed) .. "/" .. tostring((pcall(p.GetLength, p))))
+            end
+            local bare = select(2, pcall(lone.GetLength, lone))
+            print(first .. "#" .. table.concat(results, " ") .. " " .. bare)
+            """));
+
+    /// <summary>
+    /// Measured in Studio: a new signal object per read, equal but not rawequal; tostring names the
+    /// event alone, a property or attribute signal for what it watches; a method is a new function per
+    /// read; any other key raises, read or written, with no position; the metatable is locked.
+    /// </summary>
+    [Fact]
+    public void ASignalIsANewObjectAtEveryReadAsInAClient() =>
+        Assert.Equal("true false Signal AncestryChanged Signal SizeChanged Signal FooAttributeChanged false false "
+            + "Name is not a valid member of RBXScriptSignal|1 is not a valid member of RBXScriptSignal|"
+            + "Foo is not a valid member of RBXScriptSignal The metatable is locked true", fixture.Single("""
+            local part = Instance.new("Part")
+            local a, b = game.AncestryChanged, game.AncestryChanged
+            local fired = false
+            local connection = b:Connect(function() fired = true end)
+            part.Parent = workspace
+            part:Destroy()
+            local function failure(f) return (select(2, pcall(f))) end
+            print(a == b, rawequal(a, b), tostring(a), tostring(part:GetPropertyChangedSignal("Size")),
+                tostring(part:GetAttributeChangedSignal("Foo")), a.Connect == a.Connect, a == game.ChildAdded,
+                failure(function() return a.Name end) .. "|" .. failure(function() return a[1] end) .. "|"
+                    .. failure(function() a.Foo = 1 end),
+                getmetatable(a), typeof(connection) == "RBXScriptConnection")
+            """));
+
+    /// <summary>
+    /// A Wait in a coroutine the script resumed suspends it, as task.wait does (landmine 42), and the
+    /// event resumes it with the event's arguments. It used to sleep, so the coroutine ran on to the
+    /// end of the run before resume returned. The resume comes one frame after the event, because the
+    /// event is dispatched after that frame's scheduler drain: hence two waits.
+    /// </summary>
+    [Fact]
+    public void ASignalWaitInACoroutineSuspendsIt() =>
+        Assert.Equal("suspended true dead Part", fixture.Single("""
+            local got
+            local co = coroutine.create(function() got = workspace.ChildAdded:Wait() end)
+            local ok = coroutine.resume(co)
+            local before = coroutine.status(co)
+            local part = Instance.new("Part")
+            part.Parent = workspace
+            task.wait()
+            task.wait()
+            print(before, ok, coroutine.status(co), got and got.Name)
+            part:Destroy()
             """));
 
     /// <summary>One curve between neighbours, and one more back to the start of a closed path.</summary>
@@ -167,6 +418,7 @@ public sealed class EngineSurfaceTests(EmulatorFixture fixture) : IClassFixture<
     public void APath2DCountsTheCurvesItIsMadeOf() =>
         Assert.Equal("0/0 0/0 1/1 2/3 3/4 2/3 number false", fixture.Single("""
             local path = Instance.new("Path2D")
+            path.Parent = Instance.new("ScreenGui")
             local counts = {}
             local function count()
                 path.Closed = false

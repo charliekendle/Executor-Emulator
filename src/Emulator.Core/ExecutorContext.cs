@@ -121,6 +121,19 @@ public sealed class ExecutorContext(
     public Func<Lua, Func<bool>, string?>? BlockUntil { get; set; }
 
     /// <summary>
+    /// Whether a wait on this thread should yield rather than block: the rule <c>task.wait</c>
+    /// follows (landmine 42), for the Roblox module's <c>Signal:Wait</c>. Set by the task module.
+    /// </summary>
+    public Func<Lua, bool>? CanYield { get; set; }
+
+    /// <summary>
+    /// Queues a thread parked by a yield to be resumed at the next drain, with the values held in
+    /// the given registry references, which the scheduler then owns and releases. The reference to
+    /// the thread is the scheduler's too. Set by the task module.
+    /// </summary>
+    public Action<int, IntPtr, int[], string>? ResumeParked { get; set; }
+
+    /// <summary>
     /// Whether anything queued by <c>task.defer</c> or <c>task.delay</c> could still run
     /// while the caller blocks. Set by the task module.
     /// </summary>

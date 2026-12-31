@@ -72,6 +72,31 @@ public interface IEnvironmentTracer
     void GlobalWrite(Lua L, string name, string? where);
 
     /// <summary>
+    /// The emulator is about to resume <paramref name="thread"/>: a script's main chunk, a
+    /// signal handler, a <c>task.spawn</c>, a scheduled <c>task.delay</c> or a thread
+    /// coming back from a wait. Its arguments are the top <paramref name="argumentCount"/>
+    /// values on its own stack.
+    /// </summary>
+    /// <param name="reason">
+    /// What is running it, as a script would name it: <c>game.Players.PlayerAdded</c>,
+    /// <c>task.spawn</c>. <see cref="LuauVm.MainChunkReason"/> for a script's own chunk.
+    /// </param>
+    /// <param name="depth">How many host frames deep the resume happens.</param>
+    /// <remarks>
+    /// Only resumes the emulator makes are reported. A script's own
+    /// <c>coroutine.resume</c> is Luau's and never passes through here, so a coroutine
+    /// runs inside whichever thread resumed it. The same two rules hold as for the other
+    /// methods: run no Luau code, and leave <paramref name="thread"/>'s stack as it was.
+    /// </remarks>
+    void ThreadResuming(Lua thread, string reason, int argumentCount, int depth) { }
+
+    /// <summary>
+    /// A thread reported by <see cref="ThreadResuming"/> handed control back: it finished,
+    /// yielded or raised. On an error the error object is on top of its stack.
+    /// </summary>
+    void ThreadSuspended(Lua thread, LuaStatus status, int depth) { }
+
+    /// <summary>
     /// The tracer itself threw, or left the stack unbalanced. Reported rather than
     /// swallowed, but never raised into the script: a broken diagnostic must not change
     /// the run it is diagnosing.

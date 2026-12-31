@@ -41,13 +41,13 @@ Read in this order. The first two are enough to start; the rest are for when you
 | Order | File | Why |
 |---|---|---|
 | 1 | This file | The map |
-| 2 | [`AGENTS.md`](../AGENTS.md) | The working rules and 40 landmines, each a bug that really happened. **Read it in full before editing `native/` or `src/Emulator.Luau/`** |
+| 2 | [`AGENTS.md`](../AGENTS.md) | The working rules and 45 landmines, each a bug that really happened. **Read it in full before editing `native/` or `src/Emulator.Luau/`** |
 | 3 | [`docs/api.md`](api.md) | Every emulated function and how complete it is |
 | 4 | [`docs/fidelity.md`](fidelity.md) | What was measured against real Roblox, and what is not implemented |
 | 5 | [`docs/security.md`](security.md) | What a script can and cannot reach |
 | 6 | [`docs/roadmap.md`](roadmap.md) | Planned work |
 | 7 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | The short version for people |
-| 8 | `HANDOFF.md`, `NEW_PROMPT.md` | The engineering log of 47 rounds, and the last session's prompt. **Gitignored**, so they exist only in the owner's folder and not in a clone |
+| 8 | `HANDOFF.md`, `NEW_PROMPT.md` | The engineering log of 62 rounds, and the last session's prompt. **Gitignored**, so they exist only in the owner's folder and not in a clone |
 
 If you have five minutes, take these seven rules:
 
@@ -66,11 +66,12 @@ If you have five minutes, take these seven rules:
 | | |
 |---|---|
 | Repository | <https://github.com/charliekendle/Executor-Emulator> (public, branch `main`) |
-| Version | 0.3.5. Earlier releases: v0.1.0, v0.2.0, v0.3.0 (`4ca8192`) |
-| Licence | `GPL-3.0-only` since 2026-12-30. v0.1.0 to v0.3.5 were released under MIT and stay so. Third-party code keeps its own licence |
+| Version | 0.4.0 since 2026-12-31 (`Directory.Build.props`), the first release under GPL-3.0-only. Its zips are built; tagging, pushing and the GitHub release are the user's step. Earlier releases: v0.1.0, v0.2.0, v0.3.0 (`4ca8192`), v0.3.5 (`e88448d`, tagged and pushed) |
+| Commits | The work of 2026-12-30 and 2026-12-31 (the LeakD-style log, the script key, the Luraph v15.2 fixes, Path2D, signals, the release notices) was committed on 2026-12-31 in one commit after `7a90ee1` (the relicence). Check `git status` and whether it is pushed |
+| Licence | `GPL-3.0-only` since 2026-12-30. v0.1.0 to v0.3.5 were released under MIT and stay so. Third-party code keeps its own licence, listed in `THIRD-PARTY-NOTICES.txt`, which `build.ps1` puts in every publish folder and zip beside `LICENSE` |
 | Luau | 0.751, built from source and linked statically. It was still Luau's latest release on 2026-12-30 |
 | Roblox build described by the data | 0.751.0.7511587 |
-| Tests | 1,054 passed, 0 failed, in 11 s (Release) |
+| Tests | 1,073 passed, 0 failed, in 11 to 13 s (Release, 2026-12-31). One stress test can time out on the first run after a cold build (18.2) |
 | Build | 0 errors, 2 expected warnings printed as 3 lines: `CS0067` on `RelayCommand.CanExecuteChanged` (twice) and `xUnit1031` on `GetGcWarnsThatItIsReachabilityBased` |
 | Open issues and pull requests | None |
 
@@ -81,7 +82,14 @@ git status --short
 git describe --tags
 ```
 
-v0.3.5 was prepared on 2026-12-30. If `src/Emulator.Core/Roblox/ThreadIdentity.cs` is missing, you
+0.4.0 was set on 2026-12-31. New since v0.3.5: the environment log's Lines view (one action a line,
+JSON Lines, thread numbers, HTTP outcomes, START/END, decoded strings, folding), the script key box,
+the `shared` global, Luraph v15.2 fidelity fixes (`task.wait` and `Signal:Wait` yielding in
+coroutines, positioned engine errors, prelude functions as C closures, PCG32 `Random`, Path2D in
+float32 with its measured parent rules, RBXScriptSignal as a client's), landmines 41 to 45, GPL-3.0-only
+and the licence files in the zips. If `src/Emulator.Core/ScriptKey.cs` is missing, you have older code.
+
+v0.3.5 was tagged and pushed on 2026-12-30. If `src/Emulator.Core/Roblox/ThreadIdentity.cs` is missing, you
 have the v0.3.0 code and not the code this handbook describes. New since v0.3.0:
 
 - `Sound` playback, including downloads by asset id and OGG decoding
@@ -109,7 +117,7 @@ The main parts the user sees:
 |---|---|
 | Editor and console | Write, run and stop scripts. Output, warnings and errors |
 | HTTP Inspector | Every request a script makes, with headers and body. Downloaded code can be read before anyone runs it |
-| Environment Log | Every call that crosses from the script into the environment, written back as a Luau script |
+| Environment Log | Every call that crosses from the script into the environment, as one action a line or written back as a Luau script, and saved as JSON Lines |
 | Viewport | The script's GUI, laid out, drawn and interactive |
 | Environment Explorer | The emulated instance tree |
 | Library and history | Saved scripts, and the last 500 runs with source and error |
@@ -165,7 +173,7 @@ solution and runs the suite. `build.ps1` is PowerShell and does not run in a POS
 | `.\native\build-native.ps1 -Clean` | The same from scratch |
 | `.\build.ps1 -SkipNative -Test` | Reuse the existing DLL |
 | `.\build.ps1 -Publish` | A runnable folder in `artifacts\ExecutorEmulator\` |
-| `.\build.ps1 -Release` | Both release zips, with SHA-256 |
+| `.\build.ps1 -Release` | Both release zips, with SHA-256, each holding `LICENSE` and `THIRD-PARTY-NOTICES.txt` |
 
 ### Three build traps
 
@@ -240,9 +248,13 @@ encrypted; do not read, copy or delete it).
 2. Control flags are reset, the timeout is armed, and the source is compiled through
    `LuauVm.TryLoad`, which records the chunk as the executor's own.
 3. The script runs. Host calls go through the dispatcher.
-4. `task.wait` does not yield the main thread to a scheduler. It blocks in 25 ms slices, and each
-   slice is a **frame boundary**: scheduled threads resume, tweens step, `Heartbeat` fires, queued
+4. `task.wait` does not yield the main thread, or an event handler, to a scheduler. It blocks in
+   25 ms slices, and each slice is a **frame boundary**: scheduled threads resume, tweens step, `Heartbeat` fires, queued
    events and input are delivered, and the scene is published.
+   Inside a coroutine the script resumed itself, or a `task.spawn`, `task.defer` or `task.delay`
+   body, it **yields** instead, as a client's does, and the scheduler wakes the thread with the
+   elapsed time (`TaskApi.CanYield`). The trampoline yields when a host function returns
+   `Lua.YieldReturn` (-2).
 5. When the main chunk returns, the pump keeps stepping until nothing can still happen.
 6. The result is a `ScriptRunCompleted`: outcome (completed, runtime error, timed out, stopped),
    error, traceback, duration and wait count.
@@ -335,7 +347,7 @@ About 58,500 lines in total. Sizes are approximate and are there to tell you wha
 | `Http/ImageAssets.cs`, `ImageHeader.cs` | Images for the Viewport and `PreloadAsync` |
 | `Http/OpenCloudAssets.cs`, `SoundDownloads.cs`, `AudioHeader.cs` | Asset downloads with the user's key |
 | `Http/ExecutorList.cs` | The executor names offered in Settings |
-| `Logging/` | The environment log, how values are described, and the Luau it writes |
+| `Logging/` | The environment log, how values are described, the line view and JSON Lines (`EnvironmentLines`), and the Luau it writes |
 | `Data/` | Settings, library, run history, the encrypted key |
 
 ### `src/Emulator.Core/Roblox`
@@ -509,13 +521,15 @@ messages), and `Host`, `Http`, `Settings` and `Workspace`.
 | The Viewport | 17, 32 | It never asks the VM and never runs script code |
 | Images, sound downloads | 18, 37 | The script picks the address; the user's key is at stake |
 | HTTP headers | 21 | Three sources, three User-Agents |
-| The environment log | 22, 23 | Describing a value must not run code or change it |
+| The environment log | 22, 23, 41 | Describing a value must not run code or change it |
 | Function names and upvalues | 24, 27 | Your upvalues start at 2; a function has two names |
 | Value types | 26, 33, 34 | `__newindex` does not seal; `Vector3` is not a table |
 | Part and model geometry | 28, 29 | Read stored values; do the maths in C# |
 | Keyboard | 30 | The engine decides what a script hears |
 | Non-property state | 35, 38 | `State` is cloned, `Callbacks` are not |
 | Sound | 36 | The player starts late |
+| The prelude's C closures | 44 | Two forwarders can share an address; compare the continuation |
+| The scheduler and errors | 42, 43 | `task.wait` yields only in some threads; `RaiseError` positions, a re-raise must not |
 | Passing instances to threads | 39 | `PushInstance` can push nil for a real instance |
 
 ---
@@ -923,7 +937,8 @@ whether you rendered it, the user tried it, or nobody looked.
 - **Extend before adding.** The user had the suite cut down once. A table of values that takes one
   path through the code is one test with a loop.
 - HTTP tests use a real loopback `HttpListener`, not mocks.
-- `task.wait` sleeps the thread and does not yield it, so a "yield" test built on it proves nothing.
+- `task.wait` sleeps the main chunk and handlers and does not yield them, so a "yield" test built on
+  it there proves nothing. In a coroutine or a spawned body it does yield.
 - Known to fail now and then: `HttpTests.RequestExposesResponseHeaders` and
   `HeartbeatFiresRepeatedlyAcrossAWait`. Rerun before investigating. Nobody has found the cause.
 - Do not bring a supplied script into the suite.
@@ -942,6 +957,10 @@ These were argued out once. Change one only with new evidence, or because the us
 
 - GPL-3.0-only, the user's choice on 2026-12-30: selling is allowed, closing the source is not. New
   dependencies must be compatible with it (MIT, BSD and Apache-2.0 are).
+- A new dependency, or a new version of one, gets a row and its copyright line in
+  `THIRD-PARTY-NOTICES.txt`. `build.ps1` copies that file and `LICENSE` into every publish folder and
+  stops if either is missing, because every licence involved requires its text to travel with the
+  binaries. The 0.3.5 zips predate this and carry neither.
 
 ### Core
 
@@ -995,19 +1014,39 @@ These were argued out once. Change one only with new evidence, or because the us
 
 ### 18.1 Closing the window can log a crash
 
-`crash.log` held eleven `ObjectDisposedException: Emulator.Core.ScriptHost` entries, the latest from
-2026-12-29. `MainWindow.OnExecute` awaits `RefreshNotesAsync`, which calls `QueryAsync` on a host that
-has been disposed. The likely trigger is closing the window during a run; it was not reproduced.
+`crash.log` holds twelve `ObjectDisposedException: Emulator.Core.ScriptHost` entries, the latest from
+2026-12-31 17:16. `MainWindow.OnExecute` (line 276) awaits `RefreshNotesAsync` (line 380), which calls
+`QueryAsync` on a host that has been disposed. The trigger is closing the window during a run: the
+latest entry was written when the user closed the app mid-run. Not reproduced by an agent, not fixed.
+The fix is likely a disposed/closing check (or a caught `ObjectDisposedException`) after each await in
+`OnExecute`.
 
 ### 18.2 Smaller ones
 
 - `identifyexecutor_version` is a global no executor has (`BaseApi.cs`). It is undocumented and
   untested, and a script that lists globals can see it.
 - `Part.BrickColor` and `Part.Color` do not follow each other when a script sets one.
-- The environment log's script view shows the prelude's internal calls (`typeOf`, `entropy`), writes
-  an `EnumItem` as a whole table, and does not collapse repeated lines.
+- The environment log's Luau view shows the prelude's internal calls (`typeOf`, `entropy`), writes
+  an `EnumItem` as a whole table, and does not collapse repeated lines. The Lines view folds them.
 - `GetPropertyChangedSignal("OnInvoke")` returns a signal, where Studio raises.
 - `LuauVm._loadedChunks` grows with every `loadstring`. A cap would make `isexecutorclosure` lie.
+- `StressTests.AThousandDeepChainWalksAndDestroysCleanly` timed out (the fixture's 10 s limit) once,
+  on the first full run straight after a `--no-incremental` build, and passed alone (4 s for the file)
+  and in two full reruns. A flake under load; rerun before treating it as a regression.
+- `UDim2.new({})` succeeds and leaves a table in a component, so the first `tostring` fails in the
+  prelude. Other prelude constructors likely take wrong types the same way. Found on 2026-12-31,
+  not fixed.
+
+### 18.3 Luraph v15.2 still detects the emulator
+
+Measured on 2026-12-31 with a v15.2 script from a loader. Nine of its checks are fixed (see
+`HANDOFF.md`, rounds 57 to 61), signals last. Its maths is float32 in a client's order, and its parent
+rules and the straight-segment rule were measured in Studio (`docs/fidelity.md`, "Path2D in
+float32"). RBXScriptSignal was measured and rebuilt the same way, and `Signal:Wait` yields in a
+script's coroutine. v15.2 gets through Path2D, signals and its EnumItem checks, then stops after a
+`Random` and six `iscclosure` calls with no host call after (`docs/fidelity.md` has the leads). The
+14.7 module still fails on `next(debug)`'s order and on the two
+tangents at an arc length.
 
 ---
 
@@ -1015,29 +1054,40 @@ has been disposed. The likely trigger is closing the window during a run; it was
 
 Ask the user what they want first. If they have no preference, use this order.
 
-1. **`WebSocket.connect`.** The one sUNC entry with no answer at all: a script gets "attempt to index
+0. **Luraph v15.2** (18.3). Next: the check after its EnumItem block (`docs/fidelity.md`, "Where it
+   stops now"). Measure `EnumItem.IsA()` with no self and what a script sees of a `Random` in Studio,
+   then use the scratch-copy trick in `AGENTS.md` if the log stays silent. After that, the arc-length tangent inversion and `Vector2 // Vector2`, which was only
+   inferred. Then the LeakD plan.
+1. **The LeakD plan**, [leakd-plan.md](leakd-plan.md). The user's order changed on 2026-12-31: the
+   environment log comes first. All six steps of the log rebuild are done (the line view, JSON Lines,
+   thread numbers, HTTP outcomes, START/END, decoded strings, folding). What the log still lacks against
+   LeakD's: connection numbers at `Connect` and the outcome summary. After that: the suppose rounds, the
+   fetcher and the comparison harness, then "More ideas" (a fixed seed ranked first). Ask the user which.
+   LeakD has no licence, so none of its code may be copied or translated. Nobody has reported on the
+   Lines/Luau view switch, the checkboxes or Save JSONL in the window.
+2. **`WebSocket.connect`.** The one sUNC entry with no answer at all: a script gets "attempt to index
    nil with 'connect'". Read <https://docs.sunc.io/WebSocket/>: a client only, `connect(url)`, events
    `OnMessage` and `OnClose`, methods `Send` and `Close`, and `wss` is required. It has to pass the
    same HTTP switch, block list and host prompt as every request, appear in the Inspector, deliver
    messages at frame boundaries on the VM thread, and close on Stop and on restart. If it is not built
    now, install a refusal that names the reason.
-2. **Measure what earlier rounds guessed**, when Studio is open. `docs/fidelity.md` marks each. The
+3. **Measure what earlier rounds guessed**, when Studio is open. `docs/fidelity.md` marks each. The
    main ones: whether touching parts overlap, a CornerWedgePart's corner, some error wordings,
    comments in JSON, and whether a group-owned game's `Creator.Id` is 0.
-3. **Things only the user can check:** the Drawing library in the Viewport, `Image` above all; hearing a
+4. **Things only the user can check:** the Drawing library in the Viewport, `Image` above all; hearing a
    sound; an `rbxassetid://` sound with their own key; Stop silencing it.
-4. **Ask the user:** may Ctrl+C and Ctrl+X in a script's text box reach the real clipboard, as now?
-5. **GUI gaps:** `UIDragDetector`'s Scriptable style, `UIPageLayout` by wheel, touch and gamepad,
+5. **Ask the user:** may Ctrl+C and Ctrl+X in a script's text box reach the real clipboard, as now?
+6. **GUI gaps:** `UIDragDetector`'s Scriptable style, `UIPageLayout` by wheel, touch and gamepad,
    `UIListLayout.HorizontalPadding` and `VerticalPadding`, `CanvasGroup.GroupColor3`, the caret in a
    RichText `TextBox`, `Path2D` in the Viewport, double-click to select a word. The last needs a person
    to double-click in Studio first.
-6. **The environment log's three display faults** (18.2).
-7. **Smaller engine gaps:** `TweenService:SmoothDamp`, tweens of `Rect` and `Vector2int16`, 32-bit
+7. **The environment log's three display faults** (18.2).
+8. **Smaller engine gaps:** `TweenService:SmoothDamp`, tweens of `Rect` and `Vector2int16`, 32-bit
    storage in `Color3`, `UDim` and keypoints, `ArePartsTouchingOthers`, `Region3` queries.
-8. **Members of bare services as functions.** A real method on a service nobody wired should read as a
+9. **Members of bare services as functions.** A real method on a service nobody wired should read as a
     function and refuse at the call. The roadmap called this impossible for lack of data, but the API
     dump now lists every method.
-9. **Leave alone unless asked:** `next(debug)`'s key order, and one Luraph payload that still ends in a
+10. **Leave alone unless asked:** `next(debug)`'s key order, and one Luraph payload that still ends in a
     buffer error.
 
 ### Notes elsewhere that are out of date

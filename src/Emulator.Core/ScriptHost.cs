@@ -162,7 +162,8 @@ public sealed class ScriptHost : IDisposable
     /// would leave the user waiting with no indication why, and executors do not run two
     /// scripts at once either.
     /// </remarks>
-    public async Task<ScriptRunCompleted> ExecuteAsync(string source, string chunkName = "Script")
+    /// <param name="key">The user's script key to set before the run, or null (<see cref="ScriptKey"/>).</param>
+    public async Task<ScriptRunCompleted> ExecuteAsync(string source, string chunkName = "Script", ScriptKey? key = null)
     {
         if (_running)
         {
@@ -187,7 +188,7 @@ public sealed class ScriptHost : IDisposable
             (ScriptResult result, int waits) = await InvokeAsync(env =>
             {
                 env.ResetRunState();
-                ScriptResult outcome = env.Execute(source, chunkName, Settings.ScriptTimeout);
+                ScriptResult outcome = env.Execute(source, chunkName, Settings.ScriptTimeout, key);
 
                 // Read on the VM thread, before anything else can reset it.
                 return (outcome, env.Tasks.Waits);

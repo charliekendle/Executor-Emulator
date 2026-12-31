@@ -50,7 +50,12 @@ public static class LuaValueText
     /// <summary>What the Roblox bridge knows about a userdata it recognises.</summary>
     /// <param name="Display">How a log line names it.</param>
     /// <param name="ClassName">Its class, where it has one.</param>
-    public readonly record struct UserdataInfo(string Display, string? ClassName);
+    /// <param name="Path">
+    /// How a script would reach it - <c>game.ReplicatedStorage.Remote</c>,
+    /// <c>workspace.Part.Touched</c> - where there is such a path. The line view writes this;
+    /// <paramref name="Display"/> is what the Luau view and the older lines use.
+    /// </param>
+    public readonly record struct UserdataInfo(string Display, string? ClassName, string? Path = null);
 
     /// <summary>
     /// Names a userdata - which this layer cannot do on its own, since an instance is a
@@ -108,7 +113,7 @@ public static class LuaValueText
 
             case LuaType.Userdata:
                 if (namer?.Invoke(L, index) is { } info)
-                    return new EnvValue.Object(Key(L, index), info.Display, info.ClassName);
+                    return new EnvValue.Object(Key(L, index), info.Display, info.ClassName, info.Path);
 
                 return new EnvValue.Other("userdata", Key(L, index));
 

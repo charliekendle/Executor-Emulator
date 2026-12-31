@@ -83,6 +83,24 @@ static int lh_hook_forward(lua_State* L)
 // Defined with the newcclosure machinery below; a clone of a wrapper has to inherit the
 // wrapper's target or it would forward to nothing.
 static int lh_cclosure_forward(lua_State* L);
+static int lh_engine_forward(lua_State* L);
+static int lh_forwardtarget(lua_State* L, int idx);
+
+// Both forwarders keep their target in the same side table. Code that copies or rebinds one
+// (a clone, a hook) treats them alike; only isexecutorclosure tells them apart.
+static bool lh_isforwarder(lua_CFunction f)
+{
+    return f == lh_cclosure_forward || f == lh_engine_forward;
+}
+
+static int lh_cclosure_cont(lua_State* L, int status);
+
+/// A newcclosure, as against an engine function. See lh_isexecutorcclosure for why the
+/// continuation is what is compared.
+static bool lh_isnewcclosure(Closure* cl)
+{
+    return cl->c.f == lh_cclosure_forward && cl->c.cont == lh_cclosure_cont;
+}
 static void lh_cclosure_bind(lua_State* L, int wrapperIdx, int targetIdx);
 
 static Closure* lh_closure_at(lua_State* L, int idx)
@@ -133,9 +151,9 @@ LH_API int32_t LH_CALL lh_clonecclosure(lua_State* L, int32_t idx)
 
     // A newcclosure wrapper keeps its target in a side table keyed by the closure
     // itself, so the copy needs its own entry or calling it would find nothing.
-    if (f == lh_cclosure_forward)
+    if (lh_isforwarder(f))
     {
-        if (lh_getcclosuretarget(L, absolute))
+        if (lh_forwardtarget(L, absolute))
         {
             lh_cclosure_bind(L, -2, -1);
             lua_pop(L, 1);
@@ -199,9 +217,9 @@ static int lh_cclosure_cont(lua_State* L, int status)
     return lua_gettop(L);
 }
 
-static int lh_cclosure_forward(lua_State* L)
+/// Moves the target of the running forwarder under its arguments. Shared by both forwarders.
+static void lh_forward_prepare(lua_State* L, int nargs)
 {
-    int nargs = lua_gettop(L);
 
     if (!lua_checkstack(L, 3))
         luaL_errorL(L, "%s", "newcclosure: not enough stack to forward the call");
@@ -222,8 +240,119 @@ static int lh_cclosure_forward(lua_State* L)
     lua_replace(L, nargs + 1); // target over the wrapper
     lua_pop(L, 1);             // the map
     lua_insert(L, 1);          // target below the arguments
+}
 
+static int lh_cclosure_forward(lua_State* L)
+{
+    int nargs = lua_gettop(L);
+    lh_forward_prepare(L, nargs);
     return lua_pcallyieldable(L, nargs, LUA_MULTRET, 0);
+}
+
+// ---------------------------------------------------------------------------
+// engine functions
+//
+// The prelude writes Roblox's value types in Luau, where a client's are C functions, and a
+// script can tell: debug.info(Vector2.new, "s") said "RobloxPrelude" where a client says
+// "[C]", with a line, parameters and no vararg. Luraph's anti-tamper checks all four. Each
+// function the prelude exports is therefore this forwarder, a real C closure, as newcclosure
+// makes one, but not an executor closure.
+//
+// What a C function also does is raise with luaL_error, positioned at its caller. The Luau
+// body raises with error(msg, 2) and the like, which now lands on this C frame and so has no
+// position, or names a line of the prelude. The continuation puts the caller's position on
+// instead: a prelude position is taken off, and a message with no position gets luaL_where's.
+// An error that already names another chunk - a script's, raised in a callback the prelude
+// called - passes through unchanged.
+// ---------------------------------------------------------------------------
+
+#define LH_PRELUDE_SOURCE "RobloxPrelude:"
+
+/// Whether `s` begins with a "source:line: " position, on its first line.
+static bool lh_haspos(const char* s)
+{
+    for (const char* p = s; *p && *p != '\n'; p++)
+    {
+        if (*p != ':' || p == s)
+            continue;
+
+        const char* q = p + 1;
+        if (*q < '0' || *q > '9')
+            continue;
+
+        while (*q >= '0' && *q <= '9')
+            q++;
+
+        if (q[0] == ':' && q[1] == ' ')
+            return true;
+    }
+
+    return false;
+}
+
+static int lh_engine_cont(lua_State* L, int status)
+{
+    if (status == 0)
+        return lua_gettop(L);
+
+    if (lua_type(L, -1) == LUA_TSTRING)
+    {
+        const char* message = lua_tostring(L, -1);
+        const char* body = message;
+
+        size_t prefix = sizeof(LH_PRELUDE_SOURCE) - 1;
+        if (strncmp(message, LH_PRELUDE_SOURCE, prefix) == 0)
+        {
+            const char* p = message + prefix;
+            const char* digits = p;
+
+            while (*p >= '0' && *p <= '9')
+                p++;
+
+            if (p > digits && p[0] == ':' && p[1] == ' ')
+                body = p + 2;
+        }
+
+        if (!lh_haspos(body))
+        {
+            lua_rawcheckstack(L, 2);
+            luaL_where(L, 1);
+            lua_pushstring(L, body);
+            lua_concat(L, 2);
+            lua_remove(L, -2);
+        }
+        else if (body != message)
+        {
+            lua_pushstring(L, body);
+            lua_remove(L, -2);
+        }
+    }
+
+    lua_error(L);
+}
+
+static int lh_engine_forward(lua_State* L)
+{
+    int nargs = lua_gettop(L);
+    lh_forward_prepare(L, nargs);
+    return lua_pcallyieldable(L, nargs, LUA_MULTRET, 0);
+}
+
+LH_API int32_t LH_CALL lh_pushenginefunction(lua_State* L, const char* debugname)
+{
+    if (lua_type(L, -1) != LUA_TFUNCTION)
+        return 0;
+
+    if (!lua_checkstack(L, 4))
+        return 0;
+
+    int targetIdx = lua_absindex(L, -1);
+
+    lua_pushcclosurek(L, lh_engine_forward, debugname, 0, lh_engine_cont);
+    lh_cclosure_bind(L, -1, targetIdx);
+
+    lua_replace(L, targetIdx);
+    return 1;
 }
 
 /// Records `target` (at the given index) as the function `wrapper` (on top) forwards to.
@@ -258,8 +387,19 @@ LH_API int32_t LH_CALL lh_pushnewcclosure(lua_State* L, const char* debugname)
 
 LH_API int32_t LH_CALL lh_getcclosuretarget(lua_State* L, int32_t idx)
 {
+    // newcclosure's alone: an engine function's Luau body is not the script's business.
     Closure* cl = lh_closure_at(L, idx);
-    if (!cl || !cl->isC || cl->c.f != lh_cclosure_forward)
+    if (!cl || !cl->isC || !lh_isnewcclosure(cl))
+        return 0;
+
+    return lh_forwardtarget(L, idx);
+}
+
+/// Pushes the function either forwarder at `idx` calls, or returns 0 having pushed nothing.
+static int lh_forwardtarget(lua_State* L, int idx)
+{
+    Closure* cl = lh_closure_at(L, idx);
+    if (!cl || !cl->isC || !lh_isforwarder(cl->c.f))
         return 0;
 
     if (!lua_checkstack(L, 2))
@@ -287,7 +427,10 @@ LH_API int32_t LH_CALL lh_isexecutorcclosure(lua_State* L, int32_t idx)
     if (!cl || !cl->isC)
         return 0;
 
-    return cl->c.f == lh_cclosure_forward ? 1 : 0;
+    // By the continuation as well as the body: the two forwarders' bodies are identical, and
+    // the linker's identical-code folding gives them one address, which made every engine
+    // function an executor closure. Their continuations differ, so they cannot be folded.
+    return lh_isnewcclosure(cl) ? 1 : 0;
 }
 
 LH_API int32_t LH_CALL lh_hostfunctionid(lua_State* L, int32_t idx)
@@ -470,9 +613,9 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
 
         // A newcclosure finds its function by its own identity, and the target is another
         // closure, so it needs its own entry.
-        if (repl->c.f == lh_cclosure_forward)
+        if (lh_isforwarder(repl->c.f))
         {
-            if (!lua_checkstack(L, 4) || !lh_getcclosuretarget(L, replIdx))
+            if (!lua_checkstack(L, 4) || !lh_forwardtarget(L, replIdx))
                 return LH_HOOK_NOT_FUNCTION;
 
             lh_cclosure_bind(L, targetIdx, -1);
@@ -499,7 +642,7 @@ LH_API int32_t LH_CALL lh_hookfunction(lua_State* L, int32_t targetIdx, int32_t 
     {
         // A newcclosure has no upvalue slot and does not need one: its function is in the
         // side table, so point its entry at the replacement.
-        if (target->c.f == lh_cclosure_forward)
+        if (lh_isforwarder(target->c.f))
         {
             if (!lua_checkstack(L, 4))
                 return LH_HOOK_NO_UPVALUE_SLOT;
@@ -963,4 +1106,60 @@ LH_API const void* LH_CALL lh_enclosingluaclosure(lua_State* L, int32_t level)
     }
 
     return NULL;
+}
+
+// ---------------------------------------------------------------------------
+// The strings a run built (the environment log's STRING lines)
+//
+// An obfuscated script decodes its strings at run time, so they are nowhere in its source
+// and appear in the log only if something hands them to the environment. The heap has all
+// of them. This walks it once and reports each live string; the managed side decides which
+// were made by the run. It runs no script code and allocates nothing in the VM, so it is
+// safe between runs and from inside a tracer, and cannot raise.
+// ---------------------------------------------------------------------------
+
+typedef struct lh_StringVisit
+{
+    global_State* g;
+    int32_t minLen;
+    int32_t maxLen;
+    lh_string_visitor visit;
+    void* context;
+    int32_t count;
+} lh_StringVisit;
+
+static bool lh_visit_string(void* context, lua_Page* page, GCObject* gco)
+{
+    (void)page;
+
+    lh_StringVisit* walk = (lh_StringVisit*)context;
+
+    if (gco->gch.tt != LUA_TSTRING || isdead(walk->g, gco))
+        return false; // false: this visitor never removes anything
+
+    TString* ts = gco2ts(gco);
+
+    if ((int32_t)ts->len < walk->minLen || (int32_t)ts->len > walk->maxLen)
+        return false;
+
+    walk->visit(walk->context, getstr(ts), (int32_t)ts->len);
+    walk->count++;
+    return false;
+}
+
+LH_API int32_t LH_CALL lh_visitstrings(lua_State* L, int32_t minLen, int32_t maxLen, lh_string_visitor visit, void* context)
+{
+    if (!visit || minLen < 0 || maxLen < minLen)
+        return 0;
+
+    lh_StringVisit walk;
+    walk.g = L->global;
+    walk.minLen = minLen;
+    walk.maxLen = maxLen;
+    walk.visit = visit;
+    walk.context = context;
+    walk.count = 0;
+
+    luaM_visitgco(L, &walk, lh_visit_string);
+    return walk.count;
 }

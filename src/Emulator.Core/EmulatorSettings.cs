@@ -152,4 +152,26 @@ public sealed class EmulatorSettings
 
     /// <summary>Whether the log records what each call returned, as its own line.</summary>
     public bool LogReturns { get; set; } = true;
+
+    /// <summary>
+    /// Whether the log lists the strings each run built that its source does not hold.
+    /// See <see cref="Logging.EnvironmentLog.RecordDecodedStrings"/>.
+    /// </summary>
+    public bool LogDecodedStrings { get; set; } = true;
+
+    /// <summary>
+    /// The global names the script key is set under before each run. The key itself is not
+    /// here: it is the user's secret and is kept encrypted (<see cref="ScriptKey"/>).
+    /// </summary>
+    public List<string> ScriptKeyNames { get; set; } = [.. ScriptKey.DefaultNames];
+
+    /// <summary>
+    /// How the Environment Log tab shows a run: <c>Lines</c>, one action a line
+    /// (<see cref="Logging.EnvironmentLines"/>), or <c>Luau</c>, the run written back out as
+    /// a script (<see cref="Logging.EnvironmentScript"/>).
+    /// </summary>
+    public string EnvLogView { get; set; } = "Lines";
+
+    /// <summary>Whether the Lines view folds repeated lines and blocks into one with a count.</summary>
+    public bool EnvLogFold { get; set; } = true;
 }

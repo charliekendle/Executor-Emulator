@@ -249,6 +249,7 @@ public sealed class RobloxInstance
             signal = new RobloxSignal($"{Name}.{name}")
             {
                 EventName = name,
+                Owner = this,
                 Security = RobloxReflection.EventSecurity(ClassName, name) ?? "None",
             };
             Signals[name] = signal;

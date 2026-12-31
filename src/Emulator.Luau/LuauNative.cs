@@ -386,6 +386,10 @@ internal static unsafe partial class LuauNative
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int PushNewCClosure(IntPtr L, byte* debugname);
 
+    [LibraryImport(Library, EntryPoint = "lh_pushenginefunction")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int PushEngineFunction(IntPtr L, byte* debugname);
+
     [LibraryImport(Library, EntryPoint = "lh_getcclosuretarget")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int GetCClosureTarget(IntPtr L, int idx);
@@ -593,6 +597,11 @@ internal static unsafe partial class LuauNative
     [LibraryImport(Library, EntryPoint = "lh_proto_nups")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int ProtoNUps(IntPtr L, int idx);
+
+    [LibraryImport(Library, EntryPoint = "lh_visitstrings")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int VisitStrings(
+        IntPtr L, int minLen, int maxLen, delegate* unmanaged[Cdecl]<IntPtr, byte*, int, void> visit, IntPtr context);
 
     [LibraryImport(Library, EntryPoint = "lh_enclosingluaclosure")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
