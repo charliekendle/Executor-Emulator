@@ -122,7 +122,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
-Copyright (C) 2026 charliekendle.
+Copyright (C) 2027 charliekendle.
 
 [GNU General Public License, version 3](LICENSE) only (`GPL-3.0-only`). You may use, change,
 share and sell it, but anyone you give a copy to must be able to get the full source under the
